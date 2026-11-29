@@ -31,7 +31,9 @@ Scripts: `scripts/bulk_sites_review.py` (review page) and `scripts/bulk_sites_wr
 4. **Categories exist only in the live table.** There's no seed list. Fetch them with
    `GET <API>/categories` (API base from `https://funkedupshift.com/config.js`). Never
    create a new category silently. Propose it as `newCategories` and the user approves it.
-   The writer creates any missing names on `--apply`.
+   The writer aborts the run if `categories` holds a name that isn't live (match is
+   case-insensitive after `strip()`), and only creates names listed in `newCategories`
+   (reusing a live category when one matches).
 5. **Every `https://github.com/...` URL gets "Repo"** (house convention, also enforced by
    the review builder).
 6. **Logos.**
@@ -86,14 +88,29 @@ Work in the scratchpad (WD), and copy anything the user keeps into `docs/bulk-si
    url. List fields replace the existing value, so give the full category list.
    `{"exclude": true}` drops a card. Rebuild and reopen the page each round.
 5. **Write**, only after an explicit go:
+   - **Regenerate first.** Put the user's "Copy excluded list" output into
+     `drafts/user_fixes.json` as `{"<url>": {"exclude": true}}` entries (one per URL).
+     Rerun `python3 scripts/bulk_sites_review.py WD docs/bulk-sites/review-<date>.html`, copy the
+     fresh `WD/drafts/all.json` to `docs/bulk-sites/drafts-<date>.json`, and rsync `WD/logos/` to
+     `docs/bulk-sites/logos/`. Never write from a stale drafts file.
    - **Dry run.** Run
      `AWS_PROFILE=echo9 .venv/bin/python scripts/bulk_sites_write.py docs/bulk-sites/drafts-<date>.json`.
-     It aborts if any logo is missing or of a bad type.
+     It aborts if any logo is missing, of a bad type, under 100x100, mismatched with its
+     extension, or an unsafe SVG, or if `categories` names a category that doesn't exist.
+     Repeated normalized URLs in the batch are skipped.
    - **Write.** Run the same command with
-     `--apply --manifest docs/bulk-sites/created-<date>.json`. The manifest is rewritten
-     after every site, so a partial run can still be undone.
+     `--apply --manifest docs/bulk-sites/created-<date>.json`. The manifest is
+     `{"categories": [{id, name}], "sites": [{id, url, title, logoKey}]}`. An existing manifest
+     is appended to, never truncated. It is written atomically before anything is created,
+     after every category and after every site. Each entry is recorded before its remote
+     write (the logoKey before the logo upload), so a partial run or an orphaned S3 object
+     stays traceable and undoable.
    - **Verify.** Fetch `GET <API>/sites`, check every manifest id is present, and check
      every presigned logo URL loads.
-   - **Undo.** `--undo <manifest>` previews the removal, and `--undo <manifest> --apply`
-     deletes the items and their logo objects.
+   - **Undo.** `--undo <manifest>` previews the removal and `--undo <manifest> --apply`
+     does it, mirroring `deleteSite`: every item under each site PK is deleted, the live
+     METADATA `logoKey` object is deleted from S3 (plus the manifest's logoKey if it
+     differs), and sites that no longer exist are skipped with a message. The categories
+     the manifest recorded are deleted after the sites. Old manifests (a plain list of
+     sites) are still accepted.
 6. **Report** the count added, duplicates skipped, categories created and the manifest path.

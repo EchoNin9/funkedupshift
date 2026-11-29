@@ -8,6 +8,10 @@ URLs, writes <workdir>/drafts/all.json and a self-contained HTML page (logos inl
 URIs, Reviewed/Exclude checkboxes kept in localStorage, "Copy excluded list" button).
 """
 import base64, glob, html, json, mimetypes, os, sys
+from urllib.parse import urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bulk_sites_common import is_github  # noqa: E402
 
 SP = os.path.abspath(sys.argv[1])
 OUT = sys.argv[2]
@@ -20,32 +24,48 @@ for name in ("content_fixes", "logo_fixes", "user_fixes"):
 for it in items:
     it.update(fixes.get(it["url"], {}))  # may replace url (spooty)
     cats = it.setdefault("categories", [])
-    if it["url"].startswith("https://github.com") and "Repo" not in cats:
+    if is_github(it["url"]) and "Repo" not in cats:
         cats.insert(0, "Repo")
 json.dump(items, open(f"{SP}/drafts/all.json", "w"), indent=2)
 
+e = html.escape
+
+
+def safe_url(u):
+    return urlparse(u or "").scheme in ("http", "https")
+
+
+def link(u, text):
+    if safe_url(u):
+        return f'<a href="{e(u)}" target="_blank" rel="noopener">{e(text)}</a>'
+    return e(text)
+
+
 def logo(it):
     p = it.get("logoFile")
-    if not p or not os.path.exists(p):
+    logos_root = os.path.realpath(os.path.join(SP, "logos"))
+    if not p or not os.path.realpath(p).startswith(logos_root + os.sep) or not os.path.isfile(p):
         return '<div class="nologo">no logo</div>'
     mt = mimetypes.guess_type(p)[0] or "image/png"
     return f'<img src="data:{mt};base64,{base64.b64encode(open(p, "rb").read()).decode()}" alt="">'
 
-e = html.escape
 cards = []
 for i, it in enumerate(items):
     cats = "".join(f'<span class="cat">{e(c)}</span>' for c in it.get("categories", []))
     cats += "".join(f'<span class="cat new">+ {e(c)} (new)</span>' for c in it.get("newCategories", []))
     flags = "".join(f'<span class="flag">⚠ {e(f)}</span>' for f in it.get("flags", []))
-    cards.append(f'''<article data-url="{e(it["url"])}">
+    excl = bool(it.get("exclude"))
+    mark = '<div class="flag">EXCLUDED (won\'t be written)</div>' if excl else ""
+    cards.append(f'''<article data-url="{e(it["url"])}"{' class="excluded"' if excl else ""}>
   <div class="logo">{logo(it)}</div>
   <div class="body">
-    <h2>{i+1}. <a href="{e(it["url"])}" target="_blank" rel="noopener">{e(it.get("title",""))}</a></h2>
-    <div class="url"><a href="{e(it["url"])}" target="_blank" rel="noopener">{e(it["url"])}</a></div>
+    {mark}
+    <h2>{i+1}. {link(it["url"], it.get("title") or it["url"])}</h2>
+    <div class="url">{link(it["url"], it["url"])}</div>
     <p>{e(it.get("description",""))}</p>
     <div class="tags">{cats}</div>
     <div class="tags">{flags}</div>
-    <div class="note">Logo: {e(it.get("logoNote") or "")} <a href="{e(it.get("logoSource") or "#")}" target="_blank" rel="noopener">source</a></div>
+    <div class="note">Logo: {e(it.get("logoNote") or "")} {link(it.get("logoSource"), "source") if safe_url(it.get("logoSource")) else ""}</div>
   </div>
   <div class="ctl">
     <label><input type="checkbox" class="rev"> Reviewed</label>
@@ -53,6 +73,7 @@ for i, it in enumerate(items):
   </div>
 </article>''')
 
+n_write = sum(not it.get("exclude") for it in items)
 page = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Bulk Sites Review</title>
 <style>
@@ -62,7 +83,7 @@ body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;ma
 header{{position:sticky;top:0;background:var(--bg);padding:8px 0;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:1}}
 h1{{font-size:20px;margin:0;flex:1}}
 article{{display:grid;grid-template-columns:96px 1fr auto;gap:16px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin:12px 0}}
-article.done{{opacity:.55}} article.skipped{{outline:2px dashed var(--flagfg)}}
+article.excluded{{opacity:.5;outline:2px solid var(--flagfg)}} article.done{{opacity:.55}} article.skipped{{outline:2px dashed var(--flagfg)}}
 .logo img,.nologo{{width:96px;height:96px;object-fit:contain;border-radius:8px;background:#fff;border:1px solid var(--line)}}
 .nologo{{display:grid;place-items:center;color:#999;font-size:12px}}
 h2{{font-size:17px;margin:0}} a{{color:inherit}} .url{{font-size:12px;color:var(--mute);word-break:break-all}}
@@ -73,7 +94,7 @@ p{{margin:8px 0}} .tags{{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}}
 button{{font:inherit;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}}
 @media (max-width:640px){{article{{grid-template-columns:64px 1fr}} .logo img,.nologo{{width:64px;height:64px}} .ctl{{grid-column:1/-1;flex-direction:row}}}}
 </style></head><body>
-<header><h1>Bulk sites review: {len(items)} drafts</h1><span id="count"></span>
+<header><h1>Bulk sites review: {n_write} to write, {len(items) - n_write} excluded</h1><span id="count"></span>
 <button id="copy">Copy excluded list</button></header>
 {"".join(cards)}
 <script>
