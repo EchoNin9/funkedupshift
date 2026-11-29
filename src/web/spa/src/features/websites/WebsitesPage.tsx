@@ -331,6 +331,7 @@ const WebsitesPage: React.FC = () => {
             <button
               type="button"
               onClick={() => setSelectedCategoryIds([])}
+              aria-pressed={selectedCategoryIds.length === 0}
               className={`flex-shrink-0 rounded-full border-2 px-3.5 py-1 text-xs font-sans font-semibold transition-colors ${
                 selectedCategoryIds.length === 0
                   ? "border-accent bg-accent text-on-accent"
@@ -344,6 +345,7 @@ const WebsitesPage: React.FC = () => {
                 key={c.id}
                 type="button"
                 onClick={() => toggleCategory(c.id)}
+                aria-pressed={selectedCategoryIds.includes(c.id)}
                 className={`flex-shrink-0 rounded-full border-2 px-3.5 py-1 text-xs font-sans font-semibold transition-colors ${
                   selectedCategoryIds.includes(c.id)
                     ? "border-accent bg-accent text-on-accent"
@@ -353,6 +355,7 @@ const WebsitesPage: React.FC = () => {
                 {c.name}
               </button>
             ))}
+            {visibleCategories.length === 0 && <span className="text-xs text-text-tertiary">No matching categories</span>}
           </div>
 
           {/* AND/OR toggle */}
