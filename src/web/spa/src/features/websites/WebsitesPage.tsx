@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { useAuth, hasRole } from "../../shell/AuthContext";
@@ -68,7 +68,6 @@ const WebsitesPage: React.FC = () => {
     const m = searchParams.get("categoryMode");
     return m === "or" ? "or" : "and";
   });
-  const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
   const [categorySearch, setCategorySearch] = useState("");
   const [sort, setSort] = useState<SortKey>("avgDesc");
   const [isLoading, setIsLoading] = useState(false);
@@ -81,7 +80,6 @@ const WebsitesPage: React.FC = () => {
 
   const canRate = !!user;
   const canManage = hasRole(user, "manager");
-  const categoryDropdownRef = useRef<HTMLDivElement>(null);
   const [allCategories, setAllCategories] = useState<SiteCategory[]>([]);
 
   /* ── Fetch categories ── */
@@ -104,29 +102,10 @@ const WebsitesPage: React.FC = () => {
     return () => { cancelled = true; };
   }, []);
 
-  const categoriesForDropdown = useMemo(() => {
-    if (categoryMode === "or" && allCategories.length > 0) return allCategories;
-    const fromSites = new Map<string, SiteCategory>();
-    sites.forEach((s) =>
-      (s.categories || []).forEach((c) => {
-        if (c.id && !fromSites.has(c.id)) fromSites.set(c.id, c);
-      })
-    );
-    const combined = [...allCategories];
-    fromSites.forEach((c) => {
-      if (!combined.some((x) => x.id === c.id)) combined.push(c);
-    });
-    combined.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-    return combined;
-  }, [allCategories, categoryMode, sites]);
-
-  const filteredCategoryOptions = useMemo(() => {
-    return categoriesForDropdown.filter(
-      (c) =>
-        !selectedCategoryIds.includes(c.id) &&
-        (!categorySearch.trim() || (c.name || "").toLowerCase().includes(categorySearch.toLowerCase()))
-    );
-  }, [categoriesForDropdown, selectedCategoryIds, categorySearch]);
+  /* Selected pills stay visible even when they don't match the search. */
+  const visibleCategories = allCategories.filter(
+    (c) => selectedCategoryIds.includes(c.id) || c.name.toLowerCase().includes(categorySearch.trim().toLowerCase())
+  );
 
   /* ── Debounce search so typing doesn't fire a request per keystroke ── */
   const [debouncedSearch, setDebouncedSearch] = useState(search);
@@ -194,19 +173,6 @@ const WebsitesPage: React.FC = () => {
   useEffect(() => {
     setPage(1);
   }, [search, selectedCategoryIds, categoryMode]);
-
-  /* ── Close category dropdown on outside click ── */
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (categoryDropdownRef.current && !categoryDropdownRef.current.contains(e.target as Node)) {
-        setCategoryDropdownOpen(false);
-      }
-    }
-    if (categoryDropdownOpen) {
-      document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
-    }
-  }, [categoryDropdownOpen]);
 
   /* ── Sort ── */
   const sortedSites = useMemo(() => {
@@ -352,6 +318,14 @@ const WebsitesPage: React.FC = () => {
       {/* ── Category pills (horizontal scroll) ── */}
       {allCategories.length > 0 && (
         <div className="space-y-2">
+          <input
+            aria-label="Search categories"
+            type="search"
+            value={categorySearch}
+            onChange={(e) => setCategorySearch(e.target.value)}
+            placeholder="Search categories…"
+            className="input-field w-full"
+          />
           <div className="flex items-center gap-3 overflow-x-auto scrollbar-thin pb-1">
             {/* "All" pill */}
             <button
@@ -365,7 +339,7 @@ const WebsitesPage: React.FC = () => {
             >
               All
             </button>
-            {allCategories.map((c) => (
+            {visibleCategories.map((c) => (
               <button
                 key={c.id}
                 type="button"
@@ -381,7 +355,7 @@ const WebsitesPage: React.FC = () => {
             ))}
           </div>
 
-          {/* AND/OR toggle + extra category search (for adding via dropdown) */}
+          {/* AND/OR toggle */}
           {selectedCategoryIds.length > 0 && (
             <div className="flex items-center gap-3">
               <div className="inline-flex rounded-full border border-border-default bg-surface-1 p-0.5">
@@ -403,46 +377,6 @@ const WebsitesPage: React.FC = () => {
                 >
                   OR
                 </button>
-              </div>
-              {/* Category search dropdown (hidden behind a toggle for clean UI) */}
-              <div ref={categoryDropdownRef} className="relative">
-                <input aria-label="Find category..."
-                  type="text"
-                  value={categorySearch}
-                  onChange={(e) => setCategorySearch(e.target.value)}
-                  onFocus={() => setCategoryDropdownOpen(true)}
-                  placeholder="Find category..."
-                  className="w-40 rounded-full border border-border-default bg-surface-2 px-3 py-1 text-xs text-text-primary placeholder:text-text-tertiary focus:border-accent-500 focus:outline-none focus:ring-1 focus:ring-accent-500"
-                  autoComplete="off"
-                />
-                {categoryDropdownOpen && (
-                  <div
-                    className="absolute left-0 top-full z-10 mt-1 w-56 max-h-48 overflow-auto scrollbar-thin rounded-xl border border-border-default bg-surface-2 shadow-lg"
-                    role="listbox"
-                    aria-label="Category options"
-                  >
-                    {filteredCategoryOptions.length > 0 ? (
-                      filteredCategoryOptions.map((c) => (
-                        <button
-                          key={c.id}
-                          type="button"
-                          role="option"
-                          onClick={() => {
-                            setSelectedCategoryIds((prev) => (prev.includes(c.id) ? prev : [...prev, c.id]));
-                            setCategorySearch("");
-                          }}
-                          className="block w-full min-h-[40px] flex items-center px-3 py-2 text-left text-sm text-text-primary hover:bg-surface-3 transition-colors"
-                        >
-                          {c.name}
-                        </button>
-                      ))
-                    ) : (
-                      <p className="px-3 py-2 text-xs text-text-tertiary">
-                        {categoriesForDropdown.length === 0 ? "No categories yet." : "No matches or all selected."}
-                      </p>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           )}
