@@ -77,6 +77,7 @@ data "archive_file" "feeds" {
     "social/**",
     "lipsync/**",
     "content/**",
+    "wevideo/**",
     "tests/**",
     "requirements-test.txt",
   ]

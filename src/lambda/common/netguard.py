@@ -80,6 +80,15 @@ def _opener():
     return o
 
 
+def safe_open(url, timeout, user_agent=PAGE_UA):
+    """Like safe_fetch, but returns the open response for streaming (caller closes it). https only."""
+    p = urllib.parse.urlparse((url or "").strip())
+    if p.scheme != "https" or not p.hostname:
+        raise ValueError("Only https URLs are allowed")
+    req = urllib.request.Request(url.strip(), headers={"User-Agent": user_agent}, method="GET")
+    return _opener().open(req, timeout=timeout)
+
+
 def safe_fetch(url, max_bytes, timeout, user_agent=PAGE_UA):
     """GET url, refusing non-public hosts (checked at connect time on every hop). Returns (bytes, content_type, final_url)."""
     url = url.strip()

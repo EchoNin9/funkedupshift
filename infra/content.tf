@@ -139,6 +139,7 @@ data "archive_file" "content" {
     "social/**",
     "lipsync/**",
     "feeds/**",
+    "wevideo/**",
     "tests/**",
     "requirements-test.txt",
   ]

@@ -216,6 +216,7 @@ data "archive_file" "lipsync" {
     "social/**",
     "feeds/**",
     "content/**",
+    "wevideo/**",
     "tests/**",
     "requirements-test.txt",
   ]
