@@ -306,6 +306,37 @@ Strict (unknown fields at any level → 400; every problem listed):
   max 30. `caption + "\n\n" + hashtags` must fit IG's 2,200 characters.
 - Any `mediaId` must already be attached to the idea. Whole pack ≤ 64 KB.
 
+## Scriptwriter routine (JIN-17)
+
+Script packs are written by a Claude agent run as a recurring Paperclip
+routine on the owner's Claude subscription (no server-side LLM API). Each
+run lists ideas awaiting a script, writes a pack for up to 5 of them
+(oldest first), validates each one and submits it.
+
+- **Skill** (the routine's operating procedure, house rules, content types):
+  `.claude/skills/content-scriptwriter/SKILL.md`.
+- **Prompt template** + worked example: `docs/content/scriptwriter-prompt.md`,
+  `docs/content/examples/script-pack-example.json`.
+- **CLI** (stdlib only): `python3 scripts/content_scriptwriter.py
+  list [--account-id X] | get IDEA_ID | validate PACK.json |
+  submit IDEA_ID PACK.json [--dry-run]`. `validate` runs the server schema
+  (`content.scriptpack`) locally plus the house rules the server doesn't
+  enforce (15–25 hashtags, caption ends with a funkedupshift.com call to
+  action, AI-visuals disclosure, no engagement bait = errors; brand tag,
+  aspect ratio in image prompts, voiceover/shot timing = warnings). `submit`
+  refuses on any error and re-checks that the idea is still `idea` with no
+  pack. Exit codes: 0 ok, 1 validation / HTTP 4xx, 2 config / network /
+  HTTP 5xx. One retry on 5xx or network errors, never on 4xx.
+- Config is environment-only: `FUS_CONTENT_API_TOKEN` (required, never a CLI
+  argument, never printed) and optional `FUS_CONTENT_API_BASE` (default: read
+  `window.API_BASE_URL` from `https://funkedupshift.com/config.js`).
+
+**Owner setup:** create a machine token in **Content → Settings** with scopes
+`ideas:read` + `scripts:write`, and store it as the Paperclip company secret
+`FUS_CONTENT_API_TOKEN` bound to the scriptwriter routine. Never paste it into
+a task, comment, file or the repo. Revoke it in Content → Settings if it
+leaks; the routine then stops with a 401 until a new one is stored.
+
 ## Draft (read by JIN-13's approval queue)
 
 `PK=OWNER#{sub}`, `SK=DRAFT#{draftId}`, `entityType=DRAFT`:

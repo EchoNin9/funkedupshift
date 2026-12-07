@@ -1,0 +1,137 @@
+---
+name: content-scriptwriter
+description: >
+  Write Instagram script packs for Content Studio ideas and submit them through the machine
+  API. Lists ideas awaiting a script, writes one pack per idea (Reel / carousel / single image /
+  Story, caption, hashtags, Gemini image prompts, optional sonovid prompt) in the account's
+  style, validates it locally and submits it. Use when running the recurring scriptwriter
+  routine (JIN-17), or when the user says /content-scriptwriter or asks to "write scripts for
+  the pending content ideas".
+---
+
+# /content-scriptwriter
+
+CLI: `scripts/content_scriptwriter.py` (stdlib only, run with `python3`). Prompt template and
+worked example: `docs/content/scriptwriter-prompt.md`,
+`docs/content/examples/script-pack-example.json`. Schema and API:
+`docs/content/README.md` ("Machine API", "Script pack"). First built: JIN-17.
+
+## Gotchas: read before the first call
+
+1. **Submitting starts the pipeline.** A valid pack moves the idea to `generating` right away
+   and renders Drafts (Polly voiceover, Pexels b-roll, ffmpeg). Packs can't be edited or
+   withdrawn through the API afterwards. Write carefully, validate, then submit once.
+2. **The token is a secret.** `FUS_CONTENT_API_TOKEN` comes from the Paperclip company secret
+   of the same name. Never print it, echo it, put it in a file, a comment, a task or a summary,
+   and never pass it as an argument. The CLI only reads it from the environment.
+   `FUS_CONTENT_API_BASE` is optional. Without it, the CLI reads `window.API_BASE_URL` from
+   `https://funkedupshift.com/config.js`.
+3. **401 / 403 means stop.** 401: the token is missing, invalid or revoked. 403: the token
+   lacks `ideas:read` / `scripts:write`, or its owner lost Content access. Don't retry, and
+   don't try other ideas. End the run and report it (without the token). The owner fixes it in
+   Content → Settings.
+4. **One shot per idea.** Submit only when the idea's `status` is `idea` and it has no
+   `scriptPack`. `list` only returns those, and `submit` re-checks with a GET and refuses
+   otherwise. Never resubmit. If a submit answers 409, run `get` and report what you find.
+5. **`sonovidPrompt` makes the idea wait.** The idea sits in `awaitingSonovid` until the
+   sonovid worker (JIN-16) attaches an AI clip. Use it only when a generated clip clearly helps
+   and the idea's own media and stock b-roll can't do the job.
+6. **`mediaId` must be one of the idea's own `media[].mediaId`.** Never invent ids. For stock
+   footage use `brollQuery` (a short Pexels search phrase) on a Reel shot.
+7. **Exit codes.** `0` ok. `1` means validation failed, bad input or an HTTP 4xx: fix the pack
+   or skip the idea. `2` means config, network or HTTP 5xx: the CLI has already retried once,
+   so stop the run and report it.
+
+## Procedure (one routine run)
+
+1. `python3 scripts/content_scriptwriter.py list` prints `{"ideas": [...]}`, oldest first.
+   - If the list is empty, say "No ideas awaiting a script." and stop.
+   - Take the **first 5** (oldest first). Leave the rest for the next run.
+2. For each idea, read everything:
+   - `title`, `notes`, `links`.
+   - `media[]`: `mediaId`, `kind`, `description`, `source`, `isAiGenerated`.
+   - `account.handle` and `account.styleProfile` (`notes` holds tone, emoji use, banned
+     words and so on; `referencePostUrls` are posts to match).
+   - Don't browse to `links` unless your tools allow it. If you can't read a link, write only
+     from the notes and say so in the report.
+   - Decide the content type: funny AI "slop" video, AI skills review, or AI tooling
+     explainer (see below).
+3. **Write the pack** to a scratch file, `WD/<ideaId>.json`, following the rules below. The
+   prompt template in `docs/content/scriptwriter-prompt.md` lays out the inputs and the
+   strict JSON shape.
+4. **Validate:** `python3 scripts/content_scriptwriter.py validate WD/<ideaId>.json`.
+   - Fix every `ERROR` and validate again.
+   - Fix `WARNING`s too unless you have a reason not to (put the reason in the report).
+   - After 3 failed attempts, skip the idea and report the remaining errors.
+5. **Submit:** `python3 scripts/content_scriptwriter.py submit <ideaId> WD/<ideaId>.json`.
+   - Success prints `{ideaId, status, generationQueued, awaitingSonovid}`.
+   - A server 400 prints its `errors`: fix them and submit once more, at most.
+6. **Final summary**, one row per idea:
+   - Columns: `ideaId`, `@handle`, formats submitted (reel / carousel / image / story),
+     `generationQueued`, `awaitingSonovid`, and notes (skipped and why, warnings left,
+     unreadable links).
+   - End with how many ideas are still waiting beyond the cap of 5.
+
+## Pack content rules (house rules)
+
+`validate` enforces the schema and some of these. ERROR rules block submit; WARNING rules
+only print a message.
+
+| Rule | Enforced as |
+|---|---|
+| `angle`: one sentence, the hook and the point, ≤ 300 chars | schema |
+| Reel ≤ 60 s total. `voiceover` lines (`text`, `durationSec`) and `shots` (`description`, `durationSec`, optional `brollQuery`, `mediaId` only for idea media). Voiceover and shots totals within ~3 s of each other | schema + WARNING |
+| Carousel 1–10 slides (`heading` ≤ 120, `body` ≤ 600). Single image: `heading` + `body` copy. Story `text` ≤ 250 | schema |
+| Caption ends with a call to action mentioning **funkedupshift.com** (only a `Visuals: AI-generated` line may follow it) | ERROR |
+| **15–25 hashtags** after de-duplication (the server allows 0–30) | ERROR |
+| Mix broad, niche and brand tags; include `#funkedupshift` | WARNING |
+| No `#tags` inside the caption (the server appends `hashtags`) | WARNING |
+| AI visuals disclosed in the caption (e.g. `Visuals: AI-generated.`) when there are any `imagePrompts`, a `sonovidPrompt`, or any referenced idea media with `isAiGenerated` | ERROR |
+| No engagement bait ("tag a friend", "like if…", "comment YES"…) | ERROR (phrase list) |
+| `imagePrompts` state the aspect ratio: 4:5 feed, 9:16 Reel/Story | WARNING |
+| `mediaId`s belong to the idea | ERROR (at submit; the server checks too) |
+| `sonovidPrompt` set | WARNING (reminder that the idea waits) |
+
+The CLI can't check everything. These rules are yours to follow:
+
+- **Write `imagePrompts` the owner can paste straight into Gemini.**
+  - Each prompt stands alone: subject, setting, style, palette, composition and aspect ratio
+    (4:5 or 9:16).
+  - No real people's likeness, no logos, trademarks or brand marks.
+  - Keep text out of the image; the render adds text overlays.
+  - Up to 10 prompts. Use them only for visuals the idea's media and stock b-roll can't cover.
+- **Be honest.**
+  - Use only facts from the idea's notes, links and media descriptions. No invented facts,
+    stats, quotes, prices, release dates or features.
+  - When unsure, hedge ("in my testing", "at the time of writing") or leave the claim out.
+- **Stay safe.** No medical, legal or financial advice. Don't disparage real people or name
+  private individuals.
+- **The account's `styleProfile` beats these defaults.** Its tone, emoji use, banned words,
+  sign-off and so on override the house defaults. The honesty and safety rules above still
+  apply.
+- **Write voiceover for the ear.** Short sentences, about 2.5 words per second, so a
+  4-second line is about 10 words. Shot descriptions say what's on screen plus any text
+  overlay.
+
+## Content types
+
+- **Funny AI "slop" videos.**
+  - Playful and self-aware: the joke is that it's AI.
+  - Lean on the clip or images, with short punchy voiceover.
+  - Always disclose AI visuals.
+  - Usually Reel + Story. Don't try to pass AI output off as real footage.
+- **AI skills reviews.**
+  - Hands-on: what was tried, what worked, pros and cons, and an honest verdict with the
+    caveats.
+  - Only the experiences in the notes. Don't invent benchmarks or results.
+  - Reel + carousel (one pro/con per slide) work well.
+- **AI tooling explainers.**
+  - Step by step and accurate: one step per voiceover line, shot and slide.
+  - Name only features the notes or links confirm.
+  - End with "full walkthrough on funkedupshift.com".
+  - Reel + carousel + Story.
+
+## Example
+
+`docs/content/examples/script-pack-example.json` is an explainer pack that passes `validate`
+with no warnings. Copy its structure, not its words.

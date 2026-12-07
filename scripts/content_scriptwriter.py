@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+Content Studio scriptwriter helper (JIN-17).
+
+The machine-API client the scriptwriter routine (a Claude agent run as a
+recurring Paperclip routine) uses to list ideas awaiting a script, check a
+script pack locally and submit it. Operating procedure:
+.claude/skills/content-scriptwriter/SKILL.md. Schema and API:
+docs/content/README.md ("Machine API", "Script pack").
+
+Stdlib only (urllib, json, argparse), so it runs anywhere python3 does.
+
+    content_scriptwriter.py list [--account-id ID]
+    content_scriptwriter.py get IDEA_ID
+    content_scriptwriter.py validate PACK.json
+    content_scriptwriter.py submit IDEA_ID PACK.json [--dry-run]
+
+Configuration (environment only):
+
+    FUS_CONTENT_API_TOKEN  machine token (fus_ct_...), scopes ideas:read +
+                           scripts:write. Never a CLI argument, never
+                           printed, never put in error output.
+    FUS_CONTENT_API_BASE   API base URL (https). If unset it is read from
+                           window.API_BASE_URL in https://funkedupshift.com/config.js.
+
+Validation = the server's schema (content.scriptpack.validateScriptPack,
+imported from src/lambda) PLUS house rules the server does not enforce
+(see houseRules()). House-rule ERRORS block submit just like schema errors;
+WARNINGS are printed and do not block.
+
+Exit codes: 0 ok; 1 validation error, bad input or HTTP 4xx;
+2 configuration, network or HTTP 5xx.
+"""
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_LAMBDA_DIR = str(ROOT / "src" / "lambda")
+if _LAMBDA_DIR not in sys.path:
+    sys.path.insert(0, _LAMBDA_DIR)
+
+from content import scriptpack  # noqa: E402  (needs src/lambda on sys.path)
+from content.models import ValidationError  # noqa: E402
+
+TOKEN_ENV = "FUS_CONTENT_API_TOKEN"
+BASE_ENV = "FUS_CONTENT_API_BASE"
+CONFIG_JS_URL = "https://funkedupshift.com/config.js"
+
+TIMEOUT_S = 20
+RETRY_BACKOFF_S = 2.0
+USER_AGENT = "funkedupshift-content-scriptwriter/1"
+
+EXIT_OK = 0
+EXIT_INVALID = 1
+EXIT_ENV = 2
+
+# House rules (not enforced by the server; see SKILL.md "Pack content rules").
+MIN_HASHTAGS = 15
+MAX_HASHTAGS = 25
+BRAND_HASHTAG = "#funkedupshift"
+CTA_DOMAIN = "funkedupshift.com"
+
+_CONFIG_RE = re.compile(r"""window\.API_BASE_URL\s*=\s*["']([^"']+)["']""")
+_AI_DISCLOSURE_RE = re.compile(r"\bAI[\s\-‐‑]generated\b", re.IGNORECASE)
+_ASPECT_RE = re.compile(r"\b(4\s*:\s*5|9\s*:\s*16)\b")
+_INLINE_TAG_RE = re.compile(r"(?:^|\s)#\w+", re.UNICODE)
+_ENGAGEMENT_BAIT = (
+    "tag a friend", "tag someone", "tag your", "like if", "like this if", "share if",
+    "comment yes", "comment below if", "smash that", "double tap if", "type amen",
+)
+
+
+class CliError(Exception):
+    """A failure to report and exit with `code`. Messages never hold the token."""
+
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+class ApiError(CliError):
+    def __init__(self, message, code, status=None, body=None):
+        super().__init__(message, code)
+        self.status = status
+        self.body = body
+
+
+# --- configuration ------------------------------------------------------------
+
+
+def getToken(env):
+    token = (env.get(TOKEN_ENV) or "").strip()
+    if not token:
+        raise CliError(
+            f"{TOKEN_ENV} not set. Create a machine token in Content -> Settings "
+            "(scopes ideas:read + scripts:write) and provide it via the environment.",
+            EXIT_ENV,
+        )
+    return token
+
+
+def parseConfigJs(text):
+    """API base URL from config.js text, or None."""
+    m = _CONFIG_RE.search(text or "")
+    return m.group(1).strip() if m else None
+
+
+def _checkBase(base, source):
+    base = (base or "").strip().rstrip("/")
+    parts = urllib.parse.urlsplit(base)
+    if parts.scheme != "https" or not parts.hostname:
+        raise CliError(f"API base URL from {source} must be an https URL (got {base[:80]!r}).", EXIT_ENV)
+    return base
+
+
+def resolveBase(env, fetchText=None):
+    """FUS_CONTENT_API_BASE, else window.API_BASE_URL from config.js."""
+    if (env.get(BASE_ENV) or "").strip():
+        return _checkBase(env[BASE_ENV], BASE_ENV)
+    fetchText = fetchText or _fetchConfigJs
+    try:
+        text = fetchText(CONFIG_JS_URL)
+    except CliError as e:
+        raise CliError(f"{BASE_ENV} not set and {CONFIG_JS_URL} could not be read ({e}).", EXIT_ENV)
+    base = parseConfigJs(text)
+    if not base:
+        raise CliError(f"{BASE_ENV} not set and no window.API_BASE_URL found in {CONFIG_JS_URL}.", EXIT_ENV)
+    return _checkBase(base, CONFIG_JS_URL)
+
+
+def _fetchConfigJs(url):
+    status, body = request("GET", url, token=None)
+    if status != 200:
+        raise CliError(f"HTTP {status}", EXIT_ENV)
+    return body if isinstance(body, str) else json.dumps(body)
+
+
+# --- HTTP ---------------------------------------------------------------------
+
+# Indirection so tests can swap the transport (no network in tests).
+_urlopen = urllib.request.urlopen
+_sleep = time.sleep
+
+
+def _scrub(text, token):
+    text = str(text)
+    if token:
+        text = text.replace(token, "***")
+    return text
+
+
+def _decode(raw):
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw or "")
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def request(method, url, token=None, body=None):
+    """(status, parsed body) for a 2xx/4xx answer. One retry (after a short
+    backoff) on a 5xx or a network error, never on a 4xx; a 5xx/network error
+    that survives the retry raises ApiError(code=2)."""
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    data = None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    lastError = None
+    for attempt in range(2):
+        if attempt:
+            _sleep(RETRY_BACKOFF_S)
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with _urlopen(req, timeout=TIMEOUT_S) as resp:
+                return resp.status, _decode(resp.read())
+        except urllib.error.HTTPError as e:
+            try:
+                parsed = _decode(e.read())
+            except Exception:  # noqa: BLE001 - body is best effort
+                parsed = None
+            if e.code < 500:
+                return e.code, parsed
+            lastError = ApiError(f"HTTP {e.code} from {method} {_path(url)}: {_scrub(_errorText(parsed), token)}",
+                                 EXIT_ENV, status=e.code, body=parsed)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            reason = getattr(e, "reason", None) or e
+            lastError = ApiError(f"network error on {method} {_path(url)}: {_scrub(reason, token)}", EXIT_ENV)
+    raise lastError
+
+
+def _path(url):
+    return urllib.parse.urlsplit(url).path or "/"
+
+
+def _errorText(body):
+    if isinstance(body, dict):
+        if isinstance(body.get("errors"), list):
+            return "; ".join(str(x) for x in body["errors"])
+        if body.get("error"):
+            return str(body["error"])
+        return json.dumps(body)[:300]
+    return str(body or "")[:300]
+
+
+class Client:
+    def __init__(self, base, token):
+        self.base = base
+        self._token = token
+
+    def __repr__(self):  # never show the token, even in a traceback's locals
+        return f"Client(base={self.base!r}, token=***)"
+
+    def call(self, method, path, body=None, query=None):
+        url = self.base + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        status, parsed = request(method, url, token=self._token, body=body)
+        if 200 <= status < 300:
+            return parsed
+        raise ApiError(_describe(status, method, path, parsed, self._token), EXIT_INVALID, status=status, body=parsed)
+
+    def listIdeas(self, accountId=None):
+        return self.call("GET", "/content/machine/ideas", query={"accountId": accountId} if accountId else None)
+
+    def getIdea(self, ideaId):
+        return self.call("GET", f"/content/machine/ideas/{urllib.parse.quote(ideaId, safe='')}")
+
+    def putScriptPack(self, ideaId, pack):
+        return self.call("PUT", f"/content/machine/ideas/{urllib.parse.quote(ideaId, safe='')}/script-pack", body=pack)
+
+
+def _describe(status, method, path, body, token):
+    detail = _scrub(_errorText(body), token)
+    if status == 401:
+        return (f"HTTP 401 on {method} {path}: the token in {TOKEN_ENV} is missing, invalid or revoked "
+                f"({detail}). Create a new one in Content -> Settings.")
+    if status == 403:
+        return (f"HTTP 403 on {method} {path}: the token lacks the needed scope (ideas:read / scripts:write) "
+                f"or its owner lost Content access ({detail}).")
+    return f"HTTP {status} on {method} {path}: {detail}"
+
+
+# --- validation ---------------------------------------------------------------
+
+
+def formatsIn(pack):
+    return [k for k in scriptpack.FORMAT_KEYS if pack.get(k)]
+
+
+def _usesAiMedia(pack, idea):
+    if pack.get("imagePrompts") or pack.get("sonovidPrompt"):
+        return True
+    if idea:
+        aiIds = {m.get("mediaId") for m in idea.get("media") or [] if m.get("isAiGenerated")}
+        if aiIds.intersection(scriptpack.referencedMediaIds(pack)):
+            return True
+    return False
+
+
+def houseRules(pack, idea=None):
+    """(errors, warnings) for a schema-valid, normalised pack. `idea` (the
+    machine API's idea view) enables the media checks."""
+    errors, warnings = [], []
+    caption = pack.get("caption") or ""
+    hashtags = pack.get("hashtags") or []
+
+    n = len(hashtags)
+    if n < MIN_HASHTAGS or n > MAX_HASHTAGS:
+        errors.append(f"hashtags: house rule is {MIN_HASHTAGS}-{MAX_HASHTAGS} unique hashtags (got {n}).")
+    if BRAND_HASHTAG not in hashtags:
+        warnings.append(f"hashtags: include the brand tag {BRAND_HASHTAG}.")
+
+    lines = [ln.strip() for ln in caption.splitlines() if ln.strip()]
+    while lines and _AI_DISCLOSURE_RE.search(lines[-1]) and CTA_DOMAIN not in lines[-1].lower():
+        lines.pop()  # a trailing "Visuals: AI-generated." line may follow the CTA
+    if not lines or CTA_DOMAIN not in lines[-1].lower():
+        errors.append(f"caption must end with a call to action mentioning {CTA_DOMAIN} "
+                      "(only a 'Visuals: AI-generated' line may follow it).")
+
+    if _usesAiMedia(pack, idea) and not _AI_DISCLOSURE_RE.search(caption):
+        errors.append("caption must disclose AI visuals (e.g. 'Visuals: AI-generated') because the pack uses "
+                      "imagePrompts, a sonovidPrompt or AI-generated idea media.")
+
+    if _INLINE_TAG_RE.search(caption):
+        warnings.append("caption contains #hashtags; put them in `hashtags` (they are appended to the caption).")
+    low = caption.lower()
+    bait = [p for p in _ENGAGEMENT_BAIT if p in low]
+    if bait:
+        errors.append(f"caption looks like engagement bait ({', '.join(repr(b) for b in bait)}); rewrite it.")
+
+    for i, p in enumerate(pack.get("imagePrompts") or []):
+        if not _ASPECT_RE.search(p):
+            warnings.append(f"imagePrompts[{i}] should state the aspect ratio (4:5 for feed, 9:16 for Reel/Story).")
+
+    reel = pack.get("reel")
+    if reel:
+        vo = sum(x["durationSec"] for x in reel.get("voiceover") or [])
+        shots = sum(x["durationSec"] for x in reel.get("shots") or [])
+        if abs(vo - shots) > 3:
+            warnings.append(f"reel: voiceover totals {vo:g}s but shots total {shots:g}s; keep them within ~3s.")
+
+    if pack.get("sonovidPrompt"):
+        warnings.append("sonovidPrompt set: the idea will wait for the sonovid worker before generating.")
+
+    if idea is not None:
+        attached = {m.get("mediaId") for m in idea.get("media") or []}
+        for mid in scriptpack.referencedMediaIds(pack):
+            if mid not in attached:
+                errors.append(f"mediaId {mid} is not attached to this idea.")
+    return errors, warnings
+
+
+def validatePack(raw, idea=None):
+    """(normalised pack or None, errors, warnings)."""
+    try:
+        pack = scriptpack.validateScriptPack(raw)
+    except ValidationError as e:
+        return None, list(e.errors), []
+    errors, warnings = houseRules(pack, idea)
+    return pack, errors, warnings
+
+
+def loadPack(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as e:
+        raise CliError(f"cannot read {path}: {e.strerror or e}", EXIT_INVALID)
+    try:
+        return json.loads(text)
+    except ValueError as e:
+        raise CliError(f"{path} is not valid JSON: {e}", EXIT_INVALID)
+
+
+def _report(errors, warnings, err):
+    for e in errors:
+        print(f"ERROR: {e}", file=err)
+    for w in warnings:
+        print(f"WARNING: {w}", file=err)
+
+
+# --- commands -----------------------------------------------------------------
+
+
+def _dump(obj, out):
+    print(json.dumps(obj, indent=2, ensure_ascii=False), file=out)
+
+
+def _client(env, fetchText=None):
+    token = getToken(env)  # first: a missing token fails before any network call
+    return Client(resolveBase(env, fetchText), token)
+
+
+def cmdList(args, env, out, err, fetchText=None):
+    _dump(_client(env, fetchText).listIdeas(args.account_id), out)
+    return EXIT_OK
+
+
+def cmdGet(args, env, out, err, fetchText=None):
+    _dump(_client(env, fetchText).getIdea(args.idea_id), out)
+    return EXIT_OK
+
+
+def cmdValidate(args, env, out, err, fetchText=None):
+    pack, errors, warnings = validatePack(loadPack(args.pack))
+    _report(errors, warnings, err)
+    if errors:
+        print(f"INVALID: {len(errors)} error(s) in {args.pack}", file=out)
+        return EXIT_INVALID
+    print(f"OK: {args.pack} is valid (formats: {', '.join(formatsIn(pack))}; "
+          f"{len(pack['hashtags'])} hashtags; {len(warnings)} warning(s))", file=out)
+    return EXIT_OK
+
+
+def cmdSubmit(args, env, out, err, fetchText=None):
+    raw = loadPack(args.pack)
+    pack, errors, warnings = validatePack(raw)
+    if errors:
+        _report(errors, warnings, err)
+        print(f"NOT SUBMITTED: {len(errors)} error(s) in {args.pack}", file=out)
+        return EXIT_INVALID
+    if args.dry_run:
+        _report([], warnings, err)
+        print(f"DRY RUN: {args.pack} is valid (formats: {', '.join(formatsIn(pack))}); nothing sent.", file=out)
+        return EXIT_OK
+
+    client = _client(env, fetchText)
+    idea = (client.getIdea(args.idea_id) or {}).get("idea") or {}
+    if idea.get("status") != "idea":
+        print(f"NOT SUBMITTED: idea {args.idea_id} is {idea.get('status')!r}; packs are only accepted in 'idea'.",
+              file=err)
+        return EXIT_INVALID
+    if idea.get("scriptPack"):
+        print(f"NOT SUBMITTED: idea {args.idea_id} already has a script pack; never resubmit.", file=err)
+        return EXIT_INVALID
+    errors, warnings = houseRules(pack, idea)
+    _report(errors, warnings, err)
+    if errors:
+        print(f"NOT SUBMITTED: {len(errors)} error(s) against idea {args.idea_id}", file=out)
+        return EXIT_INVALID
+
+    try:
+        result = client.putScriptPack(args.idea_id, raw)
+    except ApiError as e:
+        if e.status == 400 and isinstance(e.body, dict) and isinstance(e.body.get("errors"), list):
+            for x in e.body["errors"]:
+                print(f"SERVER ERROR: {x}", file=err)
+        if e.status == 409:
+            print(f"hint: run `get {args.idea_id}`; if a first attempt hit a 5xx and was retried, "
+                  "it may already have been accepted. Do not resubmit.", file=err)
+        raise
+    _dump(result, out)
+    return EXIT_OK
+
+
+COMMANDS = {"list": cmdList, "get": cmdGet, "validate": cmdValidate, "submit": cmdSubmit}
+
+
+def buildParser():
+    p = argparse.ArgumentParser(
+        prog="content_scriptwriter.py",
+        description="Content Studio scriptwriter helper (JIN-17). Token comes from "
+                    f"${TOKEN_ENV} only; API base from ${BASE_ENV} or funkedupshift.com/config.js.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("list", help="ideas awaiting a script (oldest first)")
+    s.add_argument("--account-id", help="only this IG account's ideas")
+    s = sub.add_parser("get", help="one idea (status, scriptPack, media, account)")
+    s.add_argument("idea_id")
+    s = sub.add_parser("validate", help="check a pack locally: server schema + house rules (no network)")
+    s.add_argument("pack")
+    s = sub.add_parser("submit", help="validate, check the idea, then PUT the pack")
+    s.add_argument("idea_id")
+    s.add_argument("pack")
+    s.add_argument("--dry-run", action="store_true", help="validate locally only; no token or network needed")
+    return p
+
+
+def main(argv=None, env=None, out=None, err=None, fetchText=None):
+    import os
+    env = os.environ if env is None else env
+    out = out or sys.stdout
+    err = err or sys.stderr
+    args = buildParser().parse_args(argv)
+    token = (env.get(TOKEN_ENV) or "").strip()
+    try:
+        return COMMANDS[args.command](args, env, out, err, fetchText)
+    except CliError as e:
+        print(f"error: {_scrub(e, token)}", file=err)
+        return e.code
+    except Exception as e:  # noqa: BLE001 - never let a traceback carry request state
+        print(f"error: unexpected {type(e).__name__}: {_scrub(e, token)}", file=err)
+        return EXIT_ENV
+
+
+if __name__ == "__main__":
+    sys.exit(main())
