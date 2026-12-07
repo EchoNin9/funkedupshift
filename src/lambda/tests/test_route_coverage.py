@@ -20,7 +20,8 @@ Checks every handler in HANDLERS (currently `api/handler.py` — the main app
 API — `tools/handler.py` — the isolated URL-shortener/tools API, see
 docs/tools-platform-phase1-brief.md — `social/routes.py` — the isolated
 social-scheduling API, phase 4 — and `lipsync/routes.py` — the isolated
-AI video/lip-sync API, see docs/lipsync-design.md) against the combined
+AI video/lip-sync API, see docs/lipsync-design.md -- and `content/routes.py`
+-- the isolated Content Studio API, see docs/content/README.md) against the combined
 route set from all `infra/*.tf` files, since gateway routes for a given
 handler may live in either `main.tf` or a dedicated file like
 `tools.tf`/`social.tf`/`lipsync.tf`.
@@ -44,6 +45,7 @@ HANDLERS: list[tuple[Path, set[tuple[str, str]]]] = [
     (LAMBDA_DIR / "social" / "routes.py", set()),
     (LAMBDA_DIR / "lipsync" / "routes.py", set()),
     (LAMBDA_DIR / "feeds" / "routes.py", set()),
+    (LAMBDA_DIR / "content" / "routes.py", set()),
 ]
 
 

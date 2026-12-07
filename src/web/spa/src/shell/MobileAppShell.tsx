@@ -44,6 +44,7 @@ const SquashPage = lazy(() => import("../features/squash/SquashPage"));
 const FinancesPage = lazy(() => import("../features/finances/FinancesPage"));
 const VehiclesExpensesPage = lazy(() => import("../features/vehicles/VehiclesExpensesPage"));
 const GeneralExpensesPage = lazy(() => import("../features/expenses/GeneralExpensesPage"));
+const ContentAccountsPage = lazy(() => import("../features/content/ContentAccountsPage"));
 const MemeBrowsePage = lazy(() => import("../features/memes/MemeBrowsePage"));
 const MemeGeneratorPage = lazy(() => import("../features/memes/MemeGeneratorPage"));
 const MemeDetailPage = lazy(() => import("../features/memes/MemeDetailPage"));
@@ -144,6 +145,7 @@ export function MobileAppShell() {
                     <Route path="/financial" element={<Navigate to="/finances" replace />} />
                     <Route path="/vehicles-expenses" element={<VehiclesExpensesPage />} />
                     <Route path="/general-expenses" element={<GeneralExpensesPage />} />
+                    <Route path="/content/accounts" element={<ContentAccountsPage />} />
                     <Route path="/admin" element={<AdminLayout />}>
                       <Route index element={<AdminDashboard />} />
                       <Route path="branding" element={<BrandingPage />} />

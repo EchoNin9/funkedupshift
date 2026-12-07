@@ -210,6 +210,7 @@ data "archive_file" "tools" {
     "mcp/**",
     "thumb/**",
     "feeds/**",
+    "content/**",
     "tests/**",
   ]
 }
