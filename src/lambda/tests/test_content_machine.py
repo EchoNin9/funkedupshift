@@ -1,0 +1,287 @@
+"""Machine-client API (content/machine.py + content/tokens.py): per-user API
+tokens, scope checks, the Content-gate re-check on every call, owner
+isolation, and the script-pack / sonovid / media endpoints."""
+import json
+import logging
+
+import pytest
+
+from content import storage, tokens
+from tests.content_gen_env import (  # noqa: F401  (genEnv is a fixture)
+    ADMIN, ALICE, BOB, OUTSIDER, genEnv, jwtCall, machineCall, makeAccount, makeIdea, makeToken,
+)
+
+MID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+
+def _pack(**over):
+    p = {"angle": "a", "story": {"text": "hello"}, "caption": "c", "hashtags": ["#x"]}
+    p.update(over)
+    return p
+
+
+# --- token lifecycle --------------------------------------------------------------
+
+
+def test_token_is_shown_once_and_only_hash_stored(genEnv):
+    token, record = makeToken()
+    assert token.startswith("fus_ct_") and len(token) == len("fus_ct_") + 43
+    stored = json.dumps([v for v in genEnv.table.items.values()], default=str)
+    assert token not in stored
+    assert tokens.hashToken(token) in stored
+    status, body = jwtCall("GET", "/content/tokens")
+    assert status == 200
+    assert "token" not in json.dumps(body["tokens"][0]).replace('"tokenId"', "")
+    assert body["tokens"][0]["scopes"] == ["ideas:read", "scripts:write", "media:write"]
+    assert "tokenHash" not in body["tokens"][0]
+
+
+def test_token_create_validation_and_cap(genEnv):
+    assert jwtCall("POST", "/content/tokens", body={"name": "", "scopes": ["ideas:read"]})[0] == 400
+    assert jwtCall("POST", "/content/tokens", body={"name": "x", "scopes": ["admin:all"]})[0] == 400
+    assert jwtCall("POST", "/content/tokens", body={"name": "x", "scopes": []})[0] == 400
+    ids = [makeToken(name=f"t{i}")[1]["tokenId"] for i in range(5)]
+    status, body = jwtCall("POST", "/content/tokens", body={"name": "six", "scopes": ["ideas:read"]})
+    assert status == 409
+    assert jwtCall("DELETE", f"/content/tokens/{ids[0]}")[0] == 200
+    makeToken(name="six")  # revoked tokens don't count
+
+
+def test_token_routes_need_content_access(genEnv):
+    assert jwtCall("POST", "/content/tokens", sub=OUTSIDER, body={"name": "x", "scopes": ["ideas:read"]})[0] == 403
+    assert jwtCall("GET", "/content/tokens", sub=OUTSIDER)[0] == 403
+
+
+def test_revoke_other_owners_token_is_404(genEnv):
+    _, rec = makeToken(sub=BOB)
+    assert jwtCall("DELETE", f"/content/tokens/{rec['tokenId']}", sub=ALICE)[0] == 404
+    assert jwtCall("DELETE", "/content/tokens/not-a-uuid")[0] == 404
+
+
+# --- authz matrix -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("header", [
+    None, "", "Bearer", "Basic abc", "Bearer fus_ct_short", "Bearer " + "fus_ct_" + "A" * 43,  # unknown
+    "Bearer xyz_ct_" + "A" * 43,
+])
+def test_bad_or_missing_token_is_401(genEnv, header):
+    status, body, resp = machineCall("GET", "/content/machine/ideas", authHeader=header)
+    assert status == 401
+    assert resp["headers"]["WWW-Authenticate"].startswith("Bearer")
+
+
+def test_revoked_token_is_401(genEnv):
+    token, rec = makeToken()
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 200
+    jwtCall("DELETE", f"/content/tokens/{rec['tokenId']}")
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 401
+
+
+def test_revoked_record_wins_even_if_lookup_lingers(genEnv):
+    token, rec = makeToken()
+    item = storage.getItem(ALICE, storage.tokenSk(rec["tokenId"]))
+    item["revoked"] = True
+    storage.putItem(item)  # lookup item still present
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 401
+
+
+def test_wrong_scope_is_403(genEnv):
+    token, _ = makeToken(scopes=["ideas:read"])
+    idea = makeIdea()
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token, body=_pack())
+    assert status == 403 and "scripts:write" in body["error"]
+    status, _, _ = machineCall("POST", f"/content/machine/ideas/{idea['ideaId']}/media/upload-url", token,
+                               body={"contentType": "video/mp4", "source": "sonovid"})
+    assert status == 403
+    token2, _ = makeToken(scopes=["scripts:write"], name="w")
+    assert machineCall("GET", "/content/machine/ideas", token2)[0] == 403
+
+
+def test_owner_removed_from_content_group_is_403(genEnv):
+    token, _ = makeToken()
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 200
+    del genEnv.main.members[ALICE]
+    status, body, _ = machineCall("GET", "/content/machine/ideas", token)
+    assert status == 403 and "no longer" in body["error"]
+
+
+def test_owner_disabled_or_deleted_in_cognito_is_403(genEnv):
+    token, _ = makeToken()
+    genEnv.cognito.users[ALICE]["enabled"] = False
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 403
+    del genEnv.cognito.users[ALICE]
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 403
+
+
+def test_admin_owner_passes_via_cognito_admin_group(genEnv):
+    token, _ = makeToken(sub=ADMIN)  # ADMIN isn't in the Content group table
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 200
+    genEnv.cognito.users[ADMIN]["groups"] = []
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 403
+
+
+def test_gate_fails_closed_without_pool_id(genEnv, monkeypatch):
+    token, _ = makeToken()
+    monkeypatch.setattr(tokens, "COGNITO_USER_POOL_ID", "")
+    assert machineCall("GET", "/content/machine/ideas", token)[0] == 403
+
+
+def test_machine_routes_ignore_jwt_claims(genEnv):
+    """A JWT (if one were forwarded) must not authenticate a machine route."""
+    from tests.content_gen_env import _event
+    from content import routes
+    ev = _event("GET", "/content/machine/ideas", sub=ALICE)
+    assert routes.handler(ev, None)["statusCode"] == 401
+
+
+def test_cross_owner_ids_are_404(genEnv):
+    bobIdea = makeIdea(sub=BOB)
+    token, _ = makeToken(sub=ALICE)
+    iid = bobIdea["ideaId"]
+    assert machineCall("GET", f"/content/machine/ideas/{iid}", token)[0] == 404
+    assert machineCall("PUT", f"/content/machine/ideas/{iid}/script-pack", token, body=_pack())[0] == 404
+    assert machineCall("POST", f"/content/machine/ideas/{iid}/media/upload-url", token,
+                       body={"contentType": "video/mp4", "source": "sonovid"})[0] == 404
+    assert machineCall("POST", f"/content/machine/ideas/{iid}/media/{MID}/confirm", token)[0] == 404
+    # ...and Bob's idea never shows up in Alice's lists
+    assert machineCall("GET", "/content/machine/ideas", token)[1]["ideas"] == []
+
+
+def test_token_never_logged(genEnv, caplog):
+    token, _ = makeToken()
+    caplog.set_level(logging.DEBUG)
+    machineCall("GET", "/content/machine/ideas", token)
+    machineCall("GET", "/content/machine/ideas", token[:-1] + ("A" if token[-1] != "A" else "B"))
+    assert token not in caplog.text
+
+
+def test_last_used_is_recorded(genEnv):
+    token, rec = makeToken()
+    machineCall("GET", "/content/machine/ideas", token)
+    assert storage.getItem(ALICE, storage.tokenSk(rec["tokenId"]))["lastUsedAt"]
+
+
+def test_unknown_machine_route_is_404_before_auth(genEnv):
+    assert machineCall("GET", "/content/machine/nope")[0] == 404
+
+
+# --- endpoints --------------------------------------------------------------------
+
+
+def test_list_awaiting_script_includes_style_profile_and_media(genEnv):
+    acct = makeAccount(styleProfile={"notes": "punchy, lowercase", "referencePostUrls": []})
+    idea = makeIdea(accountId=acct["accountId"])
+    other = makeIdea(accountId=acct["accountId"], title="has pack")
+    token, _ = makeToken()
+    machineCall("PUT", f"/content/machine/ideas/{other['ideaId']}/script-pack", token, body=_pack())
+    status, body, _ = machineCall("GET", "/content/machine/ideas", token, qs={"accountId": acct["accountId"]})
+    assert status == 200
+    assert [i["ideaId"] for i in body["ideas"]] == [idea["ideaId"]]
+    assert body["ideas"][0]["account"]["styleProfile"]["notes"] == "punchy, lowercase"
+    assert body["ideas"][0]["media"] == []
+
+
+def test_submit_script_pack_queues_generation(genEnv):
+    idea = makeIdea()
+    token, rec = makeToken()
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token, body=_pack())
+    assert status == 200, body
+    assert body["generationQueued"] is True and body["status"] == "generating"
+    msg = json.loads(genEnv.sqs.sent[-1]["MessageBody"])
+    assert msg == {"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}
+    stored = storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))
+    assert stored["scriptPackSubmittedBy"] == f"token:{rec['tokenId']}"
+    # a second submit is refused now that it's generating
+    assert machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token, body=_pack())[0] == 409
+
+
+def test_submit_invalid_pack_is_400_with_errors(genEnv):
+    idea = makeIdea()
+    token, _ = makeToken()
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token,
+                                  body={"angle": "", "bogus": 1})
+    assert status == 400 and len(body["errors"]) >= 2
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token, raw="[1,2]")
+    assert status == 400
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token,
+                                  body=_pack(image={"heading": "x", "mediaId": MID}))
+    assert status == 400 and "not attached" in body["errors"][0]
+    assert genEnv.sqs.sent == []
+
+
+def _attach(genEnv, token, ideaId, source, contentType="video/mp4", ai=None):
+    body = {"contentType": contentType, "source": source, "filename": "clip.mp4", "description": "a clip"}
+    if ai is not None:
+        body["isAiGenerated"] = ai
+    status, up, _ = machineCall("POST", f"/content/machine/ideas/{ideaId}/media/upload-url", token, body=body)
+    assert status == 200, up
+    key = up["upload"]["fields"]["key"]
+    genEnv.s3.simulatePost(key)
+    return machineCall("POST", f"/content/machine/ideas/{ideaId}/media/{up['mediaId']}/confirm", token, body={})
+
+
+def test_sonovid_flow_waits_then_attach_triggers_generation(genEnv):
+    idea = makeIdea()
+    token, _ = makeToken()
+    status, body, _ = machineCall("PUT", f"/content/machine/ideas/{idea['ideaId']}/script-pack", token,
+                                  body=_pack(sonovidPrompt="robot dance"))
+    assert body["generationQueued"] is False and body["awaitingSonovid"] is True
+    assert genEnv.sqs.sent == []
+    reqs = machineCall("GET", "/content/machine/sonovid-requests", token)[1]["requests"]
+    assert [r["ideaId"] for r in reqs] == [idea["ideaId"]] and reqs[0]["sonovidPrompt"] == "robot dance"
+    # an owner-source attach doesn't trigger; a sonovid one does
+    status, body, _ = _attach(genEnv, token, idea["ideaId"], "owner", "image/png")
+    assert status == 200 and body["generationQueued"] is False
+    status, body, _ = _attach(genEnv, token, idea["ideaId"], "sonovid")
+    assert status == 200 and body["generationQueued"] is True
+    assert body["media"]["isAiGenerated"] is True  # sonovid is AI by definition
+    assert len(genEnv.sqs.sent) == 1
+    assert machineCall("GET", "/content/machine/sonovid-requests", token)[1]["requests"] == []
+
+
+def test_upload_url_pins_key_type_size_and_metadata(genEnv):
+    idea = makeIdea()
+    token, _ = makeToken()
+    status, up, _ = machineCall("POST", f"/content/machine/ideas/{idea['ideaId']}/media/upload-url", token,
+                                body={"contentType": "video/mp4", "source": "gemini"})
+    assert status == 200
+    post = genEnv.s3.posts[-1]
+    assert post["Key"] == f"content/{ALICE}/ideas/{idea['ideaId']}/media/{up['mediaId']}"
+    assert ["content-length-range", 1, 300 * 1024 * 1024] in post["Conditions"]
+    assert {"Content-Type": "video/mp4"} in post["Conditions"]
+    assert {"x-amz-meta-source": "gemini"} in post["Conditions"]
+    assert {"x-amz-meta-ai": "true"} in post["Conditions"]
+
+
+@pytest.mark.parametrize("body", [
+    {"contentType": "application/pdf", "source": "owner"},
+    {"contentType": "audio/mpeg", "source": "owner"},
+    {"contentType": "video/mp4", "source": "drive"},
+    {"contentType": "image/png", "source": "owner", "size": 26 * 1024 * 1024},
+    {"contentType": "image/png", "source": "owner", "isAiGenerated": "yes"},
+])
+def test_upload_url_validation(genEnv, body):
+    idea = makeIdea()
+    token, _ = makeToken()
+    status, _, _ = machineCall("POST", f"/content/machine/ideas/{idea['ideaId']}/media/upload-url", token, body=body)
+    assert status == 400
+
+
+def test_confirm_rejects_missing_and_oversized_objects(genEnv):
+    idea = makeIdea()
+    token, _ = makeToken()
+    status, up, _ = machineCall("POST", f"/content/machine/ideas/{idea['ideaId']}/media/upload-url", token,
+                                body={"contentType": "image/png", "source": "owner"})
+    confirm = f"/content/machine/ideas/{idea['ideaId']}/media/{up['mediaId']}/confirm"
+    assert machineCall("POST", confirm, token)[0] == 400  # nothing uploaded yet
+    key = up["upload"]["fields"]["key"]
+    genEnv.s3.simulatePost(key, body=b"x" * (25 * 1024 * 1024 + 1))
+    assert machineCall("POST", confirm, token)[0] == 400
+    assert key in genEnv.s3.deleted
+    genEnv.s3.simulatePost(key, body=b"ok")
+    status, body, _ = machineCall("POST", confirm, token)
+    assert status == 200 and body["media"]["size"] == 2
+    # re-confirming is idempotent (no duplicate entry)
+    assert machineCall("POST", confirm, token)[0] == 200
+    assert len(storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))["media"]) == 1

@@ -94,3 +94,19 @@ jobs:
           npm ci
           npm test
           npm run build
+
+  # JIN-12: the Content Studio render Lambda is a container image built by
+  # Terraform on deploy. Build it here too (no push) and run the render
+  # smoke test against the real ffmpeg inside it, so a broken Dockerfile or
+  # ffmpeg filter graph fails the PR instead of the live deploy.
+  content-render-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build render image
+        run: docker build --platform linux/amd64 --provenance=false -f infra/content-render/Dockerfile -t content-render:pr src/lambda
+
+      - name: Smoke-test ffmpeg renders inside the image
+        run: docker run --rm --entrypoint python3 content-render:pr -m content.render_smoke

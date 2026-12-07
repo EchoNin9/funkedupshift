@@ -1,0 +1,176 @@
+"""
+Google Drive poller for Content Studio (JIN-12). Lambda entrypoint
+`content.drive_poller.handler`, run every 15 minutes by EventBridge
+(infra/content_generate.tf).
+
+For every IGAccount with a driveFolderId (byEntity GSI, no Scan) it lists
+the folder through a read-only service account and copies NEW image/video
+files into the content bucket as media on that account's "Drive inbox"
+idea: the newest idea with origin=drive that is still `idea` with no script
+pack and room for more media; otherwise a new one is created ("Google Drive
+upload YYYY-MM-DD"). A script-writing routine then picks the inbox idea up
+like any other.
+
+Idempotent on the Drive file id: a marker item
+PK=OWNER#{sub} SK=DRIVEFILE#{accountId}#{fileId} is written with
+attribute_not_exists BEFORE copying, and removed again if the copy fails so
+the next run retries. The media id is derived from (account, file id).
+
+Files named "ai-*", "ai_*" or containing "gemini" are recorded as
+AI-generated (the owner's Gemini Pro exports); everything else as not.
+
+While the service-account parameter is missing the poller logs
+"Google Drive: not configured" and exits 0.
+"""
+import logging
+import re
+import uuid
+from datetime import datetime, timezone
+
+from botocore.exceptions import ClientError
+
+from content import drive, ideas, media, models, storage
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+MAX_FILES_PER_ACCOUNT_RUN = 10
+MIN_REMAINING_MS = 60_000
+MEDIA_NAMESPACE = uuid.UUID("0b8f3f0e-6d1a-4c1b-9d9e-2f4f5c1d7a33")
+_AI_NAME_RE = re.compile(r"^(ai[-_])|gemini", re.IGNORECASE)
+
+
+class _Limited:
+    """File-like wrapper that refuses to read past `limit` bytes."""
+
+    def __init__(self, raw, limit):
+        self.raw = raw
+        self.limit = limit
+        self.read_bytes = 0
+
+    def read(self, n=-1):
+        chunk = self.raw.read(n if n and n > 0 else 1024 * 1024)
+        self.read_bytes += len(chunk or b"")
+        if self.read_bytes > self.limit:
+            raise ValueError("Drive file exceeds the upload size limit")
+        return chunk
+
+
+def mediaIdFor(accountId, fileId):
+    return str(uuid.uuid5(MEDIA_NAMESPACE, f"{accountId}:{fileId}"))
+
+
+def isAiName(name):
+    return bool(_AI_NAME_RE.search(name or ""))
+
+
+def _inboxIdea(owner, accountId):
+    candidates = [
+        i for i in storage.queryOwner(owner, "IDEA#", accountId=accountId)
+        if i.get("origin") == ideas.ORIGIN_DRIVE and i.get("status") == models.STATUS_IDEA
+        and not i.get("scriptPack") and len(i.get("media") or []) < media.MAX_MEDIA_PER_IDEA
+    ]
+    if candidates:
+        return max(candidates, key=lambda i: i.get("createdAt", ""))
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    item = ideas.newIdeaItem(owner, accountId, f"Google Drive upload {day}",
+                             notes="Created automatically from the account's Google Drive folder.",
+                             origin=ideas.ORIGIN_DRIVE)
+    storage.putItem(item, mustNotExist=True)
+    return item
+
+
+def _copyOne(client, owner, accountId, f, idea):
+    kind = media.kindOf(f["mimeType"])
+    mediaId = mediaIdFor(accountId, f["id"])
+    key = media.ideaMediaKey(owner, idea["ideaId"], mediaId)
+    stream = client.open(f["id"])
+    try:
+        limited = _Limited(stream, media.MAX_BYTES[kind])
+        media.uploadStream(limited, key, f["mimeType"], metadata={"source": "drive"})
+        size = limited.read_bytes
+    finally:
+        close = getattr(stream, "close", None)
+        if close:
+            close()
+    descriptor = {
+        "mediaId": mediaId, "key": key, "kind": kind, "contentType": f["mimeType"], "size": size,
+        "source": media.SOURCE_DRIVE, "isAiGenerated": isAiName(f["name"]), "description": "",
+        "filename": media.cleanFilename(f["name"]), "driveFileId": f["id"],
+    }
+    try:
+        ideas.attachMedia(owner, idea["ideaId"], descriptor)
+    except ideas.IdeaError:
+        # The inbox idea moved on (script submitted / full): start a new one.
+        idea = _inboxIdea(owner, accountId)
+        newKey = media.ideaMediaKey(owner, idea["ideaId"], mediaId)
+        if newKey != key:
+            media.uploadStream(_Limited(client.open(f["id"]), media.MAX_BYTES[kind]), newKey, f["mimeType"],
+                               metadata={"source": "drive"})
+            media.deleteObject(key)
+            descriptor["key"] = newKey
+        ideas.attachMedia(owner, idea["ideaId"], descriptor)
+    return idea, mediaId
+
+
+def pollAccount(client, account, context=None):
+    """Copy up to MAX_FILES_PER_ACCOUNT_RUN new files. Returns the count."""
+    owner, accountId, folderId = account["ownerSub"], account["accountId"], account.get("driveFolderId")
+    if not folderId:
+        return 0
+    files = [f for f in client.listFiles(folderId)
+             if media.kindOf(f.get("mimeType")) in ("image", "video") and f.get("id")
+             and 0 <= int(f.get("size") or 0) <= media.MAX_BYTES[media.kindOf(f["mimeType"])]]
+    copied = 0
+    idea = None
+    for f in files:
+        if copied >= MAX_FILES_PER_ACCOUNT_RUN:
+            break
+        if context is not None and context.get_remaining_time_in_millis() < MIN_REMAINING_MS:
+            break
+        marker = storage.driveFileSk(accountId, f["id"])
+        if storage.getItem(owner, marker):
+            continue
+        try:
+            storage.putItem({
+                "PK": storage.ownerPk(owner), "SK": marker, "ownerSub": owner, "accountId": accountId,
+                "driveFileId": f["id"], "status": "copying", "createdAt": ideas._now(),
+            }, mustNotExist=True)
+        except ClientError as e:
+            if storage.isConditionFailed(e):
+                continue  # another run got it
+            raise
+        try:
+            if idea is None:
+                idea = _inboxIdea(owner, accountId)
+            idea, mediaId = _copyOne(client, owner, accountId, f, idea)
+            storage.putItem({
+                "PK": storage.ownerPk(owner), "SK": marker, "ownerSub": owner, "accountId": accountId,
+                "driveFileId": f["id"], "status": "copied", "ideaId": idea["ideaId"], "mediaId": mediaId,
+                "createdAt": ideas._now(),
+            })
+            copied += 1
+        except Exception as e:
+            logger.warning("drive copy failed for account %s file %s: %s", accountId, f["id"], type(e).__name__)
+            storage.deleteItem(owner, marker)
+    return copied
+
+
+def handler(event, context):
+    try:
+        client = drive.loadClient()
+    except drive.DriveNotConfigured as e:
+        logger.warning("Google Drive: misconfigured (%s); skipping", e)
+        return {"status": "misconfigured"}
+    if client is None:
+        logger.info("Google Drive: not configured (no %s); nothing to do", drive.integrations.DRIVE_SERVICE_ACCOUNT_PARAM)
+        return {"status": "not_configured"}
+    total, errors = 0, 0
+    for account in storage.queryEntityWithAttr(storage.ENTITY_ACCOUNT, "driveFolderId"):
+        try:
+            total += pollAccount(client, account, context)
+        except Exception as e:
+            errors += 1
+            logger.warning("drive poll failed for account %s: %s", account.get("accountId"), type(e).__name__)
+    logger.info("drive poll: copied %d file(s), %d account error(s)", total, errors)
+    return {"status": "ok", "copied": total, "accountErrors": errors}

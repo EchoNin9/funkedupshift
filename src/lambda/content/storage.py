@@ -146,3 +146,68 @@ def getById(sk):
         return None
     items = _queryAll(IndexName=INDEX_BY_ID, KeyConditionExpression=Key("SK").eq(sk))
     return items[0] if items else None
+
+
+# --- JIN-12 additions (generate pipeline) ----------------------------------------
+# Kept additive and below the foundation helpers so parallel work on this file
+# merges cleanly.
+
+ENTITY_TOKEN = "APITOKEN"
+
+
+def tokenSk(tokenId):
+    return f"APITOKEN#{tokenId}"
+
+
+def tokenHashPk(tokenHash):
+    """Lookup item PK=APITOKENHASH#{sha256hex}, SK=LOOKUP -> {ownerSub, tokenId}.
+    No entityType, so it never shows up in the byEntity admin lists."""
+    return f"APITOKENHASH#{tokenHash}"
+
+
+TOKEN_HASH_SK = "LOOKUP"
+
+
+def driveFileSk(accountId, fileId):
+    """Idempotency marker for one Google Drive file copied into an idea."""
+    return f"DRIVEFILE#{accountId}#{fileId}"
+
+
+def updateItem(ownerSub, sk, **kwargs):
+    """Thin pass-through to Table.update_item on one owner's item. Callers
+    pass UpdateExpression / ConditionExpression (boto3 conditions objects) /
+    ExpressionAttributeValues; values go through toDynamo (no raw floats)."""
+    if "ExpressionAttributeValues" in kwargs:
+        kwargs["ExpressionAttributeValues"] = toDynamo(kwargs["ExpressionAttributeValues"])
+    return _tbl().update_item(Key={"PK": ownerPk(ownerSub), "SK": sk}, **kwargs)
+
+
+def getRaw(pk, sk):
+    resp = _tbl().get_item(Key={"PK": pk, "SK": sk})
+    return resp.get("Item")
+
+
+def putRaw(item, mustNotExist=False):
+    kwargs = {"Item": toDynamo(item)}
+    if mustNotExist:
+        kwargs["ConditionExpression"] = "attribute_not_exists(PK)"
+    _tbl().put_item(**kwargs)
+
+
+def deleteRaw(pk, sk):
+    _tbl().delete_item(Key={"PK": pk, "SK": sk})
+
+
+def queryEntityWithAttr(entityType, attrName):
+    """Every item of one entity type that has `attrName` set (e.g. accounts
+    with a driveFolderId) -- byEntity GSI, no Scan."""
+    return _queryAll(
+        IndexName=INDEX_BY_ENTITY,
+        KeyConditionExpression=Key("entityType").eq(entityType),
+        FilterExpression=Attr(attrName).exists(),
+    )
+
+
+def isConditionFailed(err):
+    resp = getattr(err, "response", None) or {}
+    return resp.get("Error", {}).get("Code") == "ConditionalCheckFailedException"

@@ -20,6 +20,8 @@ locals {
     feedsApi           = aws_lambda_function.feedsApi.function_name
     feedsFetcher       = aws_lambda_function.feedsFetcher.function_name
     contentApi         = aws_lambda_function.contentApi.function_name
+    contentGenerate    = aws_lambda_function.contentGenerate.function_name
+    contentDrivePoller = aws_lambda_function.contentDrivePoller.function_name
   }
 }
 

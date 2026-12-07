@@ -158,3 +158,244 @@ Instagram account that the social module has configured:
 - Imported accounts have `source = "social-import"` and keep using the social
   module's token. `hasToken` reflects only a Content Studio token at the path
   above, so the UI labels imported accounts as using the social module's token.
+
+---
+
+# Generate pipeline (JIN-12): ingest → script pack → Drafts
+
+Task 2 of 4. Turns an **Idea** into **Drafts** (Reel, carousel, single
+image, Story) for one IG account.
+
+- Backend: `src/lambda/content/` — `ideas.py` (idea ops + status moves),
+  `idea_routes.py` (owner routes), `machine.py` + `tokens.py` (machine API),
+  `scriptpack.py` (schema), `media.py` (S3 uploads), `queue.py`,
+  `generate.py` (worker), `render.py` (ffmpeg argv builders),
+  `providers/` (Polly TTS, Pexels b-roll, null LLM, off-by-default
+  lip-sync), `budget.py` (monthly spend guard), `drive.py` +
+  `drive_poller.py` (Google Drive), `integrations.py` (optional keys).
+- Infra: `infra/content_generate.tf` (+ env vars on the API Lambda in
+  `content.tf`, two log groups in `logs.tf`), render image
+  `infra/content-render/Dockerfile`.
+- SPA: `/content/ideas` (Ideas) and `/content/settings` (API tokens,
+  integrations, music).
+
+## Flow
+
+1. **Ingest.** The owner creates an idea (title, notes, links) for one of
+   their accounts and uploads photos/clips straight to S3 (presigned POST).
+   Accounts with a `driveFolderId` also get new Drive files copied in every
+   15 minutes (see *Google Drive*).
+2. **Script.** A Claude routine (JIN-17) lists ideas awaiting a script
+   through the machine API and submits a **script pack**. If the pack has a
+   `sonovidPrompt`, the idea waits (`awaitingSonovid`) until the sonovid
+   worker (JIN-16) attaches a clip; otherwise generation is queued at once.
+3. **Generate.** `idea → generating` (attempt += 1) and a message
+   `{ownerSub, ideaId, attempt}` goes to SQS `fus-content-generate`. The
+   container Lambda `fus-content-generate` renders each format in the pack
+   and creates one Draft per format.
+4. **Review.** Drafts land in `pending_approval` for JIN-13's approval
+   queue. The idea goes `pending_approval` if at least one draft rendered,
+   else `failed` with `failureReason`.
+
+The SPA's **Generate now / Regenerate** button calls
+`POST /content/ideas/{ideaId}/generate`. Every move is checked with
+`models.canTransition` and written conditionally on the status read:
+
+| From | Path into `generating` |
+|---|---|
+| `idea` | `idea → generating` |
+| `failed`, `rejected` | `→ idea → generating` |
+| `generating` older than 30 min (worker died / DLQ) | `→ failed → idea → generating` |
+| anything else | 409 |
+
+Idempotency: the worker ignores a message unless the idea is `generating`
+with the same `generateAttempt`, claims the attempt with a conditional
+write (stale after 16 min), and uses deterministic draft ids
+(`uuid5(owner, idea, attempt, format)`), so redeliveries reuse drafts and
+skip finished ones. The worker catches render errors itself (no SQS retry
+storm); `maxReceiveCount` 3 → DLQ `fus-content-generate-dlq`.
+
+## Machine API (JIN-16 / JIN-17)
+
+**Auth choice: per-user API tokens, not Cognito client credentials.** A
+client-credentials token has no user `sub`, so it can't be scoped to one
+owner without an extra mapping; a per-user token *is* that mapping.
+
+- Owners create / list / revoke tokens in **Content → Settings**
+  (`GET/POST /content/tokens`, `DELETE /content/tokens/{tokenId}`, JWT).
+  At most **5 active** per owner.
+- Token: `fus_ct_` + 43 url-safe base64 chars (32 random bytes), shown
+  **once** at creation. Only its SHA-256 is stored, with `ownerSub`,
+  `tokenId`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `revoked`.
+- Scopes: `ideas:read`, `scripts:write`, `media:write`.
+- Gateway routes under `/content/machine/*` are **authorization NONE**; the
+  Lambda authenticates every call: `Authorization: Bearer <token>` →
+  SHA-256 → keyed GetItem on `APITOKENHASH#{hash}` (+ `hmac.compare_digest`)
+  → owner's token record not revoked → scope → **the owner still passes the
+  Content gate** (Cognito user exists, enabled, same sub, AND either the
+  `Content` membership check in `access.py` or the Cognito `admin` group).
+  401 = missing/bad/revoked token, 403 = wrong scope or owner lost access.
+- All reads/writes are in the token owner's partition; another owner's id
+  answers **404**. The token is never logged.
+
+| Method + path | Scope | Notes |
+|---|---|---|
+| `GET /content/machine/ideas[?accountId=]` | `ideas:read` | ideas in status `idea` with no script pack, oldest first; each has `account {accountId, handle, displayName, styleProfile}` and `media[]` descriptions |
+| `GET /content/machine/ideas/{ideaId}` | `ideas:read` | one idea (incl. `scriptPack`, `status`, `failureReason`) |
+| `PUT /content/machine/ideas/{ideaId}/script-pack` | `scripts:write` | body = script pack. Only while status is `idea`. 400 `{errors:[...]}` on schema errors. Response `{ideaId, status, generationQueued, awaitingSonovid}` |
+| `GET /content/machine/sonovid-requests[?accountId=]` | `ideas:read` | `{requests:[{ideaId, accountId, title, sonovidPrompt, account}]}` — packs that want a clip not attached yet |
+| `POST /content/machine/ideas/{ideaId}/media/upload-url` | `media:write` | body `{contentType, size?, filename?, description?, source: owner\|gemini\|sonovid, isAiGenerated?}` → `{mediaId, upload:{url, fields, method:"POST", fileField:"file"}, maxBytes, expiresIn}` |
+| `POST /content/machine/ideas/{ideaId}/media/{mediaId}/confirm` | `media:write` | after the upload; attaches it. A `sonovid` clip for an idea that is waiting on one queues generation (`generationQueued: true`) |
+
+Upload: `POST` multipart/form-data to `upload.url` with every `fields`
+entry first and the file last as `file`. The presigned policy pins the key,
+`Content-Type`, size (`content-length-range`) and the `x-amz-meta-source` /
+`x-amz-meta-ai` fields, so S3 itself enforces the limits; confirm HEADs the
+object and re-checks (a bad object is deleted, 400). `gemini` and `sonovid`
+media are always recorded as AI-generated.
+
+Limits: images `image/jpeg|png|webp` ≤ 25 MB; video `video/mp4|quicktime`
+≤ 300 MB; music `audio/mpeg|mp4|aac|wav` ≤ 30 MB; 40 media per idea; 20
+music tracks.
+
+## Script pack
+
+Strict (unknown fields at any level → 400; every problem listed):
+
+```json
+{
+  "angle": "≤300 chars, required",
+  "reel": {
+    "voiceover": [{"text": "≤300", "durationSec": 0.5-60}],
+    "shots": [{"description": "≤500", "durationSec": 0.5-60,
+               "mediaId": "<attached media id>", "brollQuery": "≤100"}]
+  },
+  "carousel": {"slides": [{"heading": "≤120", "body": "≤600", "mediaId": "…"}]},
+  "image": {"heading": "≤120", "body": "≤600", "mediaId": "…"},
+  "story": {"text": "≤250", "mediaId": "…"},
+  "caption": "required (may be empty)",
+  "hashtags": ["#tag", "tag"],
+  "imagePrompts": ["≤1000 each, ≤10"],
+  "sonovidPrompt": "≤1000, optional"
+}
+```
+
+- At least one of `reel` / `carousel` / `image` / `story`; one Draft per
+  format present.
+- Reel: 1–20 voiceover lines and 1–30 shots, each list totalling ≤ 60 s.
+- Carousel: 1–10 slides.
+- Hashtags are normalised (`#`, lowercase, letters/digits/`_`), de-duped,
+  max 30. `caption + "\n\n" + hashtags` must fit IG's 2,200 characters.
+- Any `mediaId` must already be attached to the idea. Whole pack ≤ 64 KB.
+
+## Draft (read by JIN-13's approval queue)
+
+`PK=OWNER#{sub}`, `SK=DRAFT#{draftId}`, `entityType=DRAFT`:
+
+| Field | Meaning |
+|---|---|
+| `draftId`, `ideaId`, `accountId`, `ownerSub`, `attempt` | ids; `draftId = uuid5(owner:idea:attempt:format)` |
+| `format` | `REELS` \| `CAROUSEL` \| `IMAGE` \| `STORIES` |
+| `status` | `generating` → `pending_approval`, or `failed` |
+| `failureReason` | set when `failed` |
+| `mediaKeys` | S3 keys in the content bucket, `content/{sub}/drafts/{draftId}/…`: `reel.mp4`; `slide-01.jpg`…; `image.jpg`; `story.jpg` |
+| `mediaType`, `width`, `height`, `durationSec` | `VIDEO`/`CAROUSEL`/`IMAGE`/`STORIES`; 1080x1920 (Reel/Story) or 1080x1350; Reel length |
+| `caption`, `hashtags`, `captionFull` | `captionFull` = what to post (caption + blank line + hashtags) |
+| `is_ai_generated` | true if any media used in THIS draft was AI-generated (gemini / sonovid / Drive `ai-*`). Named after the Graph API field. The Polly voiceover does not set it. |
+| `brollAttribution` | `[{provider:"pexels", videoId, sourceUrl, photographer, photographerUrl, query}]` — credit required by Pexels |
+| `sourceMediaIds` | idea media used |
+| `warnings` | non-fatal: Pexels not configured, no music bed, sonovid clip missing, … |
+| `voice` | `{provider:"polly", engine:"neural", voiceId}` (Reels) |
+| `createdAt`, `updatedAt`, `generatedAt` | |
+
+The idea records `draftIds` (last attempt), `warnings`, `failureReason`.
+`GET /content/ideas/{ideaId}/detail` returns the idea, its account handle
+and every draft with short-lived `mediaUrls`.
+
+## Render
+
+Container Lambda `fus-content-generate` (Python 3.13 base + static ffmpeg
+7.1 + DejaVu Sans Bold), 3,008 MB, 4 GB `/tmp`, 15 min timeout, **at most 2
+concurrent** (SQS event source `maximum_concurrency = 2`). All ffmpeg
+commands are argv lists built by pure functions in `render.py` (tested in
+`tests/test_content_render.py`, and end-to-end against real ffmpeg by
+`content/render_smoke.py` in PR Check's `content-render-image` job).
+
+- **Reel** 1080x1920 H.264/AAC, ≤ 60 s: Polly **neural** voiceover, one
+  request per line (voice `contentPollyVoice`, default `Matthew`); each
+  line's caption burned in while it plays; shots from the named media, else
+  Pexels b-roll (`brollQuery`), else unused idea media, else a Pexels search
+  on the shot description, else a plain background. Music bed: one of the
+  owner's tracks under `content/{sub}/music/` (upload in Settings),
+  looped at low volume under the voice. **No copyrighted audio is in the
+  repo**; no track → voice only + warning.
+- **Carousel / Image** 1080x1350 JPG, **Story** 1080x1920 JPG: background
+  from the named media / idea images, heading + body over a dark band.
+
+### How the image is built and deployed
+
+There was no container Lambda in this repo before. `null_resource.contentRenderImage`
+(`infra/content_generate.tf`) runs `docker build` + `docker push` on the
+deploy runner during `terraform apply`, tagged with a hash of the
+Dockerfile and every `content/**/*.py` + `common/**/*.py`. A code change
+→ new tag → the function's `image_uri` changes → Terraform updates the
+function. ECR repo `fus-content-render` keeps the 3 newest images. The
+deploy roles get an inline policy (ECR, SQS, event source mappings)
+because the shared managed policy is at IAM's size limit.
+
+## Google Drive
+
+Optional per account: set `driveFolderId` on the account and share that
+folder with the service account's email (Viewer). Every 15 minutes
+`fus-content-drive-poller` lists each such folder (read-only scope, plain
+HTTPS + an RS256 service-account JWT; `cryptography` from the existing
+tools layer) and copies new image/video files (≤ the upload limits, max 10
+per account per run) into the account's **Drive inbox idea** — the newest
+`origin=drive` idea still in `idea` with no script pack, or a new one
+("Google Drive upload YYYY-MM-DD"). Idempotent on the Drive file id (marker
+item `DRIVEFILE#{accountId}#{fileId}`; released if a copy fails so the next
+run retries). Files named `ai-*`, `ai_*` or containing `gemini` are marked
+AI-generated.
+
+## SSM parameters the owner creates (none are created by Terraform)
+
+| Name | Type | Used by | While missing |
+|---|---|---|---|
+| `/funkedupshift/content/pexels/api-key` | SecureString | generate Lambda (b-roll) | b-roll skipped; Draft warning "pexels not configured"; render still succeeds |
+| `/funkedupshift/content/google-drive/service-account-json` | SecureString (the JSON key file) | Drive poller | poller logs "Google Drive: not configured" and exits 0; SPA shows "Google Drive: not configured" |
+
+```bash
+aws ssm put-parameter --type SecureString --key-id alias/aws/ssm \
+  --name /funkedupshift/content/pexels/api-key --value "$PEXELS_API_KEY"
+aws ssm put-parameter --type SecureString --key-id alias/aws/ssm \
+  --name /funkedupshift/content/google-drive/service-account-json \
+  --value "file://service-account.json"
+```
+
+Status is visible in **Content → Settings** (`GET /content/integrations`,
+an existence check without decryption).
+
+## LLM and lip-sync providers
+
+- `providers/llm.py`: interface only; `getProvider()` returns `NullLLM`.
+  Scripts come from JIN-17 via the machine API, so no LLM key or spend.
+- `providers/lipsync.py`: **off** (`CONTENT_LIPSYNC_ENABLED=false`, and no
+  provider implementation ships; the generate role can't read the lipsync
+  fal key). Any future paid call must go through `runWithBudget()`, which
+  uses `budget.py`: a **per-user monthly** allowance (`BUDGET#LIPSYNC`
+  item, integer cents stored as Decimal, atomic conditional reserve, **$0
+  default** = no item = refused, reset each UTC month keyed on `YYYY-MM`).
+
+## Cost (estimate, ~30 Reels + 30 stills a month)
+
+| Item | Estimate |
+|---|---|
+| Polly neural ($16 / 1M chars; ~900 chars per Reel) | ~$0.45 |
+| Render Lambda (3 GB × ~2 min × 60 runs ≈ 21k GB-s) | ~$0.35 |
+| Drive poller (2,880 runs × 512 MB × ~2 s) | ~$0.05 |
+| ECR (3 images × ~350 MB) | ~$0.10 |
+| SQS (event-source long polling, ~0.7M requests; first 1M free) | $0–0.30 |
+| S3 media + drafts (few GB) | ~$0.10 |
+| **Total** | **≈ $1–1.50 / month** |
+
+Pexels and the Google Drive API are free. No LLM or fal spend (both off).
