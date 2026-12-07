@@ -248,8 +248,20 @@ the allowance is too small for the plan, so the reserve would be too:
   naming `SONOVID_CREDIT_ALLOWANCE`, then the job continues;
 - **`SONOVID_CREDIT_FLOOR`** set: no check.
 
-A display such as `6,750 / 7,500 credits used` is usage, not a balance: it
-is not read as a balance or a total (the balance is unreadable, exit 6).
+The balance is unreadable (exit 6, nothing submitted) when the balance
+element:
+
+- has any **used / usage / spent / consumed** wording anywhere, e.g.
+  `6,750 / 7,500 credits used`, `Used 6,750 / 7,500 credits`,
+  `Usage: 6,750 / 7,500 credits` or `6,750 of 7,500 credits consumed`,
+  including a usage word glued on (`1,250 creditsSpent`, `totalUsed …`,
+  `1,250 CREDITSUSED`). That is usage, not a balance, so no balance or
+  total is read from it (`unused`, `unspent` and `misusage` don't count);
+- has **lowercase text glued straight after "credit(s)"**, e.g.
+  `5,000 credited` or `1 creditor` (another word, not the credits unit).
+  The exceptions are `left` and `remaining` (`1,250 creditsleft` reads
+  1250). Uppercase glued text is the next UI label and still parses
+  (`1,250 creditsTop up` reads 1250).
 
 `run` with an empty queue does not check the session, so use `healthcheck`
 to catch an expired SSO session early.

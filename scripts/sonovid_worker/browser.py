@@ -41,18 +41,30 @@ def _int(s):
     return int(s.replace(",", ""))
 
 
+def _shows_usage(text):
+    return re.search(S.CREDIT_USAGE_REGEX, text, re.I) is not None
+
+
 def parse_credits(text):
-    """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None unless the text has the "N credits" shape."""
-    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text or "", re.I)
+    """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None unless the text has the "N credits" shape.
+
+    None whenever the text says "used" anywhere: a usage count must never be read as the balance."""
+    text = text or ""
+    if _shows_usage(text):
+        return None
+    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
     if m:
         return _int(m.group(1))
-    m = re.search(S.CREDIT_BALANCE_REGEX, text or "", re.I)
+    m = re.search(S.CREDIT_BALANCE_REGEX, text, re.I)
     return _int(m.group(1)) if m else None
 
 
 def parse_credit_allowance(text):
-    """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total."""
-    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text or "", re.I)
+    """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total or says "used"."""
+    text = text or ""
+    if _shows_usage(text):
+        return None
+    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
     total = _int(m.group(2)) if m else 0
     return total if total > 0 else None
 
