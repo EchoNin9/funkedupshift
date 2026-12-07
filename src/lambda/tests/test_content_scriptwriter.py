@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -221,11 +222,51 @@ def test_ai_disclosure_required_for_ai_idea_media():
     pack["imagePrompts"] = []
     pack["caption"] = "Body.\n\nMore at funkedupshift.com"
     pack["image"] = {"heading": "h", "mediaId": MEDIA_ID}
-    idea = _idea(media=[{"mediaId": MEDIA_ID, "isAiGenerated": True}])["idea"]
+    idea = _idea(media=[{"mediaId": MEDIA_ID, "kind": "image", "isAiGenerated": True}])["idea"]
     errors, _ = _rules(pack, idea)
     assert any("disclose AI visuals" in e for e in errors)
     idea["media"][0]["isAiGenerated"] = False
     assert not _rules(pack, idea)[0]
+
+
+@pytest.mark.parametrize("kind,required", [("image", True), ("video", True), ("music", False)])
+def test_ai_disclosure_required_for_unreferenced_ai_idea_media(kind, required):
+    # The renderer fills slides/shots that name no mediaId with the idea's own
+    # images and videos, so an AI visual attached to the idea needs the
+    # disclosure even when the pack never references it.
+    pack = _pack()
+    pack["imagePrompts"] = []
+    pack["caption"] = "Body.\n\nMore at funkedupshift.com"
+    assert not CS.scriptpack.referencedMediaIds(pack)
+    idea = _idea(media=[{"mediaId": MEDIA_ID, "kind": kind, "isAiGenerated": True}])["idea"]
+    errors, _ = _rules(pack, idea)
+    assert any("disclose AI visuals" in e for e in errors) is required
+    pack["caption"] += "\nVisuals: AI-generated."
+    assert not _rules(pack, idea)[0]
+
+
+def test_submit_refuses_unreferenced_ai_media_without_disclosure(monkeypatch, tmp_path):
+    pack = _pack()
+    pack["imagePrompts"] = []
+    pack["caption"] = "Body.\n\nMore at funkedupshift.com"
+    srv = FakeServer((200, _idea(media=[{"mediaId": MEDIA_ID, "kind": "image", "isAiGenerated": True}])))
+    monkeypatch.setattr(CS, "_urlopen", srv)
+    code, out, err = _run(["submit", IDEA_ID, _write(tmp_path, pack)], env=ENV)
+    assert code == 1 and "disclose AI visuals" in err and "NOT SUBMITTED" in out
+    assert [c["method"] for c in srv.calls] == ["GET"]
+
+
+def test_validate_with_idea_file_runs_media_checks(tmp_path):
+    pack = _pack()
+    pack["imagePrompts"] = []
+    pack["caption"] = "Body.\n\nMore at funkedupshift.com"
+    packPath = _write(tmp_path, pack)
+    code, _, err = _run(["validate", packPath])
+    assert code == 0 and "--idea" in err
+    ideaPath = _write(tmp_path, _idea(media=[{"mediaId": MEDIA_ID, "kind": "video", "isAiGenerated": True}]),
+                      "idea.json")
+    code, out, err = _run(["validate", packPath, "--idea", ideaPath])
+    assert code == 1 and "disclose AI visuals" in err
 
 
 def test_media_not_attached_to_idea_is_an_error():
@@ -278,8 +319,8 @@ def test_resolve_base_from_config_js():
 
     def fetch(url):
         seen.append(url)
-        return 'window.API_BASE_URL = "https://gd.example.test/";'
-    assert CS.resolveBase({}, fetchText=fetch) == "https://gd.example.test"
+        return 'window.API_BASE_URL = "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com/";'
+    assert CS.resolveBase({}, fetchText=fetch) == "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com"
     assert seen == [CS.CONFIG_JS_URL]
 
 
@@ -295,6 +336,29 @@ def test_resolve_base_fails_clearly():
     assert e.value.code == 2 and "could not be read" in str(e.value)
 
 
+@pytest.mark.parametrize("base,ok", [
+    ("https://abc123.execute-api.us-east-1.amazonaws.com/", True),
+    ("https://api.funkedupshift.com", True),
+    ("https://funkedupshift.com", True),
+    ("https://evil.example.com", False),
+    ("https://funkedupshift.com.evil.example", False),
+    ("https://notfunkedupshift.com", False),
+    ("https://abc.execute-api.us-east-1.amazonaws.com.evil.example", False),
+])
+def test_config_js_base_host_is_restricted(base, ok):
+    fetch = lambda u: f'window.API_BASE_URL = "{base}";'  # noqa: E731
+    if ok:
+        assert CS.resolveBase({}, fetchText=fetch) == base.rstrip("/")
+    else:
+        with pytest.raises(CS.CliError) as e:
+            CS.resolveBase({}, fetchText=fetch)
+        assert e.value.code == 2 and CS.BASE_ENV in str(e.value)
+
+
+def test_explicit_base_env_is_not_host_restricted():
+    assert CS.resolveBase({CS.BASE_ENV: "https://staging.example.test"}) == "https://staging.example.test"
+
+
 def test_resolve_base_requires_https():
     with pytest.raises(CS.CliError) as e:
         CS.resolveBase({CS.BASE_ENV: "http://api.example.test"})
@@ -302,9 +366,9 @@ def test_resolve_base_requires_https():
 
 
 def test_resolve_base_fetches_config_js_over_http_layer(monkeypatch):
-    srv = FakeServer((200, 'window.API_BASE_URL = "https://gd.example.test/";'))
+    srv = FakeServer((200, 'window.API_BASE_URL = "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com/";'))
     monkeypatch.setattr(CS, "_urlopen", srv)
-    assert CS.resolveBase({}) == "https://gd.example.test"
+    assert CS.resolveBase({}) == "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com"
     assert "Authorization" not in srv.calls[0]["headers"]
 
 
@@ -328,7 +392,7 @@ def test_auth_errors_explain_and_never_echo_token(monkeypatch, status, phrase):
     srv = FakeServer((status, {"error": f"bad token {TOKEN}"}))
     monkeypatch.setattr(CS, "_urlopen", srv)
     code, out, err = _run(["list"], env=ENV)
-    assert code == 1
+    assert code == CS.EXIT_AUTH == 3
     assert phrase in err
     assert TOKEN not in out + err
     assert srv.calls[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
@@ -403,11 +467,11 @@ def test_persistent_5xx_exits_2(monkeypatch):
     assert code == 2 and "HTTP 503" in err and len(srv.calls) == 2
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409])
-def test_never_retries_4xx(monkeypatch, status):
+@pytest.mark.parametrize("status,code", [(400, 1), (401, 3), (403, 3), (404, 1), (409, 1)])
+def test_never_retries_4xx(monkeypatch, status, code):
     srv = FakeServer((status, {"error": "no"}))
     monkeypatch.setattr(CS, "_urlopen", srv)
-    assert _run(["list"], env=ENV)[0] == 1
+    assert _run(["list"], env=ENV)[0] == code
     assert len(srv.calls) == 1
 
 
@@ -495,3 +559,135 @@ def test_example_is_untouched_by_tests():
     # guard: tests deep-copy; the committed example must stay valid on its own
     pack = _pack()
     assert CS.validatePack(copy.deepcopy(pack))[1] == []
+
+
+# --- redirects (real urllib opener against a local server) -------------------------
+
+
+@pytest.fixture
+def redirectServer():
+    import http.server
+    import threading
+
+    hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            hits.append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/content"):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_port}", hits
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_redirect_is_refused_and_token_not_resent(monkeypatch, redirectServer):
+    base, hits = redirectServer
+    monkeypatch.setattr(CS, "_urlopen", CS._openUrl)  # the real transport, local server only
+    with pytest.raises(CS.ApiError) as e:
+        CS.request("GET", base + "/content/machine/ideas", token=TOKEN)
+    assert e.value.code == 2 and "redirect" in str(e.value)
+    assert TOKEN not in str(e.value)
+    assert hits == [("/content/machine/ideas", f"Bearer {TOKEN}")]  # /elsewhere never requested
+
+
+def test_redirect_exits_2_through_cli(monkeypatch):
+    srv = FakeServer(urllib.error.HTTPError(BASE + "/content/machine/ideas", 302, "Found",
+                                            {"Location": "http://evil.example/x"}, io.BytesIO(b"")))
+    monkeypatch.setattr(CS, "_urlopen", srv)
+    code, out, err = _run(["list"], env=ENV)
+    assert code == 2 and "refusing to follow" in err and "evil.example" in err
+    assert len(srv.calls) == 1 and TOKEN not in out + err
+
+
+def test_tokenless_requests_may_follow_redirects(monkeypatch, redirectServer):
+    base, hits = redirectServer
+    monkeypatch.setattr(CS, "_urlopen", CS._openUrl)
+    assert CS.request("GET", base + "/content/x") == (200, {"ok": True})
+    assert [h[0] for h in hits] == ["/content/x", "/elsewhere"]
+
+
+# --- contract: the CLI's requests through the real machine API router -------------
+
+from tests.content_gen_env import _event, genEnv, makeIdea, makeToken  # noqa: E402,F401
+
+
+class RouterTransport:
+    """Turns the CLI's urllib.Request into an API Gateway event for the real
+    content.routes.handler (and so content.machine.route)."""
+
+    def __init__(self):
+        from content import routes
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, req, timeout=None):
+        assert timeout
+        parts = urllib.parse.urlsplit(req.full_url)
+        assert parts.scheme + "://" + parts.netloc == BASE
+        qs = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()} or None
+        headers = {k.lower(): v for k, v in req.header_items()}
+        raw = req.data.decode() if req.data else None
+        path = urllib.parse.unquote(parts.path)
+        self.calls.append((req.get_method(), path, qs))
+        resp = self.routes.handler(_event(req.get_method(), path, sub=None, qs=qs, headers=headers, raw=raw), None)
+        body = resp["body"].encode() if isinstance(resp["body"], str) else resp["body"]
+        if resp["statusCode"] >= 400:
+            raise urllib.error.HTTPError(req.full_url, resp["statusCode"], "err", {}, io.BytesIO(body))
+        return _Resp(resp["statusCode"], body)
+
+
+def test_contract_list_get_submit_through_machine_router(monkeypatch, genEnv):  # noqa: F811
+    token, _ = makeToken(scopes=("ideas:read", "scripts:write"))
+    idea = makeIdea(title="Voice note to to-do list")
+    env = {CS.TOKEN_ENV: token, CS.BASE_ENV: BASE}
+    transport = RouterTransport()
+    monkeypatch.setattr(CS, "_urlopen", transport)
+
+    code, out, err = _run(["list", "--account-id", idea["accountId"]], env=env)
+    assert code == 0, err
+    listed = json.loads(out)["ideas"]
+    assert [i["ideaId"] for i in listed] == [idea["ideaId"]]
+    assert listed[0]["account"]["accountId"] == idea["accountId"]
+
+    code, out, err = _run(["get", idea["ideaId"]], env=env)
+    assert code == 0, err
+    assert json.loads(out)["idea"]["status"] == "idea"
+
+    code, out, err = _run(["submit", idea["ideaId"], str(EXAMPLE)], env=env)
+    assert code == 0, err
+    result = json.loads(out)
+    assert result["ideaId"] == idea["ideaId"] and result["awaitingSonovid"] is False
+    assert [c[0] for c in transport.calls] == ["GET", "GET", "GET", "PUT"]
+
+    # Once submitted, the idea is no longer listed and a resubmit is refused before any PUT.
+    assert json.loads(_run(["list"], env=env)[1])["ideas"] == []
+    n = len(transport.calls)
+    code, out, err = _run(["submit", idea["ideaId"], str(EXAMPLE)], env=env)
+    assert code == 1 and "NOT SUBMITTED" in err
+    assert [c[0] for c in transport.calls[n:]] == ["GET"]
+    assert TOKEN not in out + err and token not in out + err
+
+
+def test_contract_wrong_scope_exits_3(monkeypatch, genEnv):  # noqa: F811
+    token, _ = makeToken(scopes=("media:write",))
+    monkeypatch.setattr(CS, "_urlopen", RouterTransport())
+    code, out, err = _run(["list"], env={CS.TOKEN_ENV: token, CS.BASE_ENV: BASE})
+    assert code == 3 and "403" in err and token not in out + err

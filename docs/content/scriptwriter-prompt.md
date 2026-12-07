@@ -72,8 +72,10 @@ RULES
    image: {heading, body}. story: {text <=250 chars}. Any of them may carry a
    mediaId from the attached media list.
 6. caption: plain text, no #hashtags inside it. Its last line is a call to
-   action mentioning funkedupshift.com. If the pack uses imagePrompts, a
-   sonovidPrompt or any AI-generated attached media, add a final line
+   action mentioning funkedupshift.com. If the pack has imagePrompts or a
+   sonovidPrompt, or ANY attached image or video above is AI-generated
+   (even one you don't reference: the renderer fills slides and shots that
+   name no mediaId with the idea's own images and videos), add a final line
    "Visuals: AI-generated." after the call to action.
 7. hashtags: 15-25 unique tags, a mix of broad, niche and brand; always
    include #funkedupshift.

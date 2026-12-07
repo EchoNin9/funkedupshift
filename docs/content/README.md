@@ -318,18 +318,30 @@ run lists ideas awaiting a script, writes a pack for up to 5 of them
 - **Prompt template** + worked example: `docs/content/scriptwriter-prompt.md`,
   `docs/content/examples/script-pack-example.json`.
 - **CLI** (stdlib only): `python3 scripts/content_scriptwriter.py
-  list [--account-id X] | get IDEA_ID | validate PACK.json |
+  list [--account-id X] | get IDEA_ID | validate PACK.json [--idea IDEA.json] |
   submit IDEA_ID PACK.json [--dry-run]`. `validate` runs the server schema
   (`content.scriptpack`) locally plus the house rules the server doesn't
   enforce (15–25 hashtags, caption ends with a funkedupshift.com call to
   action, AI-visuals disclosure, no engagement bait = errors; brand tag,
   aspect ratio in image prompts, voiceover/shot timing = warnings). `submit`
   refuses on any error and re-checks that the idea is still `idea` with no
-  pack. Exit codes: 0 ok, 1 validation / HTTP 4xx, 2 config / network /
-  HTTP 5xx. One retry on 5xx or network errors, never on 4xx.
+  pack. One retry on 5xx or network errors, never on 4xx. Exit codes: 0 ok,
+  1 validation / HTTP 4xx, 2 config / network / redirect / HTTP 5xx,
+  3 HTTP 401/403 (token missing, revoked or under-scoped: the routine stops).
+- The AI-visuals disclosure ("Visuals: AI-generated.") is required when the
+  pack has `imagePrompts` or a `sonovidPrompt`, or the idea has **any**
+  AI-generated image or video attached, referenced or not: the renderer
+  fills slides and shots that name no `mediaId` with the idea's own images
+  and videos. The idea-media part runs at `submit` (and in `validate` with
+  `--idea`).
 - Config is environment-only: `FUS_CONTENT_API_TOKEN` (required, never a CLI
-  argument, never printed) and optional `FUS_CONTENT_API_BASE` (default: read
-  `window.API_BASE_URL` from `https://funkedupshift.com/config.js`).
+  argument, never printed) and `FUS_CONTENT_API_BASE`. **The routine should
+  set `FUS_CONTENT_API_BASE` explicitly** (today
+  `https://gd6m8kct88.execute-api.us-east-1.amazonaws.com`). If it's unset
+  the CLI reads `window.API_BASE_URL` from `https://funkedupshift.com/config.js`
+  and accepts only an `*.execute-api.<region>.amazonaws.com` or
+  funkedupshift.com host. Requests that carry the token never follow HTTP
+  redirects, so the token is never re-sent to another host.
 
 **Owner setup:** create a machine token in **Content → Settings** with scopes
 `ideas:read` + `scripts:write`, and store it as the Paperclip company secret

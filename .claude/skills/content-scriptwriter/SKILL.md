@@ -24,12 +24,14 @@ worked example: `docs/content/scriptwriter-prompt.md`,
 2. **The token is a secret.** `FUS_CONTENT_API_TOKEN` comes from the Paperclip company secret
    of the same name. Never print it, echo it, put it in a file, a comment, a task or a summary,
    and never pass it as an argument. The CLI only reads it from the environment.
-   `FUS_CONTENT_API_BASE` is optional. Without it, the CLI reads `window.API_BASE_URL` from
-   `https://funkedupshift.com/config.js`.
-3. **401 / 403 means stop.** 401: the token is missing, invalid or revoked. 403: the token
-   lacks `ideas:read` / `scripts:write`, or its owner lost Content access. Don't retry, and
-   don't try other ideas. End the run and report it (without the token). The owner fixes it in
-   Content → Settings.
+   `FUS_CONTENT_API_BASE` should be set by the routine. Without it, the CLI reads
+   `window.API_BASE_URL` from `https://funkedupshift.com/config.js` and accepts only an API
+   Gateway (`*.execute-api.<region>.amazonaws.com`) or funkedupshift.com host. Requests carrying
+   the token never follow redirects (a 3xx exits 2).
+3. **401 / 403 (exit code 3) means stop.** 401: the token is missing, invalid or revoked.
+   403: the token lacks `ideas:read` / `scripts:write`, or its owner lost Content access. Don't
+   retry, and don't try other ideas. End the run and report it (without the token). The owner
+   fixes it in Content → Settings.
 4. **One shot per idea.** Submit only when the idea's `status` is `idea` and it has no
    `scriptPack`. `list` only returns those, and `submit` re-checks with a GET and refuses
    otherwise. Never resubmit. If a submit answers 409, run `get` and report what you find.
@@ -38,16 +40,23 @@ worked example: `docs/content/scriptwriter-prompt.md`,
    and the idea's own media and stock b-roll can't do the job.
 6. **`mediaId` must be one of the idea's own `media[].mediaId`.** Never invent ids. For stock
    footage use `brollQuery` (a short Pexels search phrase) on a Reel shot.
-7. **Exit codes.** `0` ok. `1` means validation failed, bad input or an HTTP 4xx: fix the pack
-   or skip the idea. `2` means config, network or HTTP 5xx: the CLI has already retried once,
-   so stop the run and report it.
+7. **Exit codes.** `0` ok. `1` means validation failed, bad input or an HTTP 4xx other than
+   401/403: fix the pack or skip the idea. `2` means config, network, a redirect or HTTP 5xx:
+   the CLI has already retried once, so stop the run and report it. `3` means HTTP 401/403:
+   stop the whole run (gotcha 3).
+8. **Scratch files go outside the repo.** At the start of the run make one scratch directory,
+   `SCRATCH=$(mktemp -d)`, and write every pack and idea file there. Never write into the
+   clone, so the routine leaves no untracked files behind.
 
 ## Procedure (one routine run)
 
+0. `SCRATCH=$(mktemp -d)` (gotcha 8).
 1. `python3 scripts/content_scriptwriter.py list` prints `{"ideas": [...]}`, oldest first.
    - If the list is empty, say "No ideas awaiting a script." and stop.
    - Take the **first 5** (oldest first). Leave the rest for the next run.
-2. For each idea, read everything:
+2. For each idea, save it with
+   `python3 scripts/content_scriptwriter.py get <ideaId> > "$SCRATCH/<ideaId>.idea.json"` and
+   read everything:
    - `title`, `notes`, `links`.
    - `media[]`: `mediaId`, `kind`, `description`, `source`, `isAiGenerated`.
    - `account.handle` and `account.styleProfile` (`notes` holds tone, emoji use, banned
@@ -56,14 +65,16 @@ worked example: `docs/content/scriptwriter-prompt.md`,
      from the notes and say so in the report.
    - Decide the content type: funny AI "slop" video, AI skills review, or AI tooling
      explainer (see below).
-3. **Write the pack** to a scratch file, `WD/<ideaId>.json`, following the rules below. The
+3. **Write the pack** to `"$SCRATCH/<ideaId>.json"`, following the rules below. The
    prompt template in `docs/content/scriptwriter-prompt.md` lays out the inputs and the
    strict JSON shape.
-4. **Validate:** `python3 scripts/content_scriptwriter.py validate WD/<ideaId>.json`.
+4. **Validate:** `python3 scripts/content_scriptwriter.py validate "$SCRATCH/<ideaId>.json"
+   --idea "$SCRATCH/<ideaId>.idea.json"` (with `--idea` it also runs the checks against the
+   idea's own media).
    - Fix every `ERROR` and validate again.
    - Fix `WARNING`s too unless you have a reason not to (put the reason in the report).
    - After 3 failed attempts, skip the idea and report the remaining errors.
-5. **Submit:** `python3 scripts/content_scriptwriter.py submit <ideaId> WD/<ideaId>.json`.
+5. **Submit:** `python3 scripts/content_scriptwriter.py submit <ideaId> "$SCRATCH/<ideaId>.json"`.
    - Success prints `{ideaId, status, generationQueued, awaitingSonovid}`.
    - A server 400 prints its `errors`: fix them and submit once more, at most.
 6. **Final summary**, one row per idea:
@@ -86,7 +97,7 @@ only print a message.
 | **15–25 hashtags** after de-duplication (the server allows 0–30) | ERROR |
 | Mix broad, niche and brand tags; include `#funkedupshift` | WARNING |
 | No `#tags` inside the caption (the server appends `hashtags`) | WARNING |
-| AI visuals disclosed in the caption (e.g. `Visuals: AI-generated.`) when there are any `imagePrompts`, a `sonovidPrompt`, or any referenced idea media with `isAiGenerated` | ERROR |
+| AI visuals disclosed in the caption (e.g. `Visuals: AI-generated.`) when the pack has `imagePrompts` or a `sonovidPrompt`, or the idea has **any** attached image/video with `isAiGenerated`, referenced or not (the renderer fills slides and shots that name no `mediaId` with the idea's own images and videos). `imagePrompts` aren't used by the renderer; they count because the owner makes Gemini images from them for this post | ERROR (idea media: with `--idea` and at submit) |
 | No engagement bait ("tag a friend", "like if…", "comment YES"…) | ERROR (phrase list) |
 | `imagePrompts` state the aspect ratio: 4:5 feed, 9:16 Reel/Story | WARNING |
 | `mediaId`s belong to the idea | ERROR (at submit; the server checks too) |

@@ -12,7 +12,7 @@ Stdlib only (urllib, json, argparse), so it runs anywhere python3 does.
 
     content_scriptwriter.py list [--account-id ID]
     content_scriptwriter.py get IDEA_ID
-    content_scriptwriter.py validate PACK.json
+    content_scriptwriter.py validate PACK.json [--idea IDEA.json]
     content_scriptwriter.py submit IDEA_ID PACK.json [--dry-run]
 
 Configuration (environment only):
@@ -20,16 +20,24 @@ Configuration (environment only):
     FUS_CONTENT_API_TOKEN  machine token (fus_ct_...), scopes ideas:read +
                            scripts:write. Never a CLI argument, never
                            printed, never put in error output.
-    FUS_CONTENT_API_BASE   API base URL (https). If unset it is read from
-                           window.API_BASE_URL in https://funkedupshift.com/config.js.
+    FUS_CONTENT_API_BASE   API base URL (https). Set it explicitly for the
+                           routine. If unset it is read from window.API_BASE_URL
+                           in https://funkedupshift.com/config.js, and then only
+                           an API Gateway (*.execute-api.<region>.amazonaws.com)
+                           or funkedupshift.com host is accepted.
+
+Requests that carry the token never follow HTTP redirects (urllib would
+re-send the Authorization header to wherever a 3xx points); a 3xx is an
+error (exit 2).
 
 Validation = the server's schema (content.scriptpack.validateScriptPack,
 imported from src/lambda) PLUS house rules the server does not enforce
 (see houseRules()). House-rule ERRORS block submit just like schema errors;
 WARNINGS are printed and do not block.
 
-Exit codes: 0 ok; 1 validation error, bad input or HTTP 4xx;
-2 configuration, network or HTTP 5xx.
+Exit codes: 0 ok; 1 validation error, bad input or HTTP 4xx other than
+401/403; 2 configuration, network, redirect or HTTP 5xx; 3 HTTP 401/403 (the
+token is missing, revoked or lacks a scope: stop the whole run).
 """
 import argparse
 import json
@@ -60,6 +68,7 @@ USER_AGENT = "funkedupshift-content-scriptwriter/1"
 EXIT_OK = 0
 EXIT_INVALID = 1
 EXIT_ENV = 2
+EXIT_AUTH = 3
 
 # House rules (not enforced by the server; see SKILL.md "Pack content rules").
 MIN_HASHTAGS = 15
@@ -67,6 +76,7 @@ MAX_HASHTAGS = 25
 BRAND_HASHTAG = "#funkedupshift"
 CTA_DOMAIN = "funkedupshift.com"
 
+_API_HOST_RE = re.compile(r"^[a-z0-9]+\.execute-api\.[a-z0-9-]+\.amazonaws\.com$")
 _CONFIG_RE = re.compile(r"""window\.API_BASE_URL\s*=\s*["']([^"']+)["']""")
 _AI_DISCLOSURE_RE = re.compile(r"\bAI[\s\-‐‑]generated\b", re.IGNORECASE)
 _ASPECT_RE = re.compile(r"\b(4\s*:\s*5|9\s*:\s*16)\b")
@@ -112,11 +122,20 @@ def parseConfigJs(text):
     return m.group(1).strip() if m else None
 
 
-def _checkBase(base, source):
+def _trustedApiHost(host):
+    host = (host or "").lower()
+    return bool(_API_HOST_RE.match(host)) or host == CTA_DOMAIN or host.endswith("." + CTA_DOMAIN)
+
+
+def _checkBase(base, source, restrictHost=False):
     base = (base or "").strip().rstrip("/")
     parts = urllib.parse.urlsplit(base)
     if parts.scheme != "https" or not parts.hostname:
         raise CliError(f"API base URL from {source} must be an https URL (got {base[:80]!r}).", EXIT_ENV)
+    if restrictHost and not _trustedApiHost(parts.hostname):
+        raise CliError(f"API base URL from {source} has an unexpected host {parts.hostname[:80]!r} "
+                       f"(only *.execute-api.<region>.amazonaws.com or {CTA_DOMAIN}); set {BASE_ENV} explicitly.",
+                       EXIT_ENV)
     return base
 
 
@@ -132,7 +151,7 @@ def resolveBase(env, fetchText=None):
     base = parseConfigJs(text)
     if not base:
         raise CliError(f"{BASE_ENV} not set and no window.API_BASE_URL found in {CONFIG_JS_URL}.", EXIT_ENV)
-    return _checkBase(base, CONFIG_JS_URL)
+    return _checkBase(base, CONFIG_JS_URL, restrictHost=True)
 
 
 def _fetchConfigJs(url):
@@ -144,8 +163,25 @@ def _fetchConfigJs(url):
 
 # --- HTTP ---------------------------------------------------------------------
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: the 3xx surfaces as an HTTPError instead, so
+    the Authorization header is never re-sent to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_TOKEN_OPENER = urllib.request.build_opener(_RefuseRedirect)
+_PLAIN_OPENER = urllib.request.build_opener()
+
+
+def _openUrl(req, timeout):
+    opener = _TOKEN_OPENER if req.has_header("Authorization") else _PLAIN_OPENER
+    return opener.open(req, timeout=timeout)
+
+
 # Indirection so tests can swap the transport (no network in tests).
-_urlopen = urllib.request.urlopen
+_urlopen = _openUrl
 _sleep = time.sleep
 
 
@@ -189,6 +225,11 @@ def request(method, url, token=None, body=None):
                 parsed = _decode(e.read())
             except Exception:  # noqa: BLE001 - body is best effort
                 parsed = None
+            if 300 <= e.code < 400:
+                target = urllib.parse.urlsplit((e.headers.get("Location") if e.headers else None) or "")
+                raise ApiError(f"HTTP {e.code} redirect from {method} {_path(url)} "
+                               f"(to {target.hostname or 'an unknown host'}); refusing to follow it with the token. "
+                               f"Check {BASE_ENV}.", EXIT_ENV, status=e.code)
             if e.code < 500:
                 return e.code, parsed
             lastError = ApiError(f"HTTP {e.code} from {method} {_path(url)}: {_scrub(_errorText(parsed), token)}",
@@ -228,7 +269,8 @@ class Client:
         status, parsed = request(method, url, token=self._token, body=body)
         if 200 <= status < 300:
             return parsed
-        raise ApiError(_describe(status, method, path, parsed, self._token), EXIT_INVALID, status=status, body=parsed)
+        code = EXIT_AUTH if status in (401, 403) else EXIT_INVALID
+        raise ApiError(_describe(status, method, path, parsed, self._token), code, status=status, body=parsed)
 
     def listIdeas(self, accountId=None):
         return self.call("GET", "/content/machine/ideas", query={"accountId": accountId} if accountId else None)
@@ -258,14 +300,20 @@ def formatsIn(pack):
     return [k for k in scriptpack.FORMAT_KEYS if pack.get(k)]
 
 
+VISUAL_KINDS = ("image", "video")
+
+
 def _usesAiMedia(pack, idea):
+    """True when the rendered post may show AI visuals. The renderer
+    (content/generate.py) fills every slide, image, story and Reel shot that
+    names no mediaId (and has no b-roll hit) with the idea's own images and
+    videos, so ANY AI-generated visual attached to the idea counts, referenced
+    or not. A sonovidPrompt means an AI clip will be attached. imagePrompts are
+    not used by generation, but they exist so the owner can make Gemini images
+    for this post, so they count too (over-disclosing is harmless)."""
     if pack.get("imagePrompts") or pack.get("sonovidPrompt"):
         return True
-    if idea:
-        aiIds = {m.get("mediaId") for m in idea.get("media") or [] if m.get("isAiGenerated")}
-        if aiIds.intersection(scriptpack.referencedMediaIds(pack)):
-            return True
-    return False
+    return any(m.get("isAiGenerated") and m.get("kind") in VISUAL_KINDS for m in (idea or {}).get("media") or [])
 
 
 def houseRules(pack, idea=None):
@@ -289,8 +337,9 @@ def houseRules(pack, idea=None):
                       "(only a 'Visuals: AI-generated' line may follow it).")
 
     if _usesAiMedia(pack, idea) and not _AI_DISCLOSURE_RE.search(caption):
-        errors.append("caption must disclose AI visuals (e.g. 'Visuals: AI-generated') because the pack uses "
-                      "imagePrompts, a sonovidPrompt or AI-generated idea media.")
+        errors.append("caption must disclose AI visuals (e.g. 'Visuals: AI-generated') because the pack has "
+                      "imagePrompts or a sonovidPrompt, or the idea has AI-generated images/videos attached "
+                      "(the renderer uses them even when the pack doesn't name them).")
 
     if _INLINE_TAG_RE.search(caption):
         warnings.append("caption contains #hashtags; put them in `hashtags` (they are appended to the caption).")
@@ -342,6 +391,16 @@ def loadPack(path):
         raise CliError(f"{path} is not valid JSON: {e}", EXIT_INVALID)
 
 
+def loadIdea(path):
+    """An idea JSON file: `get` output ({"idea": {...}}), or one `list` entry."""
+    data = loadPack(path)
+    if isinstance(data, dict) and isinstance(data.get("idea"), dict):
+        data = data["idea"]
+    if not isinstance(data, dict):
+        raise CliError(f"{path} is not an idea object (save the output of `get IDEA_ID`).", EXIT_INVALID)
+    return data
+
+
 def _report(errors, warnings, err):
     for e in errors:
         print(f"ERROR: {e}", file=err)
@@ -372,8 +431,12 @@ def cmdGet(args, env, out, err, fetchText=None):
 
 
 def cmdValidate(args, env, out, err, fetchText=None):
-    pack, errors, warnings = validatePack(loadPack(args.pack))
+    idea = loadIdea(args.idea) if args.idea else None
+    pack, errors, warnings = validatePack(loadPack(args.pack), idea)
     _report(errors, warnings, err)
+    if not idea:
+        print("note: no --idea given, so the checks against the idea's own media (AI disclosure, mediaIds) "
+              "run at submit.", file=err)
     if errors:
         print(f"INVALID: {len(errors)} error(s) in {args.pack}", file=out)
         return EXIT_INVALID
@@ -439,6 +502,7 @@ def buildParser():
     s.add_argument("idea_id")
     s = sub.add_parser("validate", help="check a pack locally: server schema + house rules (no network)")
     s.add_argument("pack")
+    s.add_argument("--idea", help="idea JSON (saved `get IDEA_ID` output) to also run the media checks")
     s = sub.add_parser("submit", help="validate, check the idea, then PUT the pack")
     s.add_argument("idea_id")
     s.add_argument("pack")
