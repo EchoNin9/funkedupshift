@@ -98,6 +98,86 @@ def test_revoke_decrements_once_even_if_repeated(genEnv):
     assert _count() == 1
 
 
+def _conflict(nOps):
+    from botocore.exceptions import ClientError
+    reasons = [{"Code": "TransactionConflict"}] + [{"Code": "None"}] * (nOps - 1)
+    return ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "conflict"},
+                        "CancellationReasons": reasons}, "TransactWriteItems")
+
+
+def _conflicting(genEnv, monkeypatch, times):
+    """Make the next `times` transactions fail with TransactionConflict."""
+    left = {"n": times}
+    real = genEnv.table.transact
+
+    def tx(ops, clientRequestToken=None):
+        if left["n"] > 0:
+            left["n"] -= 1
+            genEnv.table.clientRequestTokens.append(clientRequestToken)
+            raise _conflict(len(ops))
+        return real(ops, clientRequestToken=clientRequestToken)
+    monkeypatch.setattr(storage, "_txWrite", tx)
+    monkeypatch.setattr(tokens.time, "sleep", lambda s: None)
+
+
+def test_create_retries_a_transaction_conflict_with_one_request_token(genEnv, monkeypatch):
+    _conflicting(genEnv, monkeypatch, tokens.TX_ATTEMPTS - 1)
+    record, token = tokens.create(ALICE, "a", ["ideas:read"])
+    assert token.startswith("fus_ct_") and _count() == 1
+    sent = genEnv.table.clientRequestTokens
+    assert len(sent) == tokens.TX_ATTEMPTS and sent[0] and len(set(sent)) == 1  # reused across retries
+    # the next logical create gets a fresh token
+    tokens.create(ALICE, "b", ["ideas:read"])
+    assert genEnv.table.clientRequestTokens[-1] != sent[0]
+
+
+def test_create_conflict_exhausted_is_a_clean_409(genEnv, monkeypatch):
+    _conflicting(genEnv, monkeypatch, tokens.TX_ATTEMPTS)
+    with pytest.raises(tokens.TokenError) as e:
+        tokens.create(ALICE, "a", ["ideas:read"])
+    assert e.value.status == 409 and "try again" in str(e.value)
+    assert _count() == 0 and storage.queryOwner(ALICE, "APITOKEN#") == []
+    # ...and through the route: 409, not 500
+    _conflicting(genEnv, monkeypatch, tokens.TX_ATTEMPTS)
+    status, body = jwtCall("POST", "/content/tokens", body={"name": "x", "scopes": ["ideas:read"]})
+    assert status == 409 and "try again" in body["error"]
+
+
+def test_revoke_retries_a_transaction_conflict(genEnv, monkeypatch):
+    _, rec = makeToken(name="a")
+    _conflicting(genEnv, monkeypatch, tokens.TX_ATTEMPTS - 1)
+    assert tokens.revoke(ALICE, rec["tokenId"]) is True
+    assert _count() == 0 and storage.getItem(ALICE, storage.tokenSk(rec["tokenId"]))["revoked"] is True
+
+
+def test_revoke_conflict_exhausted_is_a_clean_409(genEnv, monkeypatch):
+    _, rec = makeToken(name="a")
+    _conflicting(genEnv, monkeypatch, tokens.TX_ATTEMPTS)
+    status, body = jwtCall("DELETE", f"/content/tokens/{rec['tokenId']}")
+    assert status == 409 and "try again" in body["error"]
+    assert _count() == 1 and not storage.getItem(ALICE, storage.tokenSk(rec["tokenId"])).get("revoked")
+
+
+def test_condition_failure_is_not_retried(genEnv, monkeypatch):
+    for i in range(tokens.MAX_ACTIVE_TOKENS):
+        makeToken(name=f"t{i}")
+    before = len(genEnv.table.transactions)
+    with pytest.raises(tokens.TokenError) as e:
+        tokens.create(ALICE, "over", ["ideas:read"])
+    assert e.value.status == 409 and "active tokens" in str(e.value)
+    assert len(genEnv.table.transactions) == before + 1  # one attempt, no retry
+
+
+def test_is_transaction_conflict():
+    from botocore.exceptions import ClientError
+    assert storage.isTransactionConflict(_conflict(2))
+    mixed = ClientError({"Error": {"Code": "TransactionCanceledException"},
+                         "CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "TransactionConflict"}]},
+                        "TransactWriteItems")
+    assert not storage.isTransactionConflict(mixed)  # a failed condition won't pass on retry
+    assert not storage.isTransactionConflict(ClientError({"Error": {"Code": "ThrottlingException"}}, "X"))
+
+
 def test_counter_item_is_invisible_to_listings(genEnv):
     makeToken(name="a")
     assert [t["SK"] for t in storage.queryOwner(ALICE, "APITOKEN#")] != []
@@ -127,6 +207,19 @@ def test_lower_transact_items_builds_per_item_expressions():
     assert upd["ExpressionAttributeValues"][":one"] == 1
     assert type(put["Item"]["f"]).__name__ == "Decimal"  # no raw floats
     assert "ConditionExpression" not in dele and "ExpressionAttributeValues" not in dele
+
+
+def test_lower_transact_items_rejects_placeholder_collisions():
+    from boto3.dynamodb.conditions import Attr
+    with pytest.raises(ValueError, match="collide"):
+        storage.lowerTransactItems([
+            {"Update": {"Key": {"PK": "a", "SK": "b"}, "UpdateExpression": "SET n = :v0",
+                        "ConditionExpression": Attr("n").lt(5), "ExpressionAttributeValues": {":v0": 1}}}])
+    with pytest.raises(ValueError, match="collide"):
+        storage.lowerTransactItems([
+            {"Update": {"Key": {"PK": "a", "SK": "b"}, "UpdateExpression": "SET #n0 = :x",
+                        "ConditionExpression": Attr("n").lt(5), "ExpressionAttributeNames": {"#n0": "n"},
+                        "ExpressionAttributeValues": {":x": 1}}}])
 
 
 def test_token_routes_need_content_access(genEnv):
@@ -388,5 +481,5 @@ def test_tx_write_request_passes_botocore_param_validation(monkeypatch):
                         "ExpressionAttributeValues": {":zero": 0, ":one": 1}}},
             {"Put": {"Item": {"PK": "APITOKENHASH#h", "SK": "LOOKUP", "n": 1.5},
                      "ConditionExpression": Attr("PK").not_exists()}},
-        ])
+        ], clientRequestToken="3f1c0f8e-9a52-4c1b-8a4e-6e2a1d1b2c3d")
         stub.assert_no_pending_responses()

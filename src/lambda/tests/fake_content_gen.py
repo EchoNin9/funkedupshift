@@ -156,6 +156,7 @@ class FakeGenTable(FakeContentTable):
         self.updates = []
         self.failUpdate = None
         self.transactions = []
+        self.clientRequestTokens = []
 
     def update_item(self, Key, UpdateExpression, ConditionExpression=None, ExpressionAttributeNames=None,
                     ExpressionAttributeValues=None, ReturnValues=None):
@@ -174,11 +175,12 @@ class FakeGenTable(FakeContentTable):
         self.items[key] = item
         return {"Attributes": copy.deepcopy(item)} if ReturnValues == "ALL_NEW" else {}
 
-    def transact(self, ops):
+    def transact(self, ops, clientRequestToken=None):
         """storage._txWrite stand-in: high-level ops (see
         storage.lowerTransactItems), all conditions checked before any
         write, TransactionCanceledException with per-op reasons."""
         self.transactions.append(copy.deepcopy(ops))
+        self.clientRequestTokens.append(clientRequestToken)
         reasons, failed = [], False
         for op in ops:
             (kind, body), = op.items()

@@ -406,24 +406,30 @@ def test_regenerate_leaves_finished_drafts_alone(genEnv):
     assert storage.getItem(ALICE, storage.draftSk(did))["status"] == models.STATUS_PENDING_APPROVAL
 
 
-def test_handler_cleans_stale_workdirs_and_passes_context(genEnv, monkeypatch, tmp_path):
-    monkeypatch.setenv("CONTENT_WORK_DIR", str(tmp_path))
-    (tmp_path / "gen-dead1").mkdir()
-    (tmp_path / "gen-dead1" / "seg.mp4").write_bytes(b"x" * 10)
-    (tmp_path / "keep-me").mkdir()
+def test_handler_cleans_stale_workdirs_and_passes_context(genEnv, monkeypatch):
+    root = genEnv.workRoot  # genEnv points CONTENT_WORK_DIR here, never at the real /tmp
+    (root / "gen-dead1").mkdir()
+    (root / "gen-dead1" / "seg.mp4").write_bytes(b"x" * 10)
+    (root / "keep-me").mkdir()
     seen = []
     monkeypatch.setattr(generate, "process", lambda msg, context=None: seen.append(context) or "ok")
     ctx = FakeContext(500_000)
     generate.handler({"Records": [{"messageId": "1", "body": json.dumps({"ideaId": "a"})}]}, ctx)
-    assert not (tmp_path / "gen-dead1").exists() and (tmp_path / "keep-me").exists()
+    assert not (root / "gen-dead1").exists() and (root / "keep-me").exists()
     assert seen == [ctx]
 
 
-def test_render_workdir_is_removed_after_a_normal_run(genEnv, monkeypatch, tmp_path):
-    monkeypatch.setenv("CONTENT_WORK_DIR", str(tmp_path))
+def test_gen_env_never_uses_the_real_temp_dir(genEnv):
+    import os
+    import tempfile
+    root = os.environ["CONTENT_WORK_DIR"]
+    assert root == str(genEnv.workRoot) and os.path.realpath(root) != os.path.realpath(tempfile.gettempdir())
+
+
+def test_render_workdir_is_removed_after_a_normal_run(genEnv):
     idea = _seedIdea({"angle": "a", "story": {"text": "x"}, "caption": "", "hashtags": []})
     generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=Recorder().deps)
-    assert list(tmp_path.iterdir()) == []
+    assert list(genEnv.workRoot.iterdir()) == []
 
 
 @pytest.mark.parametrize("body", ["[1, 2]", "\"text\"", "null", "{not json", "42"])

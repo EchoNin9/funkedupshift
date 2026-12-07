@@ -41,8 +41,10 @@ import hashlib
 import hmac
 import logging
 import os
+import random
 import re
 import secrets as pysecrets
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -65,6 +67,11 @@ SCOPES = (SCOPE_IDEAS_READ, SCOPE_SCRIPTS_WRITE, SCOPE_MEDIA_WRITE)
 
 MAX_ACTIVE_TOKENS = 5
 MAX_NAME = 60
+
+# Parallel transactions on the same counter item can be cancelled with
+# TransactionConflict (botocore doesn't retry a cancelled transaction).
+TX_ATTEMPTS = 3
+TX_BACKOFF_S = 0.05
 
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 
@@ -134,6 +141,30 @@ def listTokens(ownerSub):
     return items
 
 
+def _busyError():
+    return TokenError("another token change for this account is in progress; please try again.", 409)
+
+
+def _transact(ops):
+    """storage.transactWrite with a short jittered retry on
+    TransactionConflict. One ClientRequestToken per logical write, reused
+    across the retries, so an SDK retry after a lost response is
+    idempotent. Raises TokenError(409) if it still conflicts; any other
+    ClientError (incl. ConditionalCheckFailed) propagates."""
+    clientToken = str(uuid.uuid4())
+    for attempt in range(1, TX_ATTEMPTS + 1):
+        try:
+            storage.transactWrite(ops, clientRequestToken=clientToken)
+            return
+        except ClientError as e:
+            if not storage.isTransactionConflict(e):
+                raise
+            if attempt == TX_ATTEMPTS:
+                logger.warning("token transaction still conflicting after %d attempts", TX_ATTEMPTS)
+                raise _busyError()
+            time.sleep(random.uniform(0.5, 1.5) * TX_BACKOFF_S * attempt)
+
+
 def _capError():
     return TokenError(f"you already have {MAX_ACTIVE_TOKENS} active tokens; revoke one first "
                       f"(limit {MAX_ACTIVE_TOKENS}).", 409)
@@ -141,7 +172,8 @@ def _capError():
 
 def create(ownerSub, name, scopes):
     """(publicRecord, plaintextToken). Raises TokenError(409) beyond the
-    active-token cap. The plaintext is returned to the caller exactly once."""
+    active-token cap (or if the write keeps conflicting with a concurrent
+    one). The plaintext is returned to the caller exactly once."""
     token = newToken()
     h = hashToken(token)
     tokenId = str(uuid.uuid4())
@@ -164,7 +196,7 @@ def create(ownerSub, name, scopes):
         "createdAt": now,
     }
     try:
-        storage.transactWrite([
+        _transact([
             {"Update": {
                 "Key": {"PK": storage.ownerPk(ownerSub), "SK": storage.TOKEN_COUNT_SK},
                 "UpdateExpression": "SET activeTokens = if_not_exists(activeTokens, :zero) + :one, updatedAt = :now",
@@ -184,7 +216,8 @@ def create(ownerSub, name, scopes):
 
 def revoke(ownerSub, tokenId):
     """True if revoked (or already revoked); False if no such token for
-    this owner (-> 404)."""
+    this owner (-> 404). Raises TokenError(409) if the write keeps
+    conflicting with a concurrent one."""
     item = storage.getItem(ownerSub, storage.tokenSk(tokenId))
     if not item or item.get("entityType") != storage.ENTITY_TOKEN:
         return False
@@ -203,7 +236,7 @@ def revoke(ownerSub, tokenId):
             "ExpressionAttributeValues": {":one": 1, ":now": now},
         }}
         try:
-            storage.transactWrite([revokeOp, countOp])
+            _transact([revokeOp, countOp])
         except ClientError as e:
             reasons = storage.cancellationReasons(e)
             if not reasons:
@@ -214,7 +247,7 @@ def revoke(ownerSub, tokenId):
                 # No counter to decrement (never expected): still revoke.
                 logger.warning("token counter missing or zero for an active token; revoking anyway")
                 try:
-                    storage.transactWrite([revokeOp])
+                    _transact([revokeOp])
                 except ClientError as e2:
                     if storage.cancellationReasons(e2)[:1] != ["ConditionalCheckFailed"]:
                         raise

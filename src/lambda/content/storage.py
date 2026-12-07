@@ -247,6 +247,13 @@ def lowerTransactItems(ops, tableName=None):
             body.pop("ConditionExpression", None)
         elif isinstance(cond, ConditionBase):
             built = builder.build_expression(cond)
+            clash = (set(body.get("ExpressionAttributeNames") or {}) & set(built.attribute_name_placeholders)) | \
+                (set(body.get("ExpressionAttributeValues") or {}) & set(built.attribute_value_placeholders))
+            if clash:
+                # The builder names its placeholders #n0.. / :v0..; a caller
+                # key with the same name would be silently overwritten.
+                raise ValueError(f"expression placeholder(s) {sorted(clash)} collide with the condition "
+                                 "builder's #n*/:v* names; rename them")
             body["ConditionExpression"] = built.condition_expression
             body["ExpressionAttributeNames"] = {**body.get("ExpressionAttributeNames", {}),
                                                 **built.attribute_name_placeholders}
@@ -261,17 +268,24 @@ def lowerTransactItems(ops, tableName=None):
     return out
 
 
-def _txWrite(ops):
+def _txWrite(ops, clientRequestToken=None):
     """The impure part of transactWrite (tests swap it for a fake). The
     resource's client still serializes native Python values."""
-    _resource().meta.client.transact_write_items(TransactItems=lowerTransactItems(ops))
+    kwargs = {"TransactItems": lowerTransactItems(ops)}
+    if clientRequestToken:
+        kwargs["ClientRequestToken"] = clientRequestToken
+    _resource().meta.client.transact_write_items(**kwargs)
 
 
-def transactWrite(ops):
+def transactWrite(ops, clientRequestToken=None):
     """All-or-nothing write of several items (see lowerTransactItems for
     the op format). Raises ClientError TransactionCanceledException if any
-    condition fails; use cancellationReasons() to see which."""
-    _txWrite(ops)
+    condition fails; use cancellationReasons() to see which.
+
+    `clientRequestToken` makes the call idempotent for 10 minutes: an SDK
+    retry after a lost response doesn't apply the writes twice. Reuse it
+    only for the SAME ops."""
+    _txWrite(ops, clientRequestToken=clientRequestToken)
 
 
 def cancellationReasons(err):
@@ -281,3 +295,10 @@ def cancellationReasons(err):
     if resp.get("Error", {}).get("Code") != "TransactionCanceledException":
         return []
     return [str((r or {}).get("Code") or "None") for r in resp.get("CancellationReasons") or []]
+
+
+def isTransactionConflict(err):
+    """A transaction cancelled ONLY because another transaction was
+    touching the same item (retryable), not because a condition failed."""
+    reasons = cancellationReasons(err)
+    return "TransactionConflict" in reasons and "ConditionalCheckFailed" not in reasons

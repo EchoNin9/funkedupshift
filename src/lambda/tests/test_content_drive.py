@@ -138,6 +138,101 @@ def test_stale_marker_takeover_is_conditional(genEnv, monkeypatch):
     assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker, now=now) is False
 
 
+def _staleMarker(acct, fileId, retries=None):
+    marker = storage.driveFileSk(acct["accountId"], fileId)
+    item = {"PK": storage.ownerPk(ALICE), "SK": marker, "ownerSub": ALICE, "accountId": acct["accountId"],
+            "driveFileId": fileId, "status": "copying", "createdAt": "2026-01-01T00:00:00Z"}
+    if retries is not None:
+        item["retries"] = retries
+    storage.putItem(item)
+    return marker
+
+
+def test_stale_takeover_counts_retries(genEnv):
+    acct = makeAccount(driveFolderId="folder1")
+    marker = _staleMarker(acct, "f1")
+    assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker) is True
+    assert storage.getItem(ALICE, marker)["retries"] == 1
+    marker = _staleMarker(acct, "f1", retries=1)
+    assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker) is True
+    assert storage.getItem(ALICE, marker)["retries"] == 2
+
+
+def test_marker_at_the_retry_cap_is_marked_failed_and_never_retried(genEnv, caplog):
+    caplog.set_level("WARNING")
+    acct = makeAccount(driveFolderId="folder1")
+    item = storage.getItem(ALICE, storage.accountSk(acct["accountId"]))
+    marker = _staleMarker(acct, "f1", retries=drive_poller.MAX_STALE_RETRIES)
+    client = FakeDrive(_files()[:1])
+    assert drive_poller.pollAccount(client, item) == 0
+    assert client.opened == []  # not taken over
+    done = storage.getItem(ALICE, marker)
+    assert done["status"] == "failed" and "3 attempts" in done["failedReason"] and done["failedAt"]
+    assert "giving up" in caplog.text
+    # failed is terminal, however old
+    done["createdAt"] = "2020-01-01T00:00:00Z"
+    storage.putItem(done)
+    assert drive_poller.pollAccount(client, item) == 0 and client.opened == []
+    assert storage.getItem(ALICE, marker)["status"] == "failed"
+
+
+def test_give_up_is_conditional(genEnv, monkeypatch):
+    """A run holding a stale read of the capped marker can't overwrite
+    another run's state change."""
+    acct = makeAccount(driveFolderId="folder1")
+    marker = _staleMarker(acct, "f1", retries=drive_poller.MAX_STALE_RETRIES)
+    first = storage.getItem(ALICE, marker)
+    storage.putItem({**first, "status": "copied"})
+    monkeypatch.setattr(storage, "getItem", lambda owner, sk: first)
+    assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker) is False
+    assert genEnv.table.items[(storage.ownerPk(ALICE), marker)]["status"] == "copied"
+
+
+class _Ctx:
+    def __init__(self, ms):
+        self.ms = ms
+
+    def get_remaining_time_in_millis(self):
+        return self.ms
+
+
+class _SlowStream(io.BytesIO):
+    """Each read burns 30 s of the (fake) Lambda's remaining time."""
+
+    def __init__(self, data, ctx):
+        super().__init__(data)
+        self.ctx = ctx
+
+    def read(self, n=-1):
+        self.ctx.ms -= 30_000
+        return super().read(min(n, 2) if n and n > 0 else 2)
+
+
+def test_copy_stops_before_the_lambda_times_out(genEnv, monkeypatch):
+    """A slow stream is stopped (upload aborted cleanly), the run ends
+    normally, and the marker is left `copying` so the stale takeover
+    counts toward the retry cap."""
+    acct = makeAccount(driveFolderId="folder1")
+    item = storage.getItem(ALICE, storage.accountSk(acct["accountId"]))
+    ctx = _Ctx(120_000)
+    files = _files()[:1] + [{"id": "g1", "name": "b.jpg", "mimeType": "image/jpeg", "size": 3}]
+    client = FakeDrive(files)
+    monkeypatch.setattr(client, "open", lambda fid: (client.opened.append(fid), _SlowStream(b"x" * 10, ctx))[1])
+    assert drive_poller.pollAccount(client, item, ctx) == 0
+    assert client.opened == ["f1"]  # stopped the account run, g1 not started
+    marker = storage.getItem(ALICE, storage.driveFileSk(acct["accountId"], "f1"))
+    assert marker["status"] == "copying"
+    mediaId = drive_poller.mediaIdFor(acct["accountId"], "f1")
+    assert not any(mediaId in k for k in genEnv.s3.objects)  # nothing half-written
+
+
+def test_limited_raises_out_of_time():
+    lim = drive_poller._Limited(io.BytesIO(b"x" * 10), 100, _Ctx(drive_poller.STREAM_MIN_REMAINING_MS - 1))
+    with pytest.raises(drive_poller.OutOfTime):
+        lim.read(4)
+    assert drive_poller._Limited(io.BytesIO(b"x"), 100, _Ctx(10 ** 6)).read(4) == b"x"
+
+
 def test_drive_files_beyond_the_media_cap_start_a_new_inbox(genEnv, monkeypatch):
     monkeypatch.setattr(media, "MAX_MEDIA_PER_IDEA", 2)
     monkeypatch.setattr(drive_poller, "MAX_FILES_PER_ACCOUNT_RUN", 10)

@@ -161,8 +161,11 @@ def createToken(event, ctx):
 
 
 def revokeToken(event, ctx, tokenId):
-    if not _isId(tokenId) or not tokens.revoke(ctx.sub, tokenId):
-        return _resp({"error": "not found"}, 404)
+    try:
+        if not _isId(tokenId) or not tokens.revoke(ctx.sub, tokenId):
+            return _resp({"error": "not found"}, 404)
+    except tokens.TokenError as e:
+        return _resp({"error": str(e)}, e.status)
     return _resp({"revoked": True, "tokenId": tokenId})
 
 

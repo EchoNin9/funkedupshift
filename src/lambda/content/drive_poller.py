@@ -19,6 +19,13 @@ remove it: a `copying` marker older than STALE_COPYING is taken over (with
 a conditional write) and the file copied again. The media id is derived
 from (account, file id), so a repeated attach is a no-op.
 
+A file that keeps not finishing (e.g. a big video on a slow stream) is
+taken over at most MAX_STALE_RETRIES times; after that its marker is set
+to `failed` (with a reason) and it is never retried. A copy also stops
+itself when the Lambda is about to time out (STREAM_MIN_REMAINING_MS),
+so the S3 multipart upload is aborted cleanly and the run ends normally;
+its marker is left `copying` and counts toward that cap.
+
 Files named "ai-*", "ai_*" or containing "gemini" are recorded as
 AI-generated (the owner's Gemini Pro exports); everything else as not.
 
@@ -40,22 +47,34 @@ logger.setLevel(logging.INFO)
 
 MAX_FILES_PER_ACCOUNT_RUN = 10
 MIN_REMAINING_MS = 60_000
+# Stop a copy that is still streaming with this little Lambda time left.
+STREAM_MIN_REMAINING_MS = 20_000
 # A `copying` marker older than this belongs to a run that died mid-copy
 # (the poller's Lambda timeout is 5 min); the file is retried.
 STALE_COPYING = timedelta(minutes=20)
+# Stale takeovers before a file is given up on (marker -> `failed`).
+MAX_STALE_RETRIES = 2
 MEDIA_NAMESPACE = uuid.UUID("0b8f3f0e-6d1a-4c1b-9d9e-2f4f5c1d7a33")
 _AI_NAME_RE = re.compile(r"^(ai[-_])|gemini", re.IGNORECASE)
 
 
-class _Limited:
-    """File-like wrapper that refuses to read past `limit` bytes."""
+class OutOfTime(Exception):
+    """The Lambda is about to time out mid-copy."""
 
-    def __init__(self, raw, limit):
+
+class _Limited:
+    """File-like wrapper that refuses to read past `limit` bytes, or to
+    keep reading once the Lambda (`context`) is nearly out of time."""
+
+    def __init__(self, raw, limit, context=None):
         self.raw = raw
         self.limit = limit
+        self.context = context
         self.read_bytes = 0
 
     def read(self, n=-1):
+        if self.context is not None and self.context.get_remaining_time_in_millis() < STREAM_MIN_REMAINING_MS:
+            raise OutOfTime("Lambda is about to time out mid-copy")
         chunk = self.raw.read(n if n and n > 0 else 1024 * 1024)
         self.read_bytes += len(chunk or b"")
         if self.read_bytes > self.limit:
@@ -87,13 +106,13 @@ def _inboxIdea(owner, accountId):
     return item
 
 
-def _copyOne(client, owner, accountId, f, idea):
+def _copyOne(client, owner, accountId, f, idea, context=None):
     kind = media.kindOf(f["mimeType"])
     mediaId = mediaIdFor(accountId, f["id"])
     key = media.ideaMediaKey(owner, idea["ideaId"], mediaId)
     stream = client.open(f["id"])
     try:
-        limited = _Limited(stream, media.MAX_BYTES[kind])
+        limited = _Limited(stream, media.MAX_BYTES[kind], context)
         media.uploadStream(limited, key, f["mimeType"], metadata={"source": "drive"})
         size = limited.read_bytes
     finally:
@@ -112,7 +131,7 @@ def _copyOne(client, owner, accountId, f, idea):
         idea = _inboxIdea(owner, accountId)
         newKey = media.ideaMediaKey(owner, idea["ideaId"], mediaId)
         if newKey != key:
-            media.uploadStream(_Limited(client.open(f["id"]), media.MAX_BYTES[kind]), newKey, f["mimeType"],
+            media.uploadStream(_Limited(client.open(f["id"]), media.MAX_BYTES[kind], context), newKey, f["mimeType"],
                                metadata={"source": "drive"})
             media.deleteObject(key)
             descriptor["key"] = newKey
@@ -134,7 +153,9 @@ def _claimFile(owner, accountId, fileId, marker, now=None):
     """Write the `copying` marker. True if this run may copy the file:
     no marker yet, or a `copying` marker left behind by a run that died
     mid-copy (older than STALE_COPYING), taken over with a conditional
-    write so two runs can't both take it."""
+    write so two runs can't both take it. A stale marker that has already
+    been taken over MAX_STALE_RETRIES times is set to `failed` instead
+    (never retried)."""
     now = now or datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     existing = storage.getItem(owner, marker)
@@ -146,11 +167,24 @@ def _claimFile(owner, accountId, fileId, marker, now=None):
             }, mustNotExist=True)
             return True
         if not _isStaleCopying(existing, now):
-            return False  # copied, or another run is copying it right now
+            return False  # copied, failed, or another run is copying it right now
+        sameMarker = Attr("status").eq("copying") & Attr("createdAt").eq(existing.get("createdAt"))
+        retries = int(existing.get("retries") or 0)
+        if retries >= MAX_STALE_RETRIES:
+            reason = f"copy did not finish after {retries + 1} attempts (too large or too slow for the poller)"
+            storage.updateItem(
+                owner, marker,
+                UpdateExpression="SET #s = :failed, failedReason = :reason, failedAt = :now",
+                ConditionExpression=sameMarker,
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":failed": "failed", ":reason": reason, ":now": stamp},
+            )
+            logger.warning("drive file %s for account %s: giving up, %s", fileId, accountId, reason)
+            return False
         storage.updateItem(
             owner, marker,
             UpdateExpression="SET createdAt = :now, retries = if_not_exists(retries, :zero) + :one",
-            ConditionExpression=Attr("status").eq("copying") & Attr("createdAt").eq(existing.get("createdAt")),
+            ConditionExpression=sameMarker,
             ExpressionAttributeValues={":now": stamp, ":zero": 0, ":one": 1},
         )
         logger.info("drive file %s: retrying a stale copy for account %s", fileId, accountId)
@@ -182,13 +216,19 @@ def pollAccount(client, account, context=None):
         try:
             if idea is None:
                 idea = _inboxIdea(owner, accountId)
-            idea, mediaId = _copyOne(client, owner, accountId, f, idea)
+            idea, mediaId = _copyOne(client, owner, accountId, f, idea, context)
             storage.putItem({
                 "PK": storage.ownerPk(owner), "SK": marker, "ownerSub": owner, "accountId": accountId,
                 "driveFileId": f["id"], "status": "copied", "ideaId": idea["ideaId"], "mediaId": mediaId,
                 "createdAt": ideas._now(),
             })
             copied += 1
+        except OutOfTime:
+            # Leave the `copying` marker: it goes stale and the takeover
+            # counts toward MAX_STALE_RETRIES, so a file that can never
+            # finish is eventually marked failed instead of looping.
+            logger.warning("drive copy for account %s file %s stopped: Lambda nearly out of time", accountId, f["id"])
+            break
         except Exception as e:
             logger.warning("drive copy failed for account %s file %s: %s", accountId, f["id"], type(e).__name__)
             storage.deleteItem(owner, marker)

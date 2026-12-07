@@ -13,7 +13,12 @@ QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123/fus-content-generate"
 
 
 @pytest.fixture
-def genEnv(monkeypatch):
+def genEnv(monkeypatch, tmp_path):
+    # generate.handler's cleanStaleWorkdirs deletes every gen-* dir under
+    # the work root: never let a test point that at the machine's real /tmp.
+    workRoot = tmp_path / "content-work"
+    workRoot.mkdir()
+    monkeypatch.setenv("CONTENT_WORK_DIR", str(workRoot))
     table = FakeGenTable()
     ssm = FakeSSM()
     main = FakeMainTable({ALICE, BOB})
@@ -32,7 +37,8 @@ def genEnv(monkeypatch):
     monkeypatch.setattr(queue, "GENERATE_QUEUE_URL", QUEUE_URL)
     monkeypatch.setattr(tokens, "_cognitoClient", lambda: cognito)
     monkeypatch.setattr(tokens, "COGNITO_USER_POOL_ID", "us-east-1_test")
-    return type("GenEnv", (), {"table": table, "ssm": ssm, "main": main, "s3": s3, "sqs": sqs, "cognito": cognito})
+    return type("GenEnv", (), {"table": table, "ssm": ssm, "main": main, "s3": s3, "sqs": sqs, "cognito": cognito,
+                               "workRoot": workRoot})
 
 
 def _event(method, path, sub=ALICE, groups=None, body=None, qs=None, headers=None, raw=None):
