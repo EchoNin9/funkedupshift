@@ -122,6 +122,8 @@ def mediaConfirm(event, ctx, ideaId, mediaId, allowedSources=media.SOURCES_OWNER
     try:
         updated = ideas.attachMedia(owner, ideaId, descriptor)
     except ideas.IdeaError as e:
+        if e.status == 400:  # over the per-idea media cap: don't keep the orphan object
+            media.deleteObject(info["key"])
         return _ideaError(e)
     queued = ideas.afterMediaAttached(owner, updated, descriptor)
     return _resp({"media": ideas.mediaPublic(descriptor), "generationQueued": queued,

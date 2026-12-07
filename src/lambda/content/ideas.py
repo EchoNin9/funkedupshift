@@ -183,6 +183,9 @@ def attachMedia(ownerSub, ideaId, descriptor):
                 Attr("entityType").eq(storage.ENTITY_IDEA)
                 & Attr("status").is_in(sorted(EDITABLE_STATUSES))
                 & ~Attr("mediaIds").contains(entry["mediaId"])
+                # The cap is enforced here, atomically, not only when an
+                # upload URL is issued (several URLs can be outstanding).
+                & (Attr("mediaIds").not_exists() | Attr("mediaIds").size().lt(media.MAX_MEDIA_PER_IDEA))
             ),
             ExpressionAttributeValues={":empty": [], ":entry": [entry], ":ids": [entry["mediaId"]], ":now": _now()},
             ReturnValues="ALL_NEW",
@@ -195,6 +198,8 @@ def attachMedia(ownerSub, ideaId, descriptor):
             raise IdeaError("not found", 404)
         if entry["mediaId"] in (idea.get("mediaIds") or []):
             return idea  # idempotent re-confirm
+        if idea.get("status") in EDITABLE_STATUSES and len(idea.get("mediaIds") or []) >= media.MAX_MEDIA_PER_IDEA:
+            raise IdeaError(f"an idea can have at most {media.MAX_MEDIA_PER_IDEA} media files", 400)
         raise IdeaError(f"media can't be added while the idea is {idea.get('status')}", 409)
     return resp.get("Attributes") or getIdea(ownerSub, ideaId)
 
@@ -337,6 +342,7 @@ def requestGenerate(ownerSub, ideaId, trigger="owner", now=None):
         raise
     updated = resp.get("Attributes") or getIdea(ownerSub, ideaId)
     attempt = int(updated.get("generateAttempt") or 0)
+    failSupersededDrafts(ownerSub, updated, attempt)
     try:
         queue.enqueueGenerate(ownerSub, ideaId, attempt)
     except Exception as e:
@@ -344,6 +350,38 @@ def requestGenerate(ownerSub, ideaId, trigger="owner", now=None):
         markIdeaFailed(ownerSub, ideaId, attempt, "could not queue generation; try again")
         raise IdeaError("could not queue generation; try again", 503)
     return updated
+
+
+REASON_SUPERSEDED = "superseded: a newer generate attempt was started before this draft finished"
+
+
+def failSupersededDrafts(ownerSub, idea, newAttempt):
+    """generating -> failed for drafts of OLDER attempts of this idea (their
+    worker died, so nothing else will ever settle them). Best effort: never
+    fails the regenerate. Returns the number of drafts failed."""
+    if not models.canTransition(models.STATUS_GENERATING, models.STATUS_FAILED):
+        return 0
+    try:
+        stuck = [d for d in draftsForIdea(ownerSub, idea)
+                 if d.get("status") == models.STATUS_GENERATING and int(d.get("attempt") or 0) < int(newAttempt)]
+    except Exception as e:
+        logger.warning("content superseded-draft lookup failed: %s", type(e).__name__)
+        return 0
+    n = 0
+    for d in stuck:
+        try:
+            storage.updateItem(
+                ownerSub, storage.draftSk(d["draftId"]),
+                UpdateExpression="SET #s = :failed, failureReason = :r, updatedAt = :now",
+                ConditionExpression=Attr("status").eq(models.STATUS_GENERATING) & Attr("attempt").eq(d.get("attempt")),
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":failed": models.STATUS_FAILED, ":r": REASON_SUPERSEDED, ":now": _now()},
+            )
+            n += 1
+        except ClientError as e:
+            if not storage.isConditionFailed(e):
+                logger.warning("content superseded-draft update failed: %s", type(e).__name__)
+    return n
 
 
 def markIdeaFailed(ownerSub, ideaId, attempt, reason, warnings=None, draftIds=None):

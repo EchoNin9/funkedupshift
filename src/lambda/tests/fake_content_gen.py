@@ -8,6 +8,7 @@ import copy
 import re
 from decimal import Decimal
 
+from boto3.dynamodb.conditions import Size
 from botocore.exceptions import ClientError
 
 from tests.fake_content import FakeContentTable, FakeSSM, _assertDynamoSafe, _clientError
@@ -31,8 +32,11 @@ def evalCond(cond, item):
         return evalCond(vals[0], item) or evalCond(vals[1], item)
     if op == "NOT":
         return not evalCond(vals[0], item)
-    name = vals[0].name
-    v = item.get(name, _MISSING) if item is not None else _MISSING
+    if isinstance(vals[0], Size):
+        inner = item.get(vals[0].get_expression()["values"][0].name, _MISSING) if item is not None else _MISSING
+        v = len(inner) if inner is not _MISSING else _MISSING
+    else:
+        v = item.get(vals[0].name, _MISSING) if item is not None else _MISSING
     if op == "attribute_exists":
         return v is not _MISSING
     if op == "attribute_not_exists":
@@ -151,6 +155,7 @@ class FakeGenTable(FakeContentTable):
         super().__init__()
         self.updates = []
         self.failUpdate = None
+        self.transactions = []
 
     def update_item(self, Key, UpdateExpression, ConditionExpression=None, ExpressionAttributeNames=None,
                     ExpressionAttributeValues=None, ReturnValues=None):
@@ -168,6 +173,36 @@ class FakeGenTable(FakeContentTable):
                              "Values": copy.deepcopy(ExpressionAttributeValues)})
         self.items[key] = item
         return {"Attributes": copy.deepcopy(item)} if ReturnValues == "ALL_NEW" else {}
+
+    def transact(self, ops):
+        """storage._txWrite stand-in: high-level ops (see
+        storage.lowerTransactItems), all conditions checked before any
+        write, TransactionCanceledException with per-op reasons."""
+        self.transactions.append(copy.deepcopy(ops))
+        reasons, failed = [], False
+        for op in ops:
+            (kind, body), = op.items()
+            key = (body["Item"]["PK"], body["Item"]["SK"]) if kind == "Put" else (body["Key"]["PK"], body["Key"]["SK"])
+            cond = body.get("ConditionExpression")
+            ok = cond is None or evalCond(cond, self.items.get(key) or {})
+            reasons.append({"Code": "None" if ok else "ConditionalCheckFailed"})
+            failed = failed or not ok
+        if failed:
+            raise ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+                               "CancellationReasons": reasons}, "TransactWriteItems")
+        for op in ops:
+            (kind, body), = op.items()
+            if kind == "Put":
+                _assertDynamoSafe(body["Item"])
+                self.items[(body["Item"]["PK"], body["Item"]["SK"])] = copy.deepcopy(body["Item"])
+            elif kind == "Delete":
+                self.items.pop((body["Key"]["PK"], body["Key"]["SK"]), None)
+            else:
+                key = (body["Key"]["PK"], body["Key"]["SK"])
+                item = copy.deepcopy(self.items.get(key)) or dict(body["Key"])
+                applyUpdate(item, body["UpdateExpression"], body.get("ExpressionAttributeNames"),
+                            body.get("ExpressionAttributeValues"))
+                self.items[key] = item
 
     def query(self, KeyConditionExpression, IndexName=None, FilterExpression=None,
               ScanIndexForward=True, ExclusiveStartKey=None):
@@ -187,6 +222,9 @@ class FakeS3:
         self.objects = {}
         self.posts = []
         self.deleted = []
+        # What HEAD on a missing key returns. Real S3 answers 403 (not 404)
+        # when the caller lacks an unconditioned s3:ListBucket.
+        self.missingHeadCode = "404"
 
     def generate_presigned_post(self, Bucket, Key, Fields, Conditions, ExpiresIn):
         self.posts.append({"Bucket": Bucket, "Key": Key, "Fields": Fields, "Conditions": Conditions,
@@ -204,7 +242,7 @@ class FakeS3:
     def head_object(self, Bucket, Key):
         o = self.objects.get(Key)
         if not o:
-            raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
+            raise ClientError({"Error": {"Code": self.missingHeadCode, "Message": "x"}}, "HeadObject")
         return {"ContentLength": len(o["Body"]), "ContentType": o["ContentType"], "Metadata": dict(o["Metadata"])}
 
     def delete_object(self, Bucket, Key):

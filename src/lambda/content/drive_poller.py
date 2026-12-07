@@ -14,7 +14,10 @@ like any other.
 Idempotent on the Drive file id: a marker item
 PK=OWNER#{sub} SK=DRIVEFILE#{accountId}#{fileId} is written with
 attribute_not_exists BEFORE copying, and removed again if the copy fails so
-the next run retries. The media id is derived from (account, file id).
+the next run retries. A run that dies mid-copy (Lambda timeout) can't
+remove it: a `copying` marker older than STALE_COPYING is taken over (with
+a conditional write) and the file copied again. The media id is derived
+from (account, file id), so a repeated attach is a no-op.
 
 Files named "ai-*", "ai_*" or containing "gemini" are recorded as
 AI-generated (the owner's Gemini Pro exports); everything else as not.
@@ -25,8 +28,9 @@ While the service-account parameter is missing the poller logs
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
 from content import drive, ideas, media, models, storage
@@ -36,6 +40,9 @@ logger.setLevel(logging.INFO)
 
 MAX_FILES_PER_ACCOUNT_RUN = 10
 MIN_REMAINING_MS = 60_000
+# A `copying` marker older than this belongs to a run that died mid-copy
+# (the poller's Lambda timeout is 5 min); the file is retried.
+STALE_COPYING = timedelta(minutes=20)
 MEDIA_NAMESPACE = uuid.UUID("0b8f3f0e-6d1a-4c1b-9d9e-2f4f5c1d7a33")
 _AI_NAME_RE = re.compile(r"^(ai[-_])|gemini", re.IGNORECASE)
 
@@ -113,6 +120,47 @@ def _copyOne(client, owner, accountId, f, idea):
     return idea, mediaId
 
 
+def _isStaleCopying(existing, now):
+    if existing.get("status") != "copying":
+        return False
+    try:
+        started = datetime.strptime(existing.get("createdAt") or "", "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    return now - started >= STALE_COPYING
+
+
+def _claimFile(owner, accountId, fileId, marker, now=None):
+    """Write the `copying` marker. True if this run may copy the file:
+    no marker yet, or a `copying` marker left behind by a run that died
+    mid-copy (older than STALE_COPYING), taken over with a conditional
+    write so two runs can't both take it."""
+    now = now or datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    existing = storage.getItem(owner, marker)
+    try:
+        if not existing:
+            storage.putItem({
+                "PK": storage.ownerPk(owner), "SK": marker, "ownerSub": owner, "accountId": accountId,
+                "driveFileId": fileId, "status": "copying", "createdAt": stamp,
+            }, mustNotExist=True)
+            return True
+        if not _isStaleCopying(existing, now):
+            return False  # copied, or another run is copying it right now
+        storage.updateItem(
+            owner, marker,
+            UpdateExpression="SET createdAt = :now, retries = if_not_exists(retries, :zero) + :one",
+            ConditionExpression=Attr("status").eq("copying") & Attr("createdAt").eq(existing.get("createdAt")),
+            ExpressionAttributeValues={":now": stamp, ":zero": 0, ":one": 1},
+        )
+        logger.info("drive file %s: retrying a stale copy for account %s", fileId, accountId)
+        return True
+    except ClientError as e:
+        if storage.isConditionFailed(e):
+            return False  # another run got it
+        raise
+
+
 def pollAccount(client, account, context=None):
     """Copy up to MAX_FILES_PER_ACCOUNT_RUN new files. Returns the count."""
     owner, accountId, folderId = account["ownerSub"], account["accountId"], account.get("driveFolderId")
@@ -129,17 +177,8 @@ def pollAccount(client, account, context=None):
         if context is not None and context.get_remaining_time_in_millis() < MIN_REMAINING_MS:
             break
         marker = storage.driveFileSk(accountId, f["id"])
-        if storage.getItem(owner, marker):
+        if not _claimFile(owner, accountId, f["id"], marker):
             continue
-        try:
-            storage.putItem({
-                "PK": storage.ownerPk(owner), "SK": marker, "ownerSub": owner, "accountId": accountId,
-                "driveFileId": f["id"], "status": "copying", "createdAt": ideas._now(),
-            }, mustNotExist=True)
-        except ClientError as e:
-            if storage.isConditionFailed(e):
-                continue  # another run got it
-            raise
         try:
             if idea is None:
                 idea = _inboxIdea(owner, accountId)

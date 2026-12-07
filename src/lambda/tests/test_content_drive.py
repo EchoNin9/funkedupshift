@@ -97,6 +97,58 @@ def test_failed_copy_is_retried_next_run(genEnv):
     assert drive_poller.pollAccount(client, item) == 1
 
 
+def test_stale_copying_marker_from_a_dead_run_is_retried(genEnv):
+    from datetime import datetime, timedelta, timezone
+    acct = makeAccount(driveFolderId="folder1")
+    item = storage.getItem(ALICE, storage.accountSk(acct["accountId"]))
+    marker = storage.driveFileSk(acct["accountId"], "f1")
+
+    def leaveMarker(age):
+        ts = (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")
+        storage.putItem({"PK": storage.ownerPk(ALICE), "SK": marker, "ownerSub": ALICE,
+                         "accountId": acct["accountId"], "driveFileId": "f1", "status": "copying", "createdAt": ts})
+
+    # A run that is (probably) still copying: leave it alone.
+    leaveMarker(timedelta(minutes=2))
+    client = FakeDrive(_files()[:1])
+    assert drive_poller.pollAccount(client, item) == 0 and client.opened == []
+    # A run that timed out mid-copy 30 minutes ago: take over and copy.
+    leaveMarker(drive_poller.STALE_COPYING + timedelta(minutes=10))
+    assert drive_poller.pollAccount(client, item) == 1
+    done = storage.getItem(ALICE, marker)
+    assert done["status"] == "copied" and done["mediaId"] == drive_poller.mediaIdFor(acct["accountId"], "f1")
+    # ...and a copied marker is never retried, however old.
+    done["createdAt"] = "2020-01-01T00:00:00Z"
+    storage.putItem(done)
+    assert drive_poller.pollAccount(client, item) == 0
+
+
+def test_stale_marker_takeover_is_conditional(genEnv, monkeypatch):
+    """Two runs seeing the same stale marker: only one wins."""
+    from datetime import datetime, timezone
+    acct = makeAccount(driveFolderId="folder1")
+    marker = storage.driveFileSk(acct["accountId"], "f1")
+    storage.putItem({"PK": storage.ownerPk(ALICE), "SK": marker, "status": "copying",
+                     "createdAt": "2026-01-01T00:00:00Z"})
+    now = datetime.now(timezone.utc)
+    first = storage.getItem(ALICE, marker)
+    assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker, now=now) is True
+    # The second run read the marker before the first one's takeover.
+    monkeypatch.setattr(storage, "getItem", lambda owner, sk: first)
+    assert drive_poller._claimFile(ALICE, acct["accountId"], "f1", marker, now=now) is False
+
+
+def test_drive_files_beyond_the_media_cap_start_a_new_inbox(genEnv, monkeypatch):
+    monkeypatch.setattr(media, "MAX_MEDIA_PER_IDEA", 2)
+    monkeypatch.setattr(drive_poller, "MAX_FILES_PER_ACCOUNT_RUN", 10)
+    acct = makeAccount(driveFolderId="folder1")
+    item = storage.getItem(ALICE, storage.accountSk(acct["accountId"]))
+    files = [{"id": f"g{i}", "name": f"p{i}.jpg", "mimeType": "image/jpeg", "size": 3} for i in range(5)]
+    assert drive_poller.pollAccount(FakeDrive(files), item) == 5
+    inbox = [i for i in storage.queryOwner(ALICE, "IDEA#") if i.get("origin") == "drive"]
+    assert sorted(len(i["media"]) for i in inbox) == [1, 2, 2]
+
+
 def test_new_inbox_once_previous_has_a_script(genEnv):
     acct = makeAccount(driveFolderId="folder1")
     item = storage.getItem(ALICE, storage.accountSk(acct["accountId"]))

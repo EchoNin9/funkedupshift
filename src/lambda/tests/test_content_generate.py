@@ -48,20 +48,31 @@ class FakeBroll:
 
 
 class Recorder:
-    def __init__(self, tts=None, brollProvider=None, brollWarning=None, music=(), failOn=None):
-        self.argvs, self.uploads, self.downloads = [], [], []
+    def __init__(self, tts=None, brollProvider=None, brollWarning=None, music=(), failOn=None, probe=2.0,
+                 failWhen=None, failDownload=None):
+        self.argvs, self.uploads, self.downloads, self.timeouts = [], [], [], []
         self.failOn = failOn
+        self.failWhen = failWhen  # argv -> bool
+        self.failDownload = failDownload
+
+        def download(key, path):
+            if self.failDownload and self.failDownload in key:
+                raise IOError("s3 read failed")
+            self.downloads.append(key)
+            open(path, "wb").close()
+
         self.deps = generate.Deps(
             tts=tts or FakeTTS(),
             loadBroll=lambda: (brollProvider, brollWarning),
-            run=self.run, probe=lambda p: 2.0,
-            download=lambda key, path: (self.downloads.append(key), open(path, "wb").close()),
+            run=self.run, probe=lambda p: probe,
+            download=download,
             upload=lambda path, key, ct: self.uploads.append((key, ct)),
             listMusic=lambda sub: list(music),
         )
 
-    def run(self, argv):
-        if self.failOn and self.failOn in argv[-1]:
+    def run(self, argv, timeout=None):
+        self.timeouts.append(timeout)
+        if (self.failOn and self.failOn in argv[-1]) or (self.failWhen and self.failWhen(argv)):
             raise render.RenderError("ffmpeg failed (1): boom")
         self.argvs.append(argv)
         open(argv[-1], "wb").close()
@@ -222,7 +233,8 @@ def test_retry_reuses_drafts_and_skips_finished_ones(genEnv):
 
 
 def test_handler_reports_batch_failures_only_for_crashes(genEnv, monkeypatch):
-    monkeypatch.setattr(generate, "process", lambda msg: (_ for _ in ()).throw(RuntimeError("x")) if msg.get("boom") else "ok")
+    monkeypatch.setattr(generate, "process",
+                        lambda msg, context=None: (_ for _ in ()).throw(RuntimeError("x")) if msg.get("boom") else "ok")
     resp = generate.handler({"Records": [{"messageId": "1", "body": json.dumps({"boom": 1})},
                                          {"messageId": "2", "body": json.dumps({"ideaId": "a"})}]}, None)
     assert resp == {"batchItemFailures": [{"itemIdentifier": "1"}]}
@@ -230,7 +242,7 @@ def test_handler_reports_batch_failures_only_for_crashes(genEnv, monkeypatch):
 
 def test_crash_after_claim_marks_idea_failed(genEnv, monkeypatch):
     idea = _seedIdea({"angle": "a", "story": {"text": "x"}, "caption": "", "hashtags": []})
-    monkeypatch.setattr(generate, "_render", lambda *a: (_ for _ in ()).throw(RuntimeError("disk full")))
+    monkeypatch.setattr(generate, "_render", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
     assert generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}) == "failed:error"
     stored = ideas.getIdea(ALICE, idea["ideaId"])
     assert stored["status"] == models.STATUS_FAILED and "disk full" in stored["failureReason"]
@@ -300,3 +312,183 @@ def test_pexels_refuses_foreign_download_hosts(tmp_path):
         p.download("http://videos.pexels.com/v.mp4", str(tmp_path / "v.mp4"))
     p.download("https://videos.pexels.com/v.mp4", str(tmp_path / "v.mp4"))
     assert os.path.getsize(tmp_path / "v.mp4") == 1
+
+
+# --- JIN-12 review fixes ---------------------------------------------------------------
+
+
+class FakeContext:
+    """Lambda context whose clock advances `stepMs` on every read."""
+
+    def __init__(self, remainingMs, stepMs=0):
+        self.remaining = remainingMs
+        self.stepMs = stepMs
+
+    def get_remaining_time_in_millis(self):
+        r = self.remaining
+        self.remaining -= self.stepMs
+        return r
+
+
+def test_out_of_time_fails_remaining_drafts_and_settles_the_idea(genEnv):
+    idea = _seedIdea(FULL, MEDIA)
+    rec = Recorder(brollProvider=FakeBroll())
+    ctx = FakeContext(generate.TIME_SAFETY_MS - 1)  # already below the safety margin
+    out = generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps, context=ctx)
+    assert out == "failed:all-drafts"
+    d = _drafts()
+    assert set(d) == {"REELS", "CAROUSEL", "IMAGE", "STORIES"}
+    assert all(x["status"] == models.STATUS_FAILED and x["failureReason"] == generate.REASON_TIMEOUT for x in d.values())
+    stored = ideas.getIdea(ALICE, idea["ideaId"])
+    assert stored["status"] == models.STATUS_FAILED and "timed out" in stored["failureReason"]
+    assert rec.argvs == []  # nothing was started
+
+
+def test_time_runs_out_midway_keeps_finished_drafts(genEnv):
+    pack = {"angle": "a", "image": {"heading": "y"}, "story": {"text": "x"}, "caption": "", "hashtags": []}
+    idea = _seedIdea(pack)
+    # plenty of time for the image, then the clock jumps past the margin
+    ctx = FakeContext(generate.TIME_SAFETY_MS + 200_000, stepMs=100_000)
+    rec = Recorder()
+    out = generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps, context=ctx)
+    assert out == "done:1/2"
+    d = _drafts()
+    assert d["IMAGE"]["status"] == models.STATUS_PENDING_APPROVAL
+    assert d["STORIES"]["status"] == models.STATUS_FAILED and d["STORIES"]["failureReason"] == generate.REASON_TIMEOUT
+    stored = ideas.getIdea(ALICE, idea["ideaId"])
+    assert stored["status"] == models.STATUS_PENDING_APPROVAL
+    assert any("timed out" in w for w in stored["warnings"])
+
+
+def test_ffmpeg_timeout_is_capped_by_the_lambda_deadline(genEnv):
+    idea = _seedIdea({"angle": "a", "image": {"heading": "y"}, "caption": "", "hashtags": []})
+    rec = Recorder()
+    ctx = FakeContext(200_000)  # 200 s left
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps, context=ctx)
+    assert rec.timeouts == [200 - generate.STEP_SAFETY_S]
+    rec2 = Recorder()
+    idea2 = _seedIdea({"angle": "a", "image": {"heading": "y"}, "caption": "", "hashtags": []})
+    generate.process({"ownerSub": ALICE, "ideaId": idea2["ideaId"], "attempt": 1}, deps=rec2.deps)
+    assert rec2.timeouts == [generate.FFMPEG_STEP_TIMEOUT_S]  # no context: the normal cap
+
+
+def test_ffmpeg_killed_at_the_deadline_reports_render_timed_out(genEnv):
+    idea = _seedIdea({"angle": "a", "image": {"heading": "y"}, "caption": "", "hashtags": []})
+    ctx = FakeContext(generate.TIME_SAFETY_MS + 1000, stepMs=40_000)  # time drains while ffmpeg runs
+    rec = Recorder(failOn="image.jpg")
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps, context=ctx)
+    assert _drafts()["IMAGE"]["failureReason"] == generate.REASON_TIMEOUT
+
+
+def test_regenerate_fails_drafts_left_generating_by_a_dead_attempt(genEnv):
+    pack = {"angle": "a", "story": {"text": "x"}, "image": {"heading": "y"}, "caption": "", "hashtags": []}
+    idea = _seedIdea(pack)
+    # attempt 1's worker created its drafts and died (timeout / OOM)
+    for fmt in ("STORIES", "IMAGE"):
+        generate._ensureDraft(ALICE, idea, 1, fmt, generate.draftIdFor(ALICE, idea["ideaId"], 1, fmt))
+    stored = storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))
+    stored["generateRequestedAt"] = "2026-01-01T00:00:00Z"  # stale -> regenerate allowed
+    storage.putItem(stored)
+    ideas.requestGenerate(ALICE, idea["ideaId"])
+    old = [d for d in storage.queryOwner(ALICE, "DRAFT#") if int(d["attempt"]) == 1]
+    assert len(old) == 2
+    assert all(d["status"] == models.STATUS_FAILED and d["failureReason"] == ideas.REASON_SUPERSEDED for d in old)
+    assert int(ideas.getIdea(ALICE, idea["ideaId"])["generateAttempt"]) == 2
+
+
+def test_regenerate_leaves_finished_drafts_alone(genEnv):
+    pack = {"angle": "a", "story": {"text": "x"}, "caption": "", "hashtags": []}
+    idea = _seedIdea(pack)
+    did = generate.draftIdFor(ALICE, idea["ideaId"], 1, "STORIES")
+    generate._ensureDraft(ALICE, idea, 1, "STORIES", did)
+    generate._finishDraft(ALICE, did, {"mediaKeys": ["k"], "usedMedia": [], "warnings": []}, [])
+    assert ideas.failSupersededDrafts(ALICE, idea, 2) == 0
+    assert storage.getItem(ALICE, storage.draftSk(did))["status"] == models.STATUS_PENDING_APPROVAL
+
+
+def test_handler_cleans_stale_workdirs_and_passes_context(genEnv, monkeypatch, tmp_path):
+    monkeypatch.setenv("CONTENT_WORK_DIR", str(tmp_path))
+    (tmp_path / "gen-dead1").mkdir()
+    (tmp_path / "gen-dead1" / "seg.mp4").write_bytes(b"x" * 10)
+    (tmp_path / "keep-me").mkdir()
+    seen = []
+    monkeypatch.setattr(generate, "process", lambda msg, context=None: seen.append(context) or "ok")
+    ctx = FakeContext(500_000)
+    generate.handler({"Records": [{"messageId": "1", "body": json.dumps({"ideaId": "a"})}]}, ctx)
+    assert not (tmp_path / "gen-dead1").exists() and (tmp_path / "keep-me").exists()
+    assert seen == [ctx]
+
+
+def test_render_workdir_is_removed_after_a_normal_run(genEnv, monkeypatch, tmp_path):
+    monkeypatch.setenv("CONTENT_WORK_DIR", str(tmp_path))
+    idea = _seedIdea({"angle": "a", "story": {"text": "x"}, "caption": "", "hashtags": []})
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=Recorder().deps)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("body", ["[1, 2]", "\"text\"", "null", "{not json", "42"])
+def test_non_object_bodies_are_dropped_not_retried(genEnv, monkeypatch, body):
+    called = []
+    monkeypatch.setattr(generate, "process", lambda msg, context=None: called.append(msg) or "ok")
+    assert generate.handler({"Records": [{"messageId": "m", "body": body}]}, None) == {"batchItemFailures": []}
+    assert called == []
+
+
+REEL_ONLY = {"angle": "a", "caption": "", "hashtags": [],
+             "reel": {"voiceover": [{"text": "Hook", "durationSec": 2}],
+                      "shots": [{"description": "x", "durationSec": 2}]}}
+
+
+def test_music_bed_mux_failure_rerenders_without_music_with_warning(genEnv):
+    idea = _seedIdea(REEL_ONLY)
+    music = [{"key": f"content/{ALICE}/music/t1"}]
+    finalWithMusic = lambda argv: argv[-1].endswith("reel.mp4") and "amix" in argv[argv.index("-filter_complex") + 1]  # noqa: E731
+    rec = Recorder(music=music, failWhen=finalWithMusic)
+    out = generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps)
+    assert out == "done:1/1"
+    reel = _drafts()["REELS"]
+    assert reel["status"] == models.STATUS_PENDING_APPROVAL
+    assert generate.WARN_MUSIC_FAILED in reel["warnings"]
+    final = [a for a in rec.argvs if a[-1].endswith("reel.mp4")]
+    assert len(final) == 1 and "amix" not in final[0][final[0].index("-filter_complex") + 1]
+
+
+def test_music_bed_download_failure_is_a_warning(genEnv):
+    idea = _seedIdea(REEL_ONLY)
+    rec = Recorder(music=[{"key": f"content/{ALICE}/music/t1"}], failDownload="/music/")
+    assert generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps) == "done:1/1"
+    reel = _drafts()["REELS"]
+    assert generate.WARN_MUSIC_FAILED in reel["warnings"] and reel["status"] == models.STATUS_PENDING_APPROVAL
+
+
+def test_reel_failure_without_music_still_fails_the_draft(genEnv):
+    idea = _seedIdea(REEL_ONLY)
+    rec = Recorder(failOn="reel.mp4")
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps)
+    assert _drafts()["REELS"]["status"] == models.STATUS_FAILED
+
+
+def test_voiceover_cut_by_the_60s_cap_is_a_warning(genEnv):
+    pack = {**REEL_ONLY, "reel": {"voiceover": [{"text": f"line {i}", "durationSec": 10} for i in range(5)],
+                                  "shots": [{"description": "x", "durationSec": 10}]}}
+    idea = _seedIdea(pack)
+    rec = Recorder(probe=14.0)  # Polly read slower than scripted: 70 s of voice
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps)
+    reel = _drafts()["REELS"]
+    assert reel["status"] == models.STATUS_PENDING_APPROVAL and float(reel["durationSec"]) == 60.0
+    assert any("capped at 60s" in w and "10.0s were cut" in w for w in reel["warnings"])
+    rec2 = Recorder(probe=2.0)
+    idea2 = _seedIdea(pack)
+    generate.process({"ownerSub": ALICE, "ideaId": idea2["ideaId"], "attempt": 1}, deps=rec2.deps)
+    assert not any("cut" in w for w in [w for d in storage.queryOwner(ALICE, "DRAFT#")
+                                        if d["ideaId"] == idea2["ideaId"] for w in d["warnings"]])
+
+
+def test_story_and_captions_use_layout_sizes(genEnv):
+    idea = _seedIdea({**REEL_ONLY, "story": {"text": "Out now"}})
+    rec = Recorder()
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1}, deps=rec.deps)
+    story = [a for a in rec.argvs if a[-1].endswith("story.jpg")][0]
+    assert f"fontsize={render.STORY_FONT_SIZE}" in story[story.index("-vf") + 1]
+    final = [a for a in rec.argvs if a[-1].endswith("reel.mp4")][0]
+    assert f"fontsize={render.CAPTION_FONT_SIZE}" in final[final.index("-filter_complex") + 1]

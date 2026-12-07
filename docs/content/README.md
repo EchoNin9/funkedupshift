@@ -208,6 +208,17 @@ The SPA's **Generate now / Regenerate** button calls
 | `generating` older than 30 min (worker died / DLQ) | `→ failed → idea → generating` |
 | anything else | 409 |
 
+Starting a new attempt also fails any draft of an OLDER attempt still in
+`generating` (`failureReason` "superseded: …"), so a worker that died
+(timeout / OOM) can't leave drafts hanging forever.
+
+Time budget: the worker reads the Lambda's remaining time; with less than
+60 s left it stops starting work, every ffmpeg run is capped to end 30 s
+before the deadline, and unfinished drafts are failed with "render timed
+out …" while there is still time to settle the idea. Stale `/tmp/gen-*`
+work dirs from a killed invocation are removed at handler start. A queue
+body that isn't a JSON object is logged and dropped (not retried).
+
 Idempotency: the worker ignores a message unless the idea is `generating`
 with the same `generateAttempt`, claims the attempt with a conditional
 write (stale after 16 min), and uses deterministic draft ids
@@ -223,7 +234,10 @@ owner without an extra mapping; a per-user token *is* that mapping.
 
 - Owners create / list / revoke tokens in **Content → Settings**
   (`GET/POST /content/tokens`, `DELETE /content/tokens/{tokenId}`, JWT).
-  At most **5 active** per owner.
+  At most **5 active** per owner, enforced atomically: a per-owner counter
+  item (`SK=APITOKENCOUNT`) is incremented, conditional on being below the
+  cap, in the same DynamoDB transaction as the token writes, and
+  decremented in the transaction that revokes.
 - Token: `fus_ct_` + 43 url-safe base64 chars (32 random bytes), shown
   **once** at creation. Only its SHA-256 is stored, with `ownerSub`,
   `tokenId`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `revoked`.
@@ -251,12 +265,16 @@ Upload: `POST` multipart/form-data to `upload.url` with every `fields`
 entry first and the file last as `file`. The presigned policy pins the key,
 `Content-Type`, size (`content-length-range`) and the `x-amz-meta-source` /
 `x-amz-meta-ai` fields, so S3 itself enforces the limits; confirm HEADs the
-object and re-checks (a bad object is deleted, 400). `gemini` and `sonovid`
-media are always recorded as AI-generated.
+object and re-checks (a bad object is deleted, 400; confirming before the
+upload is a 400 "upload not found", whether S3 answers the HEAD with 404 or
+403). `gemini` and `sonovid` media are always recorded as AI-generated. The
+`description` travels URL-encoded as S3 metadata (2 KB total), so it is also
+capped at 1,200 bytes once encoded (400 otherwise).
 
 Limits: images `image/jpeg|png|webp` ≤ 25 MB; video `video/mp4|quicktime`
-≤ 300 MB; music `audio/mpeg|mp4|aac|wav` ≤ 30 MB; 40 media per idea; 20
-music tracks.
+≤ 300 MB; music `audio/mpeg|mp4|aac|wav` ≤ 30 MB; 40 media per idea
+(checked when the upload URL is issued AND atomically on confirm: a confirm
+over the cap is a 400 and the object is deleted); 20 music tracks.
 
 ## Script pack
 
@@ -304,7 +322,7 @@ Strict (unknown fields at any level → 400; every problem listed):
 | `is_ai_generated` | true if any media used in THIS draft was AI-generated (gemini / sonovid / Drive `ai-*`). Named after the Graph API field. The Polly voiceover does not set it. |
 | `brollAttribution` | `[{provider:"pexels", videoId, sourceUrl, photographer, photographerUrl, query}]` — credit required by Pexels |
 | `sourceMediaIds` | idea media used |
-| `warnings` | non-fatal: Pexels not configured, no music bed, sonovid clip missing, … |
+| `warnings` | non-fatal: Pexels not configured, no music bed / music bed unusable (re-rendered voice only), voiceover cut by the 60 s cap, sonovid clip missing, … |
 | `voice` | `{provider:"polly", engine:"neural", voiceId}` (Reels) |
 | `createdAt`, `updatedAt`, `generatedAt` | |
 
@@ -328,9 +346,18 @@ commands are argv lists built by pure functions in `render.py` (tested in
   on the shot description, else a plain background. Music bed: one of the
   owner's tracks under `content/{sub}/music/` (upload in Settings),
   looped at low volume under the voice. **No copyrighted audio is in the
-  repo**; no track → voice only + warning.
+  repo**; no track → voice only + warning; a track that fails to download
+  or mix → the Reel is re-rendered voice only + warning (never a failure).
+  A voiceover longer than 60 s is cut, with a warning.
 - **Carousel / Image** 1080x1350 JPG, **Story** 1080x1920 JPG: background
   from the named media / idea images, heading + body over a dark band.
+- **Text layout** (`render.layoutStill` / `layoutCaption`): drawtext doesn't
+  wrap, so lines are wrapped to a pixel width estimated from DejaVu Sans
+  Bold's real advance widths (+4%), keeping ≥ 60 px clear at each side and
+  the bottom clear of Instagram's UI (250 px on 9:16, 80 px on 4:5). Fonts
+  shrink step by step (heading 72, body 44, story 64, caption 62 px) and
+  the band grows upwards before, as a last resort, the body is truncated
+  with "…". Tests assert max-length inputs stay inside the frame.
 
 ### How the image is built and deployed
 
@@ -340,7 +367,7 @@ deploy runner during `terraform apply`, tagged with a hash of the
 Dockerfile and every `content/**/*.py` + `common/**/*.py`. A code change
 → new tag → the function's `image_uri` changes → Terraform updates the
 function. ECR repo `fus-content-render` keeps the 3 newest images. The
-deploy roles get an inline policy (ECR, SQS, event source mappings)
+deploy roles get an inline policy (ECR, SQS, event source mappings and their tags)
 because the shared managed policy is at IAM's size limit.
 
 ## Google Drive
@@ -354,7 +381,8 @@ per account per run) into the account's **Drive inbox idea** — the newest
 `origin=drive` idea still in `idea` with no script pack, or a new one
 ("Google Drive upload YYYY-MM-DD"). Idempotent on the Drive file id (marker
 item `DRIVEFILE#{accountId}#{fileId}`; released if a copy fails so the next
-run retries). Files named `ai-*`, `ai_*` or containing `gemini` are marked
+run retries; a `copying` marker older than 20 min — its run died mid-copy —
+is taken over with a conditional write and the file copied again). Files named `ai-*`, `ai_*` or containing `gemini` are marked
 AI-generated.
 
 ## SSM parameters the owner creates (none are created by Terraform)

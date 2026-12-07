@@ -43,6 +43,10 @@ SOURCE_DRIVE = "drive"
 AI_SOURCES = frozenset({"gemini", "sonovid"})  # always AI-generated, whatever the flag says
 
 MAX_DESCRIPTION = 300
+# S3 user metadata is limited to 2 KB in total. The description travels
+# URL-encoded (x-amz-meta-description), so non-ASCII text can grow up to 12x;
+# cap the ENCODED form (the filename is ASCII-only, <= 360 bytes encoded).
+MAX_DESCRIPTION_ENCODED = 1200
 MAX_FILENAME = 120
 MAX_MEDIA_PER_IDEA = 40
 MAX_MUSIC_TRACKS = 20
@@ -123,6 +127,9 @@ def validateUploadRequest(body, allowedSources, allowedKinds=("image", "video"))
         desc = ""
     if not isinstance(desc, str) or len(desc.strip()) > MAX_DESCRIPTION:
         errors.append(f"description must be text of at most {MAX_DESCRIPTION} characters.")
+    elif len(quote(desc.strip(), safe="")) > MAX_DESCRIPTION_ENCODED:
+        errors.append("description is too long once encoded for storage; shorten it or use fewer "
+                      "non-ASCII characters.")
     filename = body.get("filename", "")
     if filename is not None and not isinstance(filename, str):
         errors.append("filename must be text.")
@@ -175,7 +182,9 @@ def inspectUpload(key, allowedKinds=("image", "video")):
         head = _client().head_object(Bucket=BUCKET, Key=key)
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
-        if code in ("404", "NoSuchKey", "NotFound"):
+        # The API role's ListBucket is prefix-conditioned, so S3 may answer a
+        # HEAD on a missing object with 403 instead of 404.
+        if code in ("404", "NoSuchKey", "NotFound", "403", "AccessDenied", "Forbidden"):
             raise UploadError("upload not found: POST the file to the upload URL first, then confirm", 400)
         raise
     ct = head.get("ContentType", "")

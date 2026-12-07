@@ -43,14 +43,44 @@ FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE_PATH", "ffprobe")
 FONT_FILE = os.environ.get("CONTENT_FONT_FILE", "/opt/fonts/caption.ttf")
 
+# Starting font sizes; layout shrinks them (down to *_MIN) when the text
+# doesn't fit, then truncates the body with an ellipsis as a last resort.
 CAPTION_FONT_SIZE = 62
-CAPTION_WRAP = 26
+CAPTION_FONT_MIN = 40
 HEADING_FONT_SIZE = 72
-HEADING_WRAP = 24
 BODY_FONT_SIZE = 44
-BODY_WRAP = 38
 STORY_FONT_SIZE = 64
-STORY_WRAP = 26
+SHRINK_STEPS = (1.0, 0.9, 0.8, 0.7, 0.6)
+
+# --- text metrics ------------------------------------------------------------------
+# drawtext doesn't wrap, so we wrap to a PIXEL width estimated from the
+# advance widths of the caption font (DejaVuSans-Bold, baked into the image),
+# in 1/1000 em for ASCII 32..126 (measured with FreeType). Anything else
+# counts as a full em (wider than every ASCII glyph but 'W'). Kerning only
+# ever narrows a line, and TEXT_SAFETY adds a margin on top.
+_ADVANCE = (
+    348, 456, 521, 838, 696, 1002, 872, 306, 457, 457, 523, 838, 380, 415, 380, 365,
+    696, 696, 696, 696, 696, 696, 696, 696, 696, 696, 400, 400, 838, 838, 838, 580,
+    1000, 774, 762, 734, 830, 683, 683, 821, 837, 372, 372, 775, 637, 995, 837, 850,
+    733, 850, 770, 720, 682, 812, 774, 1103, 771, 724, 725, 457, 365, 457, 838, 500,
+    500, 675, 716, 593, 716, 678, 435, 716, 712, 343, 343, 665, 343, 1042, 712, 687,
+    716, 716, 493, 595, 478, 712, 652, 924, 645, 652, 582, 712, 365, 712, 838,
+)
+TEXT_SAFETY = 1.04
+# drawtext's line advance: the font's line height (1.164 em for DejaVuSans)
+# plus our line_spacing (0.25 em, see _drawtext).
+LINE_HEIGHT_EM = 1.164
+LINE_SPACING_EM = 0.25
+LINE_PITCH = LINE_HEIGHT_EM + LINE_SPACING_EM
+SIDE_PAD = 60          # px kept clear left and right of every text line
+POST_BOTTOM_PAD = 80   # px kept clear under the text of a 4:5 post
+TALL_BOTTOM_PAD = 250  # 9:16 Reels / Stories: Instagram's own UI covers the bottom
+STILL_TOP_RATIO = 0.58  # text band starts here when it fits...
+STILL_MIN_TOP_RATIO = 0.30  # ...and may grow up to here
+CAPTION_TOP_RATIO = 0.68
+CAPTION_MIN_TOP_RATIO = 0.45
+HEADING_BODY_GAP = 28
+ELLIPSIS = "\u2026"
 
 _SAFE_PATH_RE = re.compile(r"[A-Za-z0-9_./-]+")
 
@@ -73,11 +103,140 @@ def _num(v):
 
 
 def wrapText(text, width):
-    """Hard-wrap for drawtext (which doesn't wrap by itself)."""
+    """Hard-wrap at a CHARACTER count (kept for callers that want it; the
+    layouts below wrap by estimated pixel width instead)."""
     lines = []
     for para in str(text or "").splitlines() or [""]:
         lines.extend(textwrap.wrap(para, width=width, break_long_words=True, break_on_hyphens=False) or [""])
     return "\n".join(lines).strip("\n")
+
+
+def textWidth(line, fontSize):
+    """Estimated rendered width in px of one line (worst case, see _ADVANCE)."""
+    em = sum(_ADVANCE[ord(c) - 32] if 32 <= ord(c) <= 126 else 1000 for c in line)
+    return em * fontSize / 1000.0 * TEXT_SAFETY
+
+
+def blockHeight(lineCount, fontSize):
+    """Height in px drawtext needs for `lineCount` lines (over-estimates by
+    one line_spacing, which is fine for a bound)."""
+    return int(round(lineCount * fontSize * LINE_PITCH)) if lineCount else 0
+
+
+def wrapPixels(text, fontSize, maxWidth):
+    """Greedy word wrap so no line is wider than maxWidth px; words that
+    are too long on their own are broken. Returns the list of lines."""
+    out = []
+    for para in str(text or "").replace("\r", "").split("\n"):
+        cur = ""
+        for word in para.split():
+            cand = f"{cur} {word}" if cur else word
+            if textWidth(cand, fontSize) <= maxWidth:
+                cur = cand
+                continue
+            if cur:
+                out.append(cur)
+                cur = ""
+            while textWidth(word, fontSize) > maxWidth:
+                n = len(word) - 1
+                while n > 1 and textWidth(word[:n], fontSize) > maxWidth:
+                    n -= 1
+                out.append(word[:n])
+                word = word[n:]
+            cur = word
+        out.append(cur)
+    while out and not out[-1]:
+        out.pop()
+    while out and not out[0]:
+        out.pop(0)
+    return out
+
+
+def _truncate(lines, maxLines, fontSize, maxWidth):
+    """First maxLines lines, the last one ending in an ellipsis."""
+    if len(lines) <= maxLines:
+        return lines
+    if maxLines <= 0:
+        return []
+    kept = lines[:maxLines]
+    last = kept[-1].rstrip()
+    while last and textWidth(last + ELLIPSIS, fontSize) > maxWidth:
+        last = last[:-1].rstrip()
+    kept[-1] = last + ELLIPSIS
+    return kept
+
+
+def _bottomPad(h):
+    return TALL_BOTTOM_PAD if h >= 1.5 * POST_W else POST_BOTTOM_PAD
+
+
+def layoutStill(heading, body, w, h, headingSize=HEADING_FONT_SIZE, bodySize=BODY_FONT_SIZE):
+    """Fit a heading + body into the lower part of a w x h still.
+
+    Returns {"top": y of the text band, "blocks": [(role, text, fontSize, y)]}
+    with role "heading" / "body". Every line is at most w - 2*SIDE_PAD wide
+    and the block ends above h - bottom pad: fonts shrink step by step
+    (SHRINK_STEPS), the band grows upwards to STILL_MIN_TOP_RATIO, and if
+    the body still doesn't fit it is truncated with an ellipsis."""
+    maxW = w - 2 * SIDE_PAD
+    bottom = h - _bottomPad(h)
+    minTop = int(h * STILL_MIN_TOP_RATIO)
+    room = bottom - minTop
+    heading, body = (heading or "").strip(), (body or "").strip()
+
+    def measure(scale):
+        hs, bs = int(headingSize * scale), int(bodySize * scale)
+        hl = wrapPixels(heading, hs, maxW) if heading else []
+        bl = wrapPixels(body, bs, maxW) if body else []
+        gap = HEADING_BODY_GAP if hl and bl else 0
+        return hs, bs, hl, bl, blockHeight(len(hl), hs) + gap + blockHeight(len(bl), bs)
+
+    for scale in SHRINK_STEPS:
+        hs, bs, hl, bl, total = measure(scale)
+        if total <= room:
+            break
+    else:
+        # Smallest size and still too tall: keep the heading, cut the body.
+        gap = HEADING_BODY_GAP if hl and bl else 0
+        left = room - blockHeight(len(hl), hs) - gap
+        maxLines = max(0, int(left // (bs * LINE_PITCH)))
+        bl = _truncate(bl, maxLines, bs, maxW)
+        if not bl:
+            gap = 0
+        if blockHeight(len(hl), hs) > room:  # can't happen within scriptpack limits
+            hl = _truncate(hl, max(1, int(room // (hs * LINE_PITCH))), hs, maxW)
+        total = blockHeight(len(hl), hs) + gap + blockHeight(len(bl), bs)
+
+    top = max(minTop, min(int(h * STILL_TOP_RATIO), bottom - total))
+    blocks, y = [], top
+    if hl:
+        blocks.append(("heading", "\n".join(hl), hs, y))
+        y += blockHeight(len(hl), hs) + HEADING_BODY_GAP
+    if bl:
+        blocks.append(("body", "\n".join(bl), bs, y))
+    return {"top": top, "blocks": blocks}
+
+
+def layoutCaption(text, w=REEL_W, h=REEL_H, fontSize=CAPTION_FONT_SIZE):
+    """(wrappedText, fontSize, y) for one burned-in Reel caption: boxed
+    lines no wider than the frame minus SIDE_PAD, sitting between
+    CAPTION_MIN_TOP_RATIO and the bottom pad (lower third when it fits)."""
+    bottom = h - _bottomPad(h)
+    minTop = int(h * CAPTION_MIN_TOP_RATIO)
+    size = fontSize
+    while True:
+        border = int(size * 0.3)  # boxborderw in _drawtext
+        maxW = w - 2 * (SIDE_PAD + border)
+        lines = wrapPixels(text, size, maxW)
+        total = blockHeight(len(lines), size) + 2 * border
+        if total <= bottom - minTop or size <= CAPTION_FONT_MIN:
+            break
+        size = max(CAPTION_FONT_MIN, size - 6)
+    if total > bottom - minTop:
+        lines = _truncate(lines, int((bottom - minTop - 2 * border) // (size * LINE_PITCH)), size, maxW)
+        total = blockHeight(len(lines), size) + 2 * border
+    y = max(minTop + border, min(int(h * CAPTION_TOP_RATIO), bottom - total + border))
+    return "\n".join(lines), size, y
 
 
 # --- planning -------------------------------------------------------------------
@@ -161,7 +320,7 @@ def _drawtext(textfile, fontSize, y, enable=None, box=True, fontFile=None):
         "fontcolor=white",
         "borderw=3",
         "bordercolor=black@0.85",
-        f"line_spacing={int(fontSize * 0.25)}",
+        f"line_spacing={int(fontSize * LINE_SPACING_EM)}",
         "x=(w-text_w)/2",
         f"y={y}",
         "fix_bounds=1",
@@ -173,12 +332,17 @@ def _drawtext(textfile, fontSize, y, enable=None, box=True, fontFile=None):
     return "drawtext=" + ":".join(parts)
 
 
+_AUDIO_FMT = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+
+
 def reelArgv(concatFile, voicePaths, captions, total, out, musicPath=None, fontFile=None):
     """Final Reel mux.
 
     Inputs: [0] concatenated silent segments, [1..n] voiceover lines in
     order, [n+1] music bed (looped) if any.
-    captions: [(textfile, start, end)] -- burned in, lower third.
+    captions: [(textfile, start, end[, fontSize, y])] -- burned in, lower
+    third (fontSize / y from layoutCaption; defaults CAPTION_FONT_SIZE at
+    h*CAPTION_TOP_RATIO).
     Audio: voiceover lines concatenated and padded to the full length; the
     music bed (if any) is looped, ducked to MUSIC_VOLUME and mixed under it.
     No music -> voiceover only (the no-music fallback)."""
@@ -193,13 +357,20 @@ def reelArgv(concatFile, voicePaths, captions, total, out, musicPath=None, fontF
         argv += ["-stream_loop", "-1", "-i", musicPath]
 
     graph = []
-    texts = [_drawtext(tf, CAPTION_FONT_SIZE, "h*0.68", enable=(s, e), fontFile=fontFile) for tf, s, e in captions]
+    texts = []
+    for cap in captions:
+        tf, s, e = cap[:3]
+        size = cap[3] if len(cap) > 3 else CAPTION_FONT_SIZE
+        y = cap[4] if len(cap) > 4 else f"h*{CAPTION_TOP_RATIO}"
+        texts.append(_drawtext(tf, size, y, enable=(s, e), fontFile=fontFile))
     graph.append("[0:v]" + (",".join(texts) if texts else "null") + "[v]")
     voiceIn = "".join(f"[{i + 1}:a]" for i in range(n))
-    graph.append(f"{voiceIn}concat=n={n}:v=0:a=1,aresample=44100,apad=whole_dur={_num(total)}[vo]")
+    # Polly voice is mono 22/24 kHz, owner beds are usually stereo 44.1/48
+    # kHz: bring both to one explicit format before mixing.
+    graph.append(f"{voiceIn}concat=n={n}:v=0:a=1,aresample=44100,{_AUDIO_FMT},apad=whole_dur={_num(total)}[vo]")
     audioOut = "[vo]"
     if musicPath:
-        graph.append(f"[{n + 1}:a]aresample=44100,volume={MUSIC_VOLUME}[bed]")
+        graph.append(f"[{n + 1}:a]aresample=44100,{_AUDIO_FMT},volume={MUSIC_VOLUME}[bed]")
         graph.append("[vo][bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]")
         audioOut = "[a]"
 
@@ -214,21 +385,6 @@ def reelArgv(concatFile, voicePaths, captions, total, out, musicPath=None, fontF
         out,
     ]
     return argv
-
-
-def textBlocks(heading, body, w, h, headingFile, bodyFile, topRatio=0.58):
-    """Layout for a still: [(textfile, fontSize, y)] plus the box top.
-    Heading then body, stacked from `topRatio` of the height."""
-    top = int(h * topRatio)
-    blocks = []
-    y = top
-    if heading:
-        lines = heading.count("\n") + 1
-        blocks.append((headingFile, HEADING_FONT_SIZE, y))
-        y += int(lines * HEADING_FONT_SIZE * 1.25) + 28
-    if body:
-        blocks.append((bodyFile, BODY_FONT_SIZE, y))
-    return top, blocks
 
 
 def stillArgv(background, w, h, blocks, out, boxTop=None, fontFile=None):

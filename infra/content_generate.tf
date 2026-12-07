@@ -259,6 +259,10 @@ resource "aws_lambda_event_source_mapping" "contentGenerate" {
   scaling_config {
     maximum_concurrency = 2
   }
+
+  # Lambda validates the function role's SQS permissions when the mapping
+  # is created; make sure the policy exists first.
+  depends_on = [aws_iam_role_policy.lambdaContentGenerate]
 }
 
 # ------------------------------------------------------------------------------
@@ -436,6 +440,16 @@ data "aws_iam_policy_document" "terraformManageContentGenerate" {
       "lambda:DeleteEventSourceMapping", "lambda:ListEventSourceMappings",
     ]
     resources = ["*"]
+  }
+  statement {
+    # AWS provider 5.x manages tags on event source mappings: every refresh
+    # calls lambda:ListTags on the mapping ARN (and Tag/Untag on change).
+    sid    = "LambdaEventSourceMappingTags"
+    effect = "Allow"
+    actions = [
+      "lambda:ListTags", "lambda:TagResource", "lambda:UntagResource",
+    ]
+    resources = ["arn:aws:lambda:${var.awsRegion}:${data.aws_caller_identity.current.account_id}:event-source-mapping:*"]
   }
 }
 

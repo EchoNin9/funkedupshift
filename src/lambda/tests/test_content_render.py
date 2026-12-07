@@ -1,6 +1,9 @@
 """ffmpeg argv construction (content/render.py) -- pure functions, no ffmpeg.
 The same builders are exercised against a real ffmpeg by
 content/render_smoke.py (PR Check `content-render-image` job)."""
+import os
+import string
+
 import pytest
 
 from content import render
@@ -58,7 +61,8 @@ def test_reel_argv_mixes_music_bed_under_voice():
     argv = render.reelArgv("/tmp/w/l.txt", ["/tmp/w/v0.mp3"], [], 5, "/tmp/w/o.mp4", musicPath="/tmp/w/m.mp3")
     assert argv[argv.index("/tmp/w/m.mp3") - 3:argv.index("/tmp/w/m.mp3")] == ["-stream_loop", "-1", "-i"]
     graph = _after(argv, "-filter_complex")
-    assert f"[2:a]aresample=44100,volume={render.MUSIC_VOLUME}[bed]" in graph
+    assert f"[2:a]aresample=44100,{render._AUDIO_FMT},volume={render.MUSIC_VOLUME}[bed]" in graph
+    assert f"aresample=44100,{render._AUDIO_FMT},apad=" in graph  # mono voice upmixed to match the bed
     assert "[vo][bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]" in graph
     assert "[0:v]null[v]" in graph  # no captions -> passthrough
     maps = [argv[i + 1] for i, a in enumerate(argv) if a == "-map"]
@@ -79,15 +83,118 @@ def test_reel_needs_voice():
 
 @pytest.mark.parametrize("w,h", [(1080, 1350), (1080, 1920)])
 def test_still_dimensions_and_text(w, h):
-    top, blocks = render.textBlocks("Head\nline", "Body", w, h, "/tmp/w/h.txt", "/tmp/w/b.txt")
-    argv = render.stillArgv({"type": "image", "path": "/tmp/w/bg.jpg"}, w, h, blocks, "/tmp/w/o.jpg", boxTop=top)
+    layout = render.layoutStill("Head line that wraps onto a second line here", "Body", w, h)
+    blocks = [(f"/tmp/w/{role}.txt", size, y) for role, _, size, y in layout["blocks"]]
+    argv = render.stillArgv({"type": "image", "path": "/tmp/w/bg.jpg"}, w, h, blocks, "/tmp/w/o.jpg",
+                            boxTop=layout["top"])
     vf = _after(argv, "-vf")
     assert vf.startswith(f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
     assert "drawbox=" in vf and vf.count("drawtext=") == 2
     assert _after(argv, "-frames:v") == "1" and argv[-1] == "/tmp/w/o.jpg"
-    assert blocks[1][2] > blocks[0][2]  # body below a two-line heading
+    assert blocks[1][2] > blocks[0][2]  # body below the heading
 
 
+# --- text layout: everything stays inside the frame -------------------------------
+
+WIDE = "WM"  # the widest glyphs of the font
+
+
+def _assertInside(layoutBlocks, w, h, bottomPad, sidePad=render.SIDE_PAD, border=0):
+    for _, text, size, y in layoutBlocks:
+        lines = text.split("\n")
+        for line in lines:
+            assert render.textWidth(line, size) <= w - 2 * (sidePad + border), (line, size)
+        assert y - border >= 0
+        assert y + render.blockHeight(len(lines), size) + border <= h - bottomPad, (y, len(lines), size)
+
+
+def _maxText(n, word="Mmmmmmm"):
+    """n characters of realistic-but-wide text."""
+    return ((word + " ") * (n // (len(word) + 1) + 1))[:n].strip()
+
+
+@pytest.mark.parametrize("w,h,headingSize,heading,body", [
+    # carousel slide / single image: 120-char heading + 600-char body (scriptpack maxima)
+    (1080, 1350, render.HEADING_FONT_SIZE, _maxText(120).upper(), _maxText(600)),
+    (1080, 1350, render.HEADING_FONT_SIZE, "W" * 120, "W" * 600),          # no spaces at all, widest glyph
+    (1080, 1350, render.HEADING_FONT_SIZE, _maxText(120).upper(), ""),
+    (1080, 1350, render.HEADING_FONT_SIZE, "Short", "Short body"),
+    # story: 250-char text at the story font size
+    (1080, 1920, render.STORY_FONT_SIZE, _maxText(250).upper(), ""),
+    (1080, 1920, render.STORY_FONT_SIZE, "W" * 250, ""),
+])
+def test_still_layout_stays_inside_the_frame_for_max_inputs(w, h, headingSize, heading, body):
+    layout = render.layoutStill(heading, body, w, h, headingSize=headingSize)
+    assert layout["blocks"]
+    _assertInside(layout["blocks"], w, h, render._bottomPad(h))
+    assert layout["top"] >= int(h * render.STILL_MIN_TOP_RATIO)
+    # heading never overlaps the body
+    if len(layout["blocks"]) == 2:
+        (_, ht, hs, hy), (_, _, _, by) = layout["blocks"]
+        assert by >= hy + render.blockHeight(len(ht.split("\n")), hs)
+
+
+def test_still_layout_keeps_full_size_when_it_fits_and_shrinks_or_truncates_when_not():
+    small = render.layoutStill("Title", "A short body.", 1080, 1350)
+    assert [b[2] for b in small["blocks"]] == [render.HEADING_FONT_SIZE, render.BODY_FONT_SIZE]
+    assert small["top"] == int(1350 * render.STILL_TOP_RATIO)
+    big = render.layoutStill(_maxText(120).upper(), _maxText(600), 1080, 1350)
+    assert big["blocks"][0][2] < render.HEADING_FONT_SIZE  # shrunk
+    huge = render.layoutStill("W" * 120, "W" * 600, 1080, 1350)
+    assert huge["blocks"][-1][1].endswith(render.ELLIPSIS)  # body truncated as a last resort
+
+
+def test_story_uses_the_story_font_size():
+    layout = render.layoutStill("Out now", "", 1080, 1920, headingSize=render.STORY_FONT_SIZE)
+    assert layout["blocks"][0][2] == render.STORY_FONT_SIZE
+
+
+@pytest.mark.parametrize("text", [
+    "Hook", _maxText(300), _maxText(300).upper(), "W" * 300, "Second line: 100% {literal} text",
+])
+def test_caption_layout_stays_inside_the_reel_frame(text):
+    wrapped, size, y = render.layoutCaption(text)
+    assert render.CAPTION_FONT_MIN <= size <= render.CAPTION_FONT_SIZE
+    _assertInside([("cap", wrapped, size, y)], render.REEL_W, render.REEL_H, render.TALL_BOTTOM_PAD,
+                  border=int(size * 0.3))
+
+
+def test_caption_layout_short_line_sits_in_the_lower_third_at_full_size():
+    wrapped, size, y = render.layoutCaption("Hook")
+    assert (wrapped, size, y) == ("Hook", render.CAPTION_FONT_SIZE, int(render.REEL_H * render.CAPTION_TOP_RATIO))
+
+
+def test_reel_argv_uses_caption_layout_size_and_position():
+    argv = render.reelArgv("/tmp/w/l.txt", ["/tmp/w/v0.mp3"], [("/tmp/w/c0.txt", 0, 1, 50, 1200)], 2, "/tmp/w/o.mp4")
+    graph = _after(argv, "-filter_complex")
+    assert "fontsize=50" in graph and ":y=1200:" in graph and "boxborderw=15" in graph
+
+
+def test_wrap_pixels_never_exceeds_width_and_keeps_words():
+    lines = render.wrapPixels("the quick brown fox jumps over the lazy dog " * 5, 44, 500)
+    assert all(render.textWidth(line, 44) <= 500 for line in lines)
+    assert " ".join(lines).split() == ("the quick brown fox jumps over the lazy dog " * 5).split()
+    assert render.wrapPixels("a\n\nb", 44, 500) == ["a", "", "b"]  # explicit paragraphs survive
+    assert render.wrapPixels("", 44, 500) == []
+
+
+def test_line_pitch_matches_drawtext_line_spacing():
+    # drawtext advances by the font's line height + our line_spacing
+    assert "line_spacing=18" in render._drawtext("/tmp/w/t.txt", 72, 0)
+    assert render.blockHeight(1, 72) >= 72 * 1.164 + 18
+
+
+_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+@pytest.mark.skipif(not os.path.exists(_FONT), reason="DejaVuSans-Bold not installed")
+def test_advance_table_is_never_narrower_than_the_real_font():
+    """The pixel estimate must be an upper bound of what FreeType renders."""
+    from PIL import ImageFont
+    font = ImageFont.truetype(_FONT, 100)
+    samples = [string.printable.strip(), "THE QUICK BROWN FOX", "Wm" * 10, _maxText(80), "1234567890 %{}:"]
+    for s in samples:
+        assert render.textWidth(s, 100) >= font.getlength(s), s
 def test_still_without_media_uses_colour_background():
     argv = render.stillArgv({"type": "color"}, 1080, 1350, [], "/tmp/w/o.jpg")
     assert _after(argv, "-f") == "lavfi" and "s=1080x1350" in _after(argv, "-i")

@@ -167,6 +167,10 @@ def tokenHashPk(tokenHash):
 
 TOKEN_HASH_SK = "LOOKUP"
 
+# Per-owner active-token counter (PK=OWNER#{sub}). Not "APITOKEN#..." so it
+# never shows up in queryOwner(sub, "APITOKEN#"); no entityType.
+TOKEN_COUNT_SK = "APITOKENCOUNT"
+
 
 def driveFileSk(accountId, fileId):
     """Idempotency marker for one Google Drive file copied into an idea."""
@@ -211,3 +215,69 @@ def queryEntityWithAttr(entityType, attrName):
 def isConditionFailed(err):
     resp = getattr(err, "response", None) or {}
     return resp.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+# --- transactions (JIN-12 review: atomic token cap) -------------------------------
+
+
+def lowerTransactItems(ops, tableName=None):
+    """TransactItems for the low-level client from high-level ops:
+
+        {"Put":    {"Item": {...}, "ConditionExpression": cond}}
+        {"Update": {"Key": {...}, "UpdateExpression": "...", "ConditionExpression": cond,
+                    "ExpressionAttributeNames": {...}, "ExpressionAttributeValues": {...}}}
+        {"Delete": {"Key": {...}, "ConditionExpression": cond}}
+
+    `cond` may be a boto3 conditions object (Attr(...)): boto3's automatic
+    condition injection puts placeholders at the TOP level of the request,
+    which TransactWriteItems rejects, so each condition is built into its
+    own item here. Values go through toDynamo (no raw floats)."""
+    from boto3.dynamodb.conditions import ConditionBase, ConditionExpressionBuilder
+
+    builder = ConditionExpressionBuilder()  # one builder => placeholders unique across items
+    out = []
+    for op in ops:
+        (kind, body), = op.items()
+        body = dict(body)
+        body["TableName"] = tableName or CONTENT_TABLE
+        if "Item" in body:
+            body["Item"] = toDynamo(body["Item"])
+        cond = body.get("ConditionExpression")
+        if cond is None:
+            body.pop("ConditionExpression", None)
+        elif isinstance(cond, ConditionBase):
+            built = builder.build_expression(cond)
+            body["ConditionExpression"] = built.condition_expression
+            body["ExpressionAttributeNames"] = {**body.get("ExpressionAttributeNames", {}),
+                                                **built.attribute_name_placeholders}
+            body["ExpressionAttributeValues"] = {**body.get("ExpressionAttributeValues", {}),
+                                                 **built.attribute_value_placeholders}
+        if "ExpressionAttributeValues" in body:
+            body["ExpressionAttributeValues"] = toDynamo(body["ExpressionAttributeValues"])
+        for k in ("ExpressionAttributeNames", "ExpressionAttributeValues"):
+            if k in body and not body[k]:
+                del body[k]
+        out.append({kind: body})
+    return out
+
+
+def _txWrite(ops):
+    """The impure part of transactWrite (tests swap it for a fake). The
+    resource's client still serializes native Python values."""
+    _resource().meta.client.transact_write_items(TransactItems=lowerTransactItems(ops))
+
+
+def transactWrite(ops):
+    """All-or-nothing write of several items (see lowerTransactItems for
+    the op format). Raises ClientError TransactionCanceledException if any
+    condition fails; use cancellationReasons() to see which."""
+    _txWrite(ops)
+
+
+def cancellationReasons(err):
+    """['None' | 'ConditionalCheckFailed' | ...] per op of a cancelled
+    transaction, or [] for any other error."""
+    resp = getattr(err, "response", None) or {}
+    if resp.get("Error", {}).get("Code") != "TransactionCanceledException":
+        return []
+    return [str((r or {}).get("Code") or "None") for r in resp.get("CancellationReasons") or []]

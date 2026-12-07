@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from content import ideas, models, storage
+from content import ideas, media, models, storage
 from tests.content_gen_env import (  # noqa: F401
     ALICE, BOB, OUTSIDER, genEnv, jwtCall, machineCall, makeAccount, makeIdea, makeToken,
 )
@@ -67,6 +67,69 @@ def test_owner_upload_confirm_and_detail(genEnv):
     assert status == 200
     assert detail["idea"]["media"][0]["url"].startswith("https://signed/content/")
     assert detail["drafts"] == [] and detail["account"]["handle"]
+
+
+def _upload(idea, **body):
+    status, up = jwtCall("POST", f"/content/ideas/{idea['ideaId']}/media/upload-url",
+                         body={"contentType": "image/png", **body})
+    assert status == 200, up
+    return up
+
+
+def test_media_cap_enforced_at_confirm_not_only_upload_url(genEnv, monkeypatch):
+    """Several upload URLs can be issued while under the cap; the confirm
+    (attach) is where the cap must hold."""
+    monkeypatch.setattr(media, "MAX_MEDIA_PER_IDEA", 2)
+    idea = makeIdea()
+    ups = [_upload(idea) for _ in range(3)]  # all issued while the idea is empty
+    for up in ups:
+        genEnv.s3.simulatePost(up["upload"]["fields"]["key"])
+    confirm = lambda up: jwtCall("POST", f"/content/ideas/{idea['ideaId']}/media/{up['mediaId']}/confirm", body={})  # noqa: E731
+    assert confirm(ups[0])[0] == 200 and confirm(ups[1])[0] == 200
+    status, body = confirm(ups[2])
+    assert status == 400 and "at most 2" in body["error"]
+    assert ups[2]["upload"]["fields"]["key"] in genEnv.s3.deleted  # orphan removed
+    assert len(storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))["mediaIds"]) == 2
+    # re-confirming an already attached one at the cap stays idempotent
+    assert confirm(ups[0])[0] == 200
+    # the upload-URL check still refuses early
+    assert jwtCall("POST", f"/content/ideas/{idea['ideaId']}/media/upload-url",
+                   body={"contentType": "image/png"})[0] == 409
+
+
+def test_attach_media_cap_tolerates_legacy_idea_without_media_ids(genEnv):
+    idea = makeIdea()
+    stored = storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))
+    stored.pop("mediaIds")
+    stored.pop("media")
+    storage.putItem(stored)
+    out = ideas.attachMedia(ALICE, idea["ideaId"], {"mediaId": "m1", "key": "k", "kind": "image"})
+    assert out["mediaIds"] == ["m1"]
+
+
+@pytest.mark.parametrize("code", ["403", "AccessDenied", "404", "NoSuchKey"])
+def test_confirm_before_upload_is_400_even_when_s3_says_403(genEnv, code):
+    genEnv.s3.missingHeadCode = code
+    idea = makeIdea()
+    up = _upload(idea)
+    status, body = jwtCall("POST", f"/content/ideas/{idea['ideaId']}/media/{up['mediaId']}/confirm", body={})
+    assert status == 400 and "upload not found" in body["error"]
+
+
+def test_head_other_errors_still_raise(genEnv):
+    genEnv.s3.missingHeadCode = "SlowDown"
+    with pytest.raises(Exception):
+        media.inspectUpload("content/x/ideas/y/media/z")
+
+
+def test_description_metadata_is_capped_once_encoded(genEnv):
+    idea = makeIdea()
+    # 300 characters of 4-byte UTF-8 -> 3,600 bytes URL-encoded: over S3's 2 KB metadata limit
+    status, body = jwtCall("POST", f"/content/ideas/{idea['ideaId']}/media/upload-url",
+                           body={"contentType": "image/png", "description": "\U0001F600" * 300})
+    assert status == 400 and any("encoded" in e for e in body["errors"])
+    up = _upload(idea, description="plain words " * 25)  # 300 ASCII chars is fine
+    assert up["mediaId"]
 
 
 def test_other_owners_idea_routes_are_404(genEnv):

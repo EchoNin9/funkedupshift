@@ -21,6 +21,7 @@ def genEnv(monkeypatch):
     sqs = FakeSQS()
     cognito = FakeCognito({ALICE: {}, BOB: {}, ADMIN: {"groups": ["admin"]}, OUTSIDER: {}})
     monkeypatch.setattr(storage, "_tbl", lambda: table)
+    monkeypatch.setattr(storage, "_txWrite", table.transact)
     monkeypatch.setattr(secrets, "_client", lambda: ssm)
     monkeypatch.setattr(integrations, "_client", lambda: ssm)
     monkeypatch.setattr(access, "_client", lambda: main)

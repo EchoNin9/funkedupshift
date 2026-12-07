@@ -47,6 +47,88 @@ def test_token_create_validation_and_cap(genEnv):
     makeToken(name="six")  # revoked tokens don't count
 
 
+def _count(sub=ALICE):
+    item = storage.getItem(sub, storage.TOKEN_COUNT_SK) or {}
+    return int(item.get("activeTokens", 0))
+
+
+def test_token_cap_is_atomic_counter_in_the_same_transaction(genEnv):
+    makeToken(name="a")
+    assert _count() == 1
+    tx = genEnv.table.transactions[-1]
+    assert [list(op)[0] for op in tx] == ["Update", "Put", "Put"]
+    assert tx[0]["Update"]["Key"] == {"PK": storage.ownerPk(ALICE), "SK": storage.TOKEN_COUNT_SK}
+
+
+def test_parallel_creates_cannot_exceed_the_cap(genEnv, monkeypatch):
+    """A stale read (both requests saw 4 active) used to let both through;
+    the counter's conditional update refuses the 6th whatever was read."""
+    for i in range(4):
+        makeToken(name=f"t{i}")
+    monkeypatch.setattr(tokens, "listTokens", lambda sub: [])  # a reader that sees nothing
+    tokens.create(ALICE, "fifth", ["ideas:read"])
+    with pytest.raises(tokens.TokenError) as e:
+        tokens.create(ALICE, "sixth", ["ideas:read"])
+    assert e.value.status == 409
+    active = [t for t in storage.queryOwner(ALICE, "APITOKEN#") if not t.get("revoked")]
+    assert len(active) == 5 and _count() == 5
+    # the failed create left nothing behind (no orphan lookup items either)
+    lookups = [k for k in genEnv.table.items if k[0].startswith("APITOKENHASH#")]
+    assert len(lookups) == 5
+
+
+def test_revoke_decrements_once_even_if_repeated(genEnv):
+    _, rec = makeToken(name="a")
+    makeToken(name="b")
+    assert _count() == 2
+    assert tokens.revoke(ALICE, rec["tokenId"]) is True
+    assert _count() == 1
+    assert tokens.revoke(ALICE, rec["tokenId"]) is True  # already revoked: no second decrement
+    assert _count() == 1
+    # a revoke racing another revoke (read before the other's write) doesn't double-decrement
+    stale = storage.getItem(ALICE, storage.tokenSk(rec["tokenId"]))
+    stale["revoked"] = False
+    real = storage.getItem
+    monkey = lambda sub, sk: stale if sk == storage.tokenSk(rec["tokenId"]) else real(sub, sk)  # noqa: E731
+    storage.getItem = monkey
+    try:
+        assert tokens.revoke(ALICE, rec["tokenId"]) is True
+    finally:
+        storage.getItem = real
+    assert _count() == 1
+
+
+def test_counter_item_is_invisible_to_listings(genEnv):
+    makeToken(name="a")
+    assert [t["SK"] for t in storage.queryOwner(ALICE, "APITOKEN#")] != []
+    assert all(t["SK"].startswith("APITOKEN#") for t in storage.queryOwner(ALICE, "APITOKEN#"))
+    status, body = jwtCall("GET", "/content/tokens")
+    assert status == 200 and len(body["tokens"]) == 1
+
+
+def test_lower_transact_items_builds_per_item_expressions():
+    from boto3.dynamodb.conditions import Attr
+    out = storage.lowerTransactItems([
+        {"Update": {"Key": {"PK": "OWNER#a", "SK": "C"}, "UpdateExpression": "SET n = n + :one",
+                    "ConditionExpression": Attr("n").lt(5), "ExpressionAttributeValues": {":one": 1}}},
+        {"Put": {"Item": {"PK": "x", "SK": "y", "f": 1.5}, "ConditionExpression": Attr("PK").not_exists()}},
+        {"Delete": {"Key": {"PK": "x", "SK": "z"}}},
+    ], tableName="fus-content")
+    upd, put, dele = out[0]["Update"], out[1]["Put"], out[2]["Delete"]
+    assert all(b["TableName"] == "fus-content" for b in (upd, put, dele))
+    assert isinstance(upd["ConditionExpression"], str) and isinstance(put["ConditionExpression"], str)
+    # every placeholder a condition uses is defined in ITS OWN item
+    for b in (upd, put):
+        for tok in b["ConditionExpression"].replace("(", " ").replace(")", " ").split():
+            if tok.startswith("#"):
+                assert tok in b["ExpressionAttributeNames"]
+            if tok.startswith(":"):
+                assert tok in b["ExpressionAttributeValues"]
+    assert upd["ExpressionAttributeValues"][":one"] == 1
+    assert type(put["Item"]["f"]).__name__ == "Decimal"  # no raw floats
+    assert "ConditionExpression" not in dele and "ExpressionAttributeValues" not in dele
+
+
 def test_token_routes_need_content_access(genEnv):
     assert jwtCall("POST", "/content/tokens", sub=OUTSIDER, body={"name": "x", "scopes": ["ideas:read"]})[0] == 403
     assert jwtCall("GET", "/content/tokens", sub=OUTSIDER)[0] == 403
@@ -285,3 +367,26 @@ def test_confirm_rejects_missing_and_oversized_objects(genEnv):
     # re-confirming is idempotent (no duplicate entry)
     assert machineCall("POST", confirm, token)[0] == 200
     assert len(storage.getItem(ALICE, storage.ideaSk(idea["ideaId"]))["media"]) == 1
+
+
+def test_tx_write_request_passes_botocore_param_validation(monkeypatch):
+    """The real low-level request (serialized by the resource's client) is
+    valid for TransactWriteItems -- catches top-level placeholder leaks
+    that a fake table would never notice."""
+    import boto3
+    from boto3.dynamodb.conditions import Attr
+    from botocore.stub import Stubber
+    res = boto3.resource("dynamodb", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
+    monkeypatch.setattr(storage, "_resource", lambda: res)
+    monkeypatch.setattr(storage, "CONTENT_TABLE", "fus-content")
+    with Stubber(res.meta.client) as stub:
+        stub.add_response("transact_write_items", {})
+        storage._txWrite([
+            {"Update": {"Key": {"PK": "OWNER#a", "SK": storage.TOKEN_COUNT_SK},
+                        "UpdateExpression": "SET activeTokens = if_not_exists(activeTokens, :zero) + :one",
+                        "ConditionExpression": Attr("activeTokens").not_exists() | Attr("activeTokens").lt(5),
+                        "ExpressionAttributeValues": {":zero": 0, ":one": 1}}},
+            {"Put": {"Item": {"PK": "APITOKENHASH#h", "SK": "LOOKUP", "n": 1.5},
+                     "ConditionExpression": Attr("PK").not_exists()}},
+        ])
+        stub.assert_no_pending_responses()

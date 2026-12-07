@@ -15,6 +15,12 @@ Storage (fus-content table):
     PK=OWNER#{sub}               SK=APITOKEN#{tokenId}   the token record:
         tokenId, name, scopes, tokenHash, createdAt, lastUsedAt, revoked
     PK=APITOKENHASH#{sha256hex}  SK=LOOKUP               hash -> {ownerSub, tokenId}
+    PK=OWNER#{sub}               SK=APITOKENCOUNT        activeTokens (the cap)
+
+The MAX_ACTIVE_TOKENS cap is atomic: create() increments the per-owner
+counter (conditional on it being below the cap) in the SAME transaction as
+the two token puts, and revoke() decrements it in the same transaction that
+flips `revoked`, so parallel creates can't exceed the cap.
 
 Only the SHA-256 of the token is stored; the plaintext is returned ONCE by
 create() and never logged. Authentication hashes the presented token and
@@ -41,6 +47,7 @@ import uuid
 from datetime import datetime, timezone
 
 from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import ClientError
 
 from content import access, storage
 
@@ -127,22 +134,22 @@ def listTokens(ownerSub):
     return items
 
 
+def _capError():
+    return TokenError(f"you already have {MAX_ACTIVE_TOKENS} active tokens; revoke one first "
+                      f"(limit {MAX_ACTIVE_TOKENS}).", 409)
+
+
 def create(ownerSub, name, scopes):
     """(publicRecord, plaintextToken). Raises TokenError(409) beyond the
     active-token cap. The plaintext is returned to the caller exactly once."""
-    active = [t for t in listTokens(ownerSub) if not t.get("revoked")]
-    if len(active) >= MAX_ACTIVE_TOKENS:
-        raise TokenError(f"you already have {len(active)} active tokens; revoke one first (limit {MAX_ACTIVE_TOKENS}).", 409)
     token = newToken()
     h = hashToken(token)
     tokenId = str(uuid.uuid4())
     now = _now()
-    # Lookup first: if the owner record write then fails, an orphan lookup
-    # can't authenticate (the owner record is the source of truth).
-    storage.putRaw({
+    lookup = {
         "PK": storage.tokenHashPk(h), "SK": storage.TOKEN_HASH_SK,
         "ownerSub": ownerSub, "tokenId": tokenId, "tokenHash": h, "createdAt": now,
-    }, mustNotExist=True)
+    }
     item = {
         "PK": storage.ownerPk(ownerSub),
         "SK": storage.tokenSk(tokenId),
@@ -156,7 +163,22 @@ def create(ownerSub, name, scopes):
         "revoked": False,
         "createdAt": now,
     }
-    storage.putItem(item, mustNotExist=True)
+    try:
+        storage.transactWrite([
+            {"Update": {
+                "Key": {"PK": storage.ownerPk(ownerSub), "SK": storage.TOKEN_COUNT_SK},
+                "UpdateExpression": "SET activeTokens = if_not_exists(activeTokens, :zero) + :one, updatedAt = :now",
+                "ConditionExpression": Attr("activeTokens").not_exists() | Attr("activeTokens").lt(MAX_ACTIVE_TOKENS),
+                "ExpressionAttributeValues": {":zero": 0, ":one": 1, ":now": now},
+            }},
+            {"Put": {"Item": lookup, "ConditionExpression": Attr("PK").not_exists()}},
+            {"Put": {"Item": item, "ConditionExpression": Attr("PK").not_exists()}},
+        ])
+    except ClientError as e:
+        reasons = storage.cancellationReasons(e)
+        if reasons and reasons[0] == "ConditionalCheckFailed":
+            raise _capError()
+        raise
     return publicToken(item), token
 
 
@@ -167,9 +189,37 @@ def revoke(ownerSub, tokenId):
     if not item or item.get("entityType") != storage.ENTITY_TOKEN:
         return False
     if not item.get("revoked"):
-        item["revoked"] = True
-        item["revokedAt"] = _now()
-        storage.putItem(item, mustExist=True)
+        now = _now()
+        revokeOp = {"Update": {
+            "Key": {"PK": storage.ownerPk(ownerSub), "SK": storage.tokenSk(tokenId)},
+            "UpdateExpression": "SET revoked = :t, revokedAt = :now",
+            "ConditionExpression": Attr("entityType").eq(storage.ENTITY_TOKEN) & Attr("revoked").ne(True),
+            "ExpressionAttributeValues": {":t": True, ":now": now},
+        }}
+        countOp = {"Update": {
+            "Key": {"PK": storage.ownerPk(ownerSub), "SK": storage.TOKEN_COUNT_SK},
+            "UpdateExpression": "SET activeTokens = activeTokens - :one, updatedAt = :now",
+            "ConditionExpression": Attr("activeTokens").gt(0),
+            "ExpressionAttributeValues": {":one": 1, ":now": now},
+        }}
+        try:
+            storage.transactWrite([revokeOp, countOp])
+        except ClientError as e:
+            reasons = storage.cancellationReasons(e)
+            if not reasons:
+                raise
+            if reasons[0] == "ConditionalCheckFailed":
+                pass  # a concurrent revoke already did it (and decremented)
+            elif reasons[1:2] == ["ConditionalCheckFailed"]:
+                # No counter to decrement (never expected): still revoke.
+                logger.warning("token counter missing or zero for an active token; revoking anyway")
+                try:
+                    storage.transactWrite([revokeOp])
+                except ClientError as e2:
+                    if storage.cancellationReasons(e2)[:1] != ["ConditionalCheckFailed"]:
+                        raise
+            else:
+                raise
     if item.get("tokenHash"):
         storage.deleteRaw(storage.tokenHashPk(item["tokenHash"]), storage.TOKEN_HASH_SK)
     return True
