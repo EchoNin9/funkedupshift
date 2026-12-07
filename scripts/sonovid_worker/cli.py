@@ -85,7 +85,8 @@ def main(argv=None, env=None, api_factory=None, site_factory=None, sleep=time.sl
                     s.interactive_login()
                 else:
                     if not cfg.login:
-                        raise ConfigError("SONOVID_LOGIN is not set; use `login --interactive` instead")
+                        raise ConfigError("SONOVID_LOGIN is not set (it is optional); sign in with "
+                                          "`python -m scripts.sonovid_worker login --interactive` instead")
                     s.ensure_session(allow_login=True)
                     log.info("session ok")
             return EXIT_OK

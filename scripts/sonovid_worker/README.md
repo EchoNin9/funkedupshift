@@ -6,7 +6,8 @@ owner's own login, one job at a time:
 
 1. `GET /content/machine/sonovid-requests` (ideas whose script pack has a
    `sonovidPrompt` and no clip yet).
-2. Check the sonovid.ai credit balance. Below the floor, it stops.
+2. Check the sonovid.ai credit balance. It keeps a **20% reserve** of the
+   plan's credit allowance: if a job would dip into it, it stops (exit 5).
 3. Type the prompt, click **Generate**, and wait for the render (default 15 min).
 4. Download the MP4 and check it is a real video (ffprobe if installed,
    else the MP4 `ftyp` magic bytes).
@@ -54,16 +55,19 @@ as a secret; never commit it.
 |---|---|---|---|
 | `CONTENT_API_TOKEN` | yes | | the `fus_ct_…` token above |
 | `CONTENT_API_BASE` | yes | | API base URL, see below |
-| `SONOVID_LOGIN` | for automatic login | | JSON `{"email": "...", "password": "..."}` (Paperclip secret `SONOVID_LOGIN`) |
 | `SONOVID_STATE_KEY` | no | key file | Fernet key for the saved session. If unset, `state.key` (mode 0600) is created in the state dir on first run. Generate one with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
-| `SONOVID_STATE_DIR` | no | `~/.config/funkedupshift/sonovid` | session, ledger, downloads, screenshots, lock |
+| `SONOVID_STATE_DIR` | see below | `~/.config/funkedupshift/sonovid` | session, ledger, downloads, screenshots, lock. **Set it (absolute path) whenever the worker runs as another OS user or with another `$HOME` than the `login --interactive` did**, see [State dir](#state-dir-sonovid_state_dir) |
 | `SONOVID_ACCOUNT_ID` | no | all | only handle ideas for this IG account id (`--account-id`) |
-| `SONOVID_CREDIT_FLOOR` | no | `100` | never submit when the balance is below this. **Set it to at least one video's cost** (not known yet, check it on the dashboard) |
+| `SONOVID_CREDIT_RESERVE_PCT` | no | `20` | share of the plan's credit allowance to keep unspent, 0–100. See [Credit reserve](#credit-reserve) |
+| `SONOVID_CREDIT_ALLOWANCE` | no | `7500` (Plus, monthly) | the plan's credits per period, used when the app doesn't show a total. **Yearly plan: set it to the yearly allocation** (e.g. `90000`) |
+| `SONOVID_CREDITS_PER_RENDER` | no | unknown | one render's cost. If set, a job is skipped when `balance - cost` would go below the floor; if not, when `balance` is below it |
+| `SONOVID_CREDIT_FLOOR` | no | unset | absolute floor in credits; overrides the reserve % and allowance when set |
 | `SONOVID_MAX_JOBS` | no | `2` | jobs per run, 1–3 (`--max-jobs`, `--once` = 1) |
 | `SONOVID_MAX_ATTEMPTS` | no | `2` | prompt submissions per idea, ever |
 | `SONOVID_RENDER_TIMEOUT` | no | `900` | seconds to wait for one render per run |
 | `SONOVID_MAX_RENDER_WAITS` | no | `3` | runs that may wait on the same render before it counts as failed |
 | `SONOVID_POLL_INTERVAL` | no | `20` | seconds between render checks (plus random jitter) |
+| `SONOVID_LOGIN` | no (legacy) | | JSON `{"email": "...", "password": "..."}` for an email + password account. **Not used**: the owner signs in with SSO, see [First login](#first-login-sso) |
 
 **`CONTENT_API_BASE`**: staging and production are served by the same
 API Gateway (one Terraform state), so there is one URL, shaped
@@ -74,29 +78,59 @@ terraform -chdir=infra output -raw apiInvokeUrl
 curl -s https://funkedupshift.com/config.js   # window.API_BASE_URL (stage.funkedupshift.com shows the same)
 ```
 
-## First login
+## First login (SSO)
 
-Pick one:
+The owner signs in to sonovid.ai with **SSO**, so the login is done by hand,
+once, in a browser window the worker opens (needs a display):
 
 ```bash
-# A) email + password from SONOVID_LOGIN
-python -m scripts.sonovid_worker login
-
-# B) by hand in a browser window (Google sign-in, magic link, 2FA). Needs a display.
 python -m scripts.sonovid_worker login --interactive
 ```
 
-Either way, the Playwright session (cookies + local storage) is saved
-**encrypted** to `session.enc` in the state dir. Later runs reuse it, and
-`run` logs in again from `SONOVID_LOGIN` only when the session has
-expired. If you signed up with Google, use B; the worker never automates a
-Google login. The password and token are never written to disk or logs (log
-lines and tracebacks are redacted).
+Sign in as usual (SSO, 2FA if asked) within 10 minutes. The worker only
+waits; it never types into or automates the SSO page. The Playwright
+session (cookies + local storage) is then saved **encrypted** to
+`session.enc` in the state dir, and every later `run` / `healthcheck`
+reuses it.
+
+When the session expires, `run` and `healthcheck` stop with exit 3 and one
+line:
+
+```
+ERROR sonovid-worker: sonovid.ai session missing or expired (state dir …). Run `python -m scripts.sonovid_worker login --interactive` and sign in by hand; … [exit 3 auth]
+```
+
+Run that command again (as the same user, or with the same
+`SONOVID_STATE_DIR`) and the next scheduled run carries on.
+
+*Legacy:* for an email + password account, `SONOVID_LOGIN` plus a plain
+`python -m scripts.sonovid_worker login` still works, and `run` then logs in
+again by itself when the session expires. It is not needed for SSO and does
+not have to be created. The password and token are never written to disk or
+logs (log lines and tracebacks are redacted).
+
+### State dir (`SONOVID_STATE_DIR`)
+
+The saved session lives in the state dir, which defaults to
+`~/.config/funkedupshift/sonovid` of **whoever runs the worker**. If the
+scheduled runs use a different OS user or a different `$HOME` than your
+`login --interactive` did (a Paperclip agent run, for example, has its own
+`HOME`), they will not find the session and exit 3. Set the same absolute
+path for both, e.g.
+
+```bash
+export SONOVID_STATE_DIR=/home/<user>/.config/funkedupshift/sonovid
+```
+
+and make sure that user can read it (the dir is 0700). If the session is
+encrypted with a key file (no `SONOVID_STATE_KEY`), `state.key` sits in the
+same dir, so both runs use it. `healthcheck` logs the state dir it resolved
+(the path only, never the key).
 
 ## Check, then dry-run, then run
 
 ```bash
-python -m scripts.sonovid_worker healthcheck      # token + list, session, credits, selectors; changes nothing
+python -m scripts.sonovid_worker healthcheck      # state dir, token + list, session, selectors, credits vs reserve; changes nothing
 python -m scripts.sonovid_worker run --dry-run    # read-only: lists jobs, checks session + credits, logs each next step
 python -m scripts.sonovid_worker run --once       # one real job
 python -m scripts.sonovid_worker run              # up to SONOVID_MAX_JOBS jobs
@@ -134,8 +168,8 @@ WantedBy=timers.target
 ```
 
 `systemctl --user enable --now sonovid-worker.timer`. For alerts, add
-`OnFailure=` to a notify unit. In `EnvironmentFile`, write
-`SONOVID_LOGIN` without surrounding quotes.
+`OnFailure=` to a notify unit. In `EnvironmentFile`, write values
+without surrounding quotes.
 
 ## Exit codes
 
@@ -145,10 +179,10 @@ Every failure also logs exactly one `ERROR sonovid-worker: … [exit N name]` li
 |---|---|---|---|
 | 0 | ok | done, nothing to do, another run is active, or a render is still in progress (INFO line; checked again next run) | nothing |
 | 1 | unexpected | bug / crash | rerun with `-v`, report the log |
-| 2 | config | missing or bad env/flags, Playwright not installed, session file can't be decrypted | fix the env; for a decrypt error delete `session.enc` and `login` again |
-| 3 | auth | sonovid.ai login failed, the session expired (no `SONOVID_LOGIN`), or a login wall appeared mid-run (screenshot saved) | `login --interactive` |
+| 2 | config | missing or bad env/flags (e.g. `SONOVID_CREDIT_RESERVE_PCT` outside 0–100), credit allowance unknown, credit balance above the 7,500 Plus default allowance with `SONOVID_CREDIT_ALLOWANCE` unset (yearly plan or top-ups), Playwright not installed, session file can't be decrypted | fix the env (yearly Plus: `SONOVID_CREDIT_ALLOWANCE=90000`, or set `SONOVID_CREDIT_FLOOR`); for a decrypt error delete `session.enc` and `login --interactive` again |
+| 3 | auth | no saved session or it expired (SSO: only you can renew it), a login wall appeared mid-run (screenshot saved), or the legacy `SONOVID_LOGIN` login failed | `python -m scripts.sonovid_worker login --interactive`; check `SONOVID_STATE_DIR` if runs use another user / `$HOME` |
 | 4 | challenge | CAPTCHA / "verify you are human" / Cloudflare check / HTTP 403 or 429 | see below |
-| 5 | low-credits | balance below `SONOVID_CREDIT_FLOOR`, or "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai |
+| 5 | low-credits | a submission would dip into the credit reserve (balance below the floor, or below floor + `SONOVID_CREDITS_PER_RENDER` when set; floor = 20% of the allowance by default), or sonovid.ai said "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai, or wait for the next credit period; see below |
 | 6 | ui-changed | a selector didn't match, the credit balance is unreadable, our creation isn't found on `/creations` after `SONOVID_MAX_RENDER_WAITS` runs, or more than one new creation matches the prompt | see below; nothing is resubmitted |
 | 7 | api | Content API error (401 bad or revoked token, 403 missing scope or owner lost Content access, 5xx, network) or S3 refused the upload (403: presigned URL expired / policy mismatch) | fix the token / scopes; retry later |
 | 8 | job-failed | at least one job failed or now needs manual action (sonovid.ai failed the render; bad download; API rejected the clip; render stuck). One ERROR line lists them; other jobs in the run may have succeeded | check `ledger.json` (`lastError`, `needsAttention`); see "Needs attention" |
@@ -164,9 +198,61 @@ stop automating.
 
 ### On low credits (exit 5)
 
-Nothing was submitted. Top up, or lower `SONOVID_CREDIT_FLOOR` if it is
-higher than one video's cost. Renders already in flight still finish and
-attach.
+Nothing was submitted: the job would have used credits from the reserve.
+Renders already in flight still finish and attach. The ERROR line shows the
+balance and the floor (`… below the reserve (floor 1500 = 20% of 7500,
+allowance from …)`). Either top up / wait for the next credit period, or,
+if you mean to spend the reserve, lower `SONOVID_CREDIT_RESERVE_PCT` (or set
+an absolute `SONOVID_CREDIT_FLOOR`). If the allowance in the message is
+wrong for your plan, set `SONOVID_CREDIT_ALLOWANCE`.
+
+### Credit reserve
+
+The worker keeps `SONOVID_CREDIT_RESERVE_PCT` (default **20**) percent of
+the plan's credit allowance unspent:
+
+```
+floor = ceil(allowance × reserve% / 100)        # Plus: ceil(7500 × 20 / 100) = 1500
+```
+
+Before each submission it logs `credit balance N (floor F = 20% of M,
+allowance from …)` and skips the job when `balance < floor`, or, if
+`SONOVID_CREDITS_PER_RENDER` is set, when `balance - cost < floor`.
+`healthcheck` logs the same line and exits 5 under the same rule: when
+`balance < floor`, or, with `SONOVID_CREDITS_PER_RENDER` set, when
+`balance - cost < floor`.
+
+The allowance `M` comes from the first of:
+
+1. **the app**, if the balance element shows a total such as
+   `750 / 7,500 credits` (`selectors.CREDIT_ALLOWANCE_REGEX`, unverified);
+2. **`SONOVID_CREDIT_ALLOWANCE`**;
+3. **7,500**, the Plus plan's "7,500 credits per month" on the public
+   [pricing page](https://sonovid.ai/pricing) (read 2026-12-07). The same
+   page says yearly subscribers get the whole year's credits at once: on a
+   yearly plan set `SONOVID_CREDIT_ALLOWANCE` to that yearly total, or the
+   floor will be far too low.
+
+If none is available the worker exits 2 and names the variable to set. An
+explicit `SONOVID_CREDIT_FLOOR` (absolute credits) overrides all of this.
+
+**Balance above the allowance.** A balance larger than the allowance means
+the allowance is too small for the plan, so the reserve would be too:
+
+- allowance from the **7,500 Plus default** (`SONOVID_CREDIT_ALLOWANCE`
+  unset, no total in the app): `run` and `healthcheck` stop with **exit 2**
+  before submitting anything. The plan is probably yearly (e.g. 90,000 up
+  front) or has top-ups: set `SONOVID_CREDIT_ALLOWANCE` to the plan's
+  per-period total (e.g. `90000` for yearly Plus), or `SONOVID_CREDIT_FLOOR`;
+- allowance from **the app or `SONOVID_CREDIT_ALLOWANCE`**: one WARNING
+  naming `SONOVID_CREDIT_ALLOWANCE`, then the job continues;
+- **`SONOVID_CREDIT_FLOOR`** set: no check.
+
+A display such as `6,750 / 7,500 credits used` is usage, not a balance: it
+is not read as a balance or a total (the balance is unreadable, exit 6).
+
+`run` with an empty queue does not check the session, so use `healthcheck`
+to catch an expired SSO session early.
 
 ### On a selector change (exit 6)
 
@@ -223,7 +309,8 @@ flagged it exits 8. Look at `needsAttention` / `lastError` in `ledger.json`:
 `session.enc` (encrypted session), `state.key` (if no env key),
 `ledger.json`, `downloads/` (deleted after attach or when an idea runs out of attempts; kept for a rejected clip), `screenshots/`,
 `worker.lock`. All are 0600 in a 0700 dir. Nothing is written inside the
-repo. If you point `SONOVID_STATE_DIR` into the checkout, use
+repo. Runs as another user / `$HOME`: see
+[State dir](#state-dir-sonovid_state_dir). If you point `SONOVID_STATE_DIR` into the checkout, use
 `.sonovid-state/` (git-ignored).
 
 ## Tests

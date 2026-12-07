@@ -19,6 +19,7 @@ from urllib.parse import quote
 from . import ledger as L
 from . import selectors as S
 from .browser import READY, RENDERING
+from .config import resolve_credit_floor
 from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, RenderFailed, SelectorError
 from .video import validate_mp4
 
@@ -53,12 +54,34 @@ def describe(req, prompt=None):
     return cut.rstrip() + "…"
 
 
-def check_credit_floor(credits, floor):
+def check_credit_floor(credits, floor, cost=None, label=None):
+    """Raise unless a submission keeps the balance at or above `floor`.
+
+    With a known per-render `cost`, the balance AFTER the render must stay >= floor;
+    otherwise the balance itself must be >= floor. `label` describes the floor in the message.
+    """
     if credits is None:
         raise SelectorError("credit balance unreadable; nothing submitted")
-    if credits < floor:
-        raise LowCreditsError(f"credit balance {credits} is below the floor {floor}; nothing submitted. "
-                              "Top up sonovid.ai or lower SONOVID_CREDIT_FLOOR.")
+    label = label or f"floor {floor}"
+    hint = ("Top up sonovid.ai, or change SONOVID_CREDIT_RESERVE_PCT / SONOVID_CREDIT_ALLOWANCE "
+            "(or SONOVID_CREDIT_FLOOR).")
+    if cost:
+        if credits - cost < floor:
+            raise LowCreditsError(f"credit balance {credits} minus one render ({cost}) would go below the reserve "
+                                  f"({label}); nothing submitted. {hint}")
+    elif credits < floor:
+        raise LowCreditsError(f"credit balance {credits} is below the reserve ({label}); nothing submitted. {hint}")
+
+
+def credit_floor_for(cfg, site, balance=None):
+    """Resolve the floor; reads the plan allowance from the UI only when no absolute floor is set.
+
+    With `balance`, a balance above the allowance stops with exit 2 (Plus default) or logs a WARNING.
+    """
+    ui_allowance = None
+    if cfg.credit_floor is None and hasattr(site, "read_credit_allowance"):
+        ui_allowance = site.read_credit_allowance()
+    return resolve_credit_floor(cfg, ui_allowance, balance)
 
 
 class Worker:
@@ -70,6 +93,18 @@ class Worker:
         self.sleep = sleep
         self.rng = rng or random.Random()
         self.validate = validate
+        self._floor = None  # resolved once per run, on the first submission check
+
+    def _check_credits(self, site, credits):
+        """Before any submission: keep the reserve (exit 5) or stop on an unknown allowance (exit 2)."""
+        if credits is None:
+            check_credit_floor(None, 0)  # unreadable -> exit 6
+        if self._floor is None:
+            self._floor = credit_floor_for(self.cfg, site, credits)
+        cost = self.cfg.credits_per_render
+        log.info("credit balance %d (%s%s)", credits, self._floor.describe(),
+                 f"; one render costs {cost}" if cost else "")
+        check_credit_floor(credits, self._floor.floor, cost, self._floor.describe())
 
     def _plan(self, requests, max_jobs, dry_run=False):
         work = []
@@ -96,6 +131,7 @@ class Worker:
 
     def run(self, dry_run=False, max_jobs=None):
         max_jobs = max_jobs or self.cfg.max_jobs
+        self._floor = None
         requests = self.api.list_sonovid_requests(self.cfg.account_id or None)
         log.info("%d sonovid request(s) waiting", len(requests))
         work = self._plan(requests, max_jobs, dry_run)
@@ -133,7 +169,7 @@ class Worker:
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
         if action == L.SUBMIT:
-            check_credit_floor(credits, self.cfg.credit_floor)
+            self._check_credits(site, credits)
             attempt = int((self.ledger.get(idea) or {}).get("attempts", 0)) + 1
             log.info("[dry-run] idea %s: would submit a %d-char prompt (attempt %d/%d); credits %d",
                      idea, len(req["sonovidPrompt"]), attempt, self.cfg.max_attempts, credits)
@@ -168,7 +204,7 @@ class Worker:
 
     def _submit(self, site, req, credits):
         idea, prompt = req["ideaId"], req["sonovidPrompt"]
-        check_credit_floor(credits, self.cfg.credit_floor)
+        self._check_credits(site, credits)
         if len(prompt) > S.PROMPT_MAX_CHARS:
             msg = f"sonovidPrompt is {len(prompt)} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}"
             self.ledger.update(idea, needsAttention=msg, lastError=msg)
@@ -293,6 +329,8 @@ class Worker:
 
 
 def healthcheck(cfg, api, site_factory):
+    # Path only (never the key): a run as another user / $HOME must point here to reuse the session.
+    log.info("state dir %s", cfg.state_dir)
     requests = api.list_sonovid_requests(cfg.account_id or None)
     log.info("API ok: %d sonovid request(s) waiting", len(requests))
     with site_factory() as site:
@@ -303,8 +341,9 @@ def healthcheck(cfg, api, site_factory):
         if missing:
             raise SelectorError("selectors not found on the generator page: " + ", ".join(missing))
         log.info("selectors present: %s", ", ".join(S.HEALTHCHECK_SELECTORS))
-    if credits < cfg.credit_floor:
-        raise LowCreditsError(f"credit balance {credits} is below the floor {cfg.credit_floor}")
-    log.info("credit balance %d (floor %d)", credits, cfg.credit_floor)
+        floor = credit_floor_for(cfg, site, credits)
+    cost = cfg.credits_per_render
+    log.info("credit balance %d (%s%s)", credits, floor.describe(), f"; one render costs {cost}" if cost else "")
+    check_credit_floor(credits, floor.floor, cost, floor.describe())
     log.info("healthcheck ok; nothing was submitted or uploaded")
     return EXIT_OK
