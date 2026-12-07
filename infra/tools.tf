@@ -211,6 +211,7 @@ data "archive_file" "tools" {
     "thumb/**",
     "feeds/**",
     "content/**",
+    "wevideo/**",
     "tests/**",
   ]
 }

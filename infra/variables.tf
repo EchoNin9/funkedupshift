@@ -125,3 +125,28 @@ variable "lipsyncAlertEmail" {
   description = "Email address subscribed to fus-lipsync-alerts (SNS) for reconciliation alerts and the daily heartbeat."
   type        = string
 }
+
+# ------------------------------------------------------------------------------
+# Sign in with Google (Cognito federation). Both empty (the default) = feature
+# OFF and the Cognito app client is left exactly as before. CI passes them from
+# the GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET GitHub secrets as
+# TF_VAR_* env vars. See docs/wevideo-integration.md.
+# ------------------------------------------------------------------------------
+variable "googleOauthClientId" {
+  description = "Google Cloud OAuth 2.0 client ID for Cognito federation (empty = Google SSO disabled)."
+  type        = string
+  default     = ""
+}
+
+variable "googleOauthClientSecret" {
+  description = "Google Cloud OAuth 2.0 client secret for Cognito federation (empty = Google SSO disabled)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "oauthCallbackUrls" {
+  description = "Allowed OAuth redirect URIs for the web app client. Empty = derived from the staging/production site domains (+ localhost dev)."
+  type        = list(string)
+  default     = []
+}

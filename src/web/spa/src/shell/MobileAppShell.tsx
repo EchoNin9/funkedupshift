@@ -14,6 +14,7 @@ import { ThemeToggle } from "./ThemeToggle";
 /* Eager-loaded */
 import HomePage from "../features/home/HomePage";
 import AuthPage from "../features/auth/AuthPage";
+import OAuthCallbackPage from "../features/auth/OAuthCallbackPage";
 import ProfilePage from "../features/profile/ProfilePage";
 import MobileSettingsPage from "./MobileSettingsPage";
 import MobileMorePage from "./MobileMorePage";
@@ -53,6 +54,8 @@ const MemeDetailPage = lazy(() => import("../features/memes/MemeDetailPage"));
 const EditMemePage = lazy(() => import("../features/memes/EditMemePage"));
 const PrivacyPolicyPage = lazy(() => import("../features/legal/PrivacyPolicyPage"));
 const FeedsGate = lazy(() => import("../features/feeds/FeedsGate"));
+const WeVideoGate = lazy(() => import("../features/wevideo/WeVideoGate"));
+const WeVideoPage = lazy(() => import("../features/wevideo/WeVideoPage"));
 const FeedsLayout = lazy(() => import("../features/feeds/FeedsLayout"));
 const FeedsHomeView = lazy(() => import("../features/feeds/FeedsHomeView"));
 const FeedDayView = lazy(() => import("../features/feeds/FeedDayView"));
@@ -167,6 +170,10 @@ export function MobileAppShell() {
                     <Route path="/more" element={<MobileMorePage />} />
                     <Route path="/mobile-settings" element={<MobileSettingsPage />} />
                     <Route path="/auth" element={<AuthPage />} />
+                    <Route path="/auth/callback" element={<OAuthCallbackPage />} />
+                    <Route path="/wevideo" element={<WeVideoGate />}>
+                      <Route index element={<WeVideoPage />} />
+                    </Route>
                     <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
                     <Route path="/feeds" element={<FeedsGate />}>
                       <Route element={<FeedsLayout showMobileHeading />}>

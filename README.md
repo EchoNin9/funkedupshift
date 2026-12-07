@@ -85,6 +85,7 @@ Key docs (all Markdown) live under `docs/`:
   - [`docs/cognito-setup.md`](docs/cognito-setup.md) – Setting up Cognito for auth and roles.
 - **Application internals**
   - [`docs/data-model.md`](docs/data-model.md) – DynamoDB single-table design and GSIs.
+  - [`docs/wevideo-integration.md`](docs/wevideo-integration.md) – WeVideo Studio module (projects, uploads, renders, embedded editor) and "Sign in with Google" via Cognito federation.
 
 Existing funkedupshift-specific details (domains, bucket names, etc.) are preserved in the docs as **examples** so you can see one concrete configuration while substituting your own values like `<your-root-domain>` and `<your-s3-bucket-name>`.
 

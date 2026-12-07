@@ -184,6 +184,7 @@ data "archive_file" "social" {
     "tools/**",
     "feeds/**",
     "content/**",
+    "wevideo/**",
     "tests/**",
     "requirements-test.txt",
   ]

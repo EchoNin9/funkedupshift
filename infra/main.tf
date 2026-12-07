@@ -775,8 +775,73 @@ resource "aws_cognito_user_pool_client" "web" {
     refresh_token = "days"
   }
 
-  read_attributes  = ["email", "email_verified", "preferred_username"]
-  write_attributes = ["email", "preferred_username"]
+  # Name attributes are only added when Google SSO is on: Cognito requires the
+  # app client to be able to write every attribute an IdP maps onto, and
+  # reading them puts the names in the ID token (used to create the WeVideo user).
+  read_attributes  = concat(["email", "email_verified", "preferred_username"], local.googleSsoEnabled ? local.googleNameAttributes : [])
+  write_attributes = concat(["email", "preferred_username"], local.googleSsoEnabled ? local.googleNameAttributes : [])
+
+  # --- Sign in with Google (hosted-UI authorization-code + PKCE flow) ---------
+  # Every attribute below is null when Google SSO is disabled, which is the
+  # same as leaving it unset -- i.e. exactly the pre-existing configuration, so
+  # a deploy without the Google credentials plans no change to this client.
+  allowed_oauth_flows_user_pool_client = local.googleSsoEnabled ? true : null
+  allowed_oauth_flows                  = local.googleSsoEnabled ? ["code"] : null
+  allowed_oauth_scopes                 = local.googleSsoEnabled ? ["openid", "email", "profile"] : null
+  callback_urls                        = local.googleSsoEnabled ? local.oauthCallbackUrls : null
+  logout_urls                          = local.googleSsoEnabled ? local.oauthLogoutUrls : null
+  supported_identity_providers         = local.googleSsoEnabled ? ["COGNITO", aws_cognito_identity_provider.google[0].provider_name] : null
+}
+
+locals {
+  # Google SSO needs both OAuth credentials AND a hosted-UI domain.
+  # nonsensitive(): whether a secret is set is not itself secret, and a value
+  # derived from a sensitive var can't be used in an output or count otherwise.
+  googleSsoEnabled     = var.googleOauthClientId != "" && nonsensitive(var.googleOauthClientSecret != "") && length(var.cognitoDomainPrefix) > 0
+  googleNameAttributes = ["name", "given_name", "family_name"]
+
+  oauthSiteOrigins = [for host in concat(local.staging_aliases, local.production_aliases) : "https://${host}"]
+  oauthCallbackUrls = length(var.oauthCallbackUrls) > 0 ? var.oauthCallbackUrls : concat(
+    [for o in local.oauthSiteOrigins : "${o}/auth/callback"],
+    ["http://localhost:5173/auth/callback"],
+  )
+  oauthLogoutUrls = concat(
+    [for o in local.oauthSiteOrigins : "${o}/auth"],
+    ["http://localhost:5173/auth"],
+  )
+}
+
+# Google as a federated identity provider. Created only when both
+# googleOauthClientId and googleOauthClientSecret are set (see variables.tf).
+# Google's "Authorized redirect URI" must be
+# https://<cognitoDomainPrefix>.auth.<region>.amazoncognito.com/oauth2/idpresponse.
+resource "aws_cognito_identity_provider" "google" {
+  count         = local.googleSsoEnabled ? 1 : 0
+  user_pool_id  = aws_cognito_user_pool.main.id
+  provider_name = "Google"
+  provider_type = "Google"
+
+  provider_details = {
+    client_id        = var.googleOauthClientId
+    client_secret    = var.googleOauthClientSecret
+    authorize_scopes = "openid email profile"
+  }
+
+  # email_verified is deliberately not mapped: Cognito requires mapped
+  # attributes to be writable by the app client, and email_verified can't be.
+  attribute_mapping = {
+    email       = "email"
+    name        = "name"
+    given_name  = "given_name"
+    family_name = "family_name"
+    username    = "sub"
+  }
+
+  lifecycle {
+    # Cognito adds computed endpoint keys (attributes_url, authorize_url,
+    # token_url, oidc_issuer, ...) to provider_details after creation.
+    ignore_changes = [provider_details["attributes_url"], provider_details["attributes_url_add_attributes"], provider_details["authorize_url"], provider_details["oidc_issuer"], provider_details["token_request_method"], provider_details["token_url"]]
+  }
 }
 
 resource "aws_cognito_user_pool_domain" "main" {
