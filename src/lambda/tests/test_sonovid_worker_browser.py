@@ -344,6 +344,15 @@ def test_read_credit_allowance(tmp_path):
     assert site.read_credits() == 750 and site.read_credit_allowance() == 7500
 
 
+def test_read_credits_usage_text_is_unreadable(tmp_path):
+    # "Used 6,750 / 7,500 credits" must never become balance 6750 / allowance 7500
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("Used 6,750 / 7,500 credits")]}}})
+    site.page.url = S.GENERATE_URL
+    with pytest.raises(SelectorError):
+        site.read_credits()
+    assert site.read_credit_allowance() is None
+
+
 def test_read_credit_allowance_absent_is_none_not_an_error(tmp_path):
     site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("1,250 credits")]}}})
     site.page.url = S.GENERATE_URL

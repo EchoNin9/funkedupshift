@@ -39,13 +39,20 @@ LOGGED_IN_MARKER = '[data-testid="credit-balance"], header :text-matches("[0-9][
 # --- credits ---------------------------------------------------------------
 CREDIT_BALANCE = LOGGED_IN_MARKER  # UNVERIFIED
 # "{credits} credits" string verified in the bundle. Never matches "N credits used" (a usage count,
-# not a balance): the \b stops "credits?" backtracking to "credit" to dodge the lookahead.
-CREDIT_BALANCE_REGEX = r"([0-9][0-9,]*)\s*credits?\b(?!\s*used\b)"
+# not a balance). "credits|credit(?!s)" (not "credits?") stops "credits" backtracking to "credit"
+# to dodge the lookahead, without needing a word boundary, so text glued to the next word
+# ("1,250 creditsTop up") still parses.
+_CREDITS_WORD = r"(?:credits|credit(?!s))(?!\s*used\b)"
+CREDIT_BALANCE_REGEX = r"([0-9][0-9,]*)\s*" + _CREDITS_WORD
 # Balance AND plan allowance in one element, e.g. "750 / 7,500 credits" or "750 of 7,500 credits".
 # Group 1 = balance, group 2 = allowance. Tried before CREDIT_BALANCE_REGEX, which on such text
 # would read the allowance as the balance. "6,750 / 7,500 credits used" is used/total, NOT
 # balance/allowance, so it does not match (nor does CREDIT_BALANCE_REGEX: the balance is unreadable).
-CREDIT_ALLOWANCE_REGEX = r"([0-9][0-9,]*)\s*(?:/|of)\s*([0-9][0-9,]*)\s*credits?\b(?!\s*used\b)"  # UNVERIFIED: shape not seen in the app
+CREDIT_ALLOWANCE_REGEX = r"([0-9][0-9,]*)\s*(?:/|of)\s*([0-9][0-9,]*)\s*" + _CREDITS_WORD  # UNVERIFIED: shape not seen in the app
+# Any "used" in the balance element's text means it may show usage ("Used 6,750 / 7,500 credits"),
+# which the regexes above would read as balance/allowance. Fail closed: no balance, no allowance.
+# Letter boundaries (not \b), so "Used6,750" is caught too; "unused"/"usedup" are not "used".
+CREDIT_USAGE_REGEX = r"(?<![a-z])used(?![a-z])"  # UNVERIFIED: no usage text seen in the app
 INSUFFICIENT_CREDITS = 'text="Insufficient credits"'  # UNVERIFIED (string verified)
 
 # --- generate --------------------------------------------------------------

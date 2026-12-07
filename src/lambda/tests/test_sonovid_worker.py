@@ -621,6 +621,40 @@ def test_parse_credits_never_reads_used_as_the_balance(text):
     assert parse_credit_allowance(text) is None
 
 
+# --- regex hardening (JIN-33) ----------------------------------------------------------
+@pytest.mark.parametrize("text,balance,allowance", [
+    # existing shapes: unchanged
+    ("1,250 credits", 1250, None), ("1 credit", 1, None), ("1250 credits.", 1250, None),
+    ("1250 credits left", 1250, None),
+    ("750 / 7,500 credits", 750, 7500), ("750 of 7,500 credits", 750, 7500),
+    ("750 / 7,500 credits remaining", 750, 7500),
+    # text glued to the next word parses again (a \b after "credits?" made these None -> exit 6)
+    ("1,250 creditsTop up", 1250, None), ("1,250 creditsleft", 1250, None),
+    ("750 / 7,500 creditsUpgrade", 750, 7500), ("1 creditTop up", 1, None),
+])
+def test_parse_credits_shapes(text, balance, allowance):
+    assert parse_credits(text) == balance
+    assert parse_credit_allowance(text) == allowance
+
+
+@pytest.mark.parametrize("text", [
+    "6,750 / 7,500 credits used", "6,750 credits used of 7,500",
+    # "used" BEFORE the numbers: usage, not balance/allowance (read as 6750/7500 before -> below the reserve)
+    "Used 6,750 / 7,500 credits", "Used: 6,750 of 7,500 credits", "used 6,750 credits", "USED6,750 / 7,500 credits",
+    "Credits used: 6,750 / 7,500 credits", "6,750 / 7,500 creditsused", "6,750 / 7,500 creditsUsed",
+    # "used" anywhere fails closed, even after a real balance (chosen over parsing "750": simpler, safe)
+    "750 credits\nused this month: 6,750", "750 / 7,500 credits (6,750 used)",
+])
+def test_parse_credits_any_used_text_is_unreadable(text):
+    assert parse_credits(text) is None
+    assert parse_credit_allowance(text) is None
+
+
+@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750)])
+def test_parse_credits_used_must_be_a_whole_word(text, balance):
+    assert parse_credits(text) == balance
+
+
 # --- 20% credit reserve (owner decision 2026-12-07) -----------------------------------
 def _reserve_cfg(**kw):
     return config.Config(**kw)
@@ -1065,6 +1099,17 @@ def test_cli_balance_above_env_allowance_warns_and_continues(env, fast, argv):
     assert "exceeds the allowance 7500" in out
     code, out = _run(argv, {**env, "SONOVID_CREDIT_FLOOR": "100"}, site=FakeSite(credits=90000))
     assert code == 0 and "exceeds the" not in out      # absolute floor: no sanity check
+
+
+def test_cli_healthcheck_balance_above_ui_allowance_warns(env):
+    # allowance read from the sonovid.ai UI (1000 -> floor 200), balance above it: one WARNING, exit 0
+    site = FakeSite(credits=5000, allowance=1000)
+    code, out = _run(["healthcheck"], env, site=site)
+    warnings = [line for line in out.splitlines() if "WARNING" in line]
+    assert code == 0 and len(warnings) == 1 and "ERROR" not in out, out
+    assert "exceeds the allowance 1000 from the sonovid.ai balance" in warnings[0]
+    assert "SONOVID_CREDIT_ALLOWANCE" in warnings[0] and "floor 200 = 20% of 1000" in out
+    assert ("allowance",) in site.calls and "submit" not in site.names()
 
 
 def test_cli_healthcheck_unknown_allowance_exit_2(env, monkeypatch):
