@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - mirrors lipsync/routes.py fallback
 from botocore.exceptions import ClientError
 
 from content import access, models, secrets, storage
+from content import idea_routes, machine  # JIN-12: ideas/media/generate/tokens + machine API
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -480,6 +481,13 @@ def route(event):
     path = event.get("rawPath", "") or event.get("requestContext", {}).get("http", {}).get("path", "")
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
 
+    # JIN-12: /content/machine/* is the machine-client API. Its gateway
+    # routes are authorization NONE; content/machine.py authenticates every
+    # call with a per-user API token (scope + Content gate re-check) and
+    # never looks at JWT claims.
+    if path.startswith("/content/machine/"):
+        return machine.route(event)
+
     claims = access.getClaims(event)
     sub = str(claims.get("sub") or "").strip()
     if not sub:
@@ -510,6 +518,20 @@ def route(event):
     if method == "GET" and path == "/content/drafts":
         return _listChildren(event, ctx, storage.ENTITY_DRAFT, "DRAFT#", "drafts")
 
+    # JIN-12 owner routes (content/idea_routes.py)
+    if method == "POST" and path == "/content/ideas":
+        return idea_routes.createIdea(event, ctx)
+    if method == "GET" and path == "/content/tokens":
+        return idea_routes.listTokens(event, ctx)
+    if method == "POST" and path == "/content/tokens":
+        return idea_routes.createToken(event, ctx)
+    if method == "GET" and path == "/content/integrations":
+        return idea_routes.integrationStatus(event, ctx)
+    if method == "GET" and path == "/content/music":
+        return idea_routes.listMusic(event, ctx)
+    if method == "POST" and path == "/content/music/upload-url":
+        return idea_routes.musicUploadUrl(event, ctx)
+
     pathParams = event.get("pathParameters") or {}
     parts = [p for p in path.split("/") if p]
 
@@ -538,6 +560,11 @@ def route(event):
     if len(parts) == 3 and parts[0] == "content" and parts[1] == "drafts" and method == "GET":
         draftId = pathParams.get("draftId") or parts[2]
         return _getChild(event, ctx, storage.ENTITY_DRAFT, storage.draftSk(draftId), draftId, "draft")
+
+    # JIN-12 parameterised owner routes (ideas/{id}/..., tokens/{id}, music/{id})
+    resp = idea_routes.dispatch(method, path, parts, event, ctx)
+    if resp is not None:
+        return resp
 
     return _notFound()
 

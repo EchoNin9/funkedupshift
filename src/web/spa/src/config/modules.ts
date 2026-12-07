@@ -266,7 +266,11 @@ const MODULE_GROUPS: ModuleGroup[] = [
     label: "Content Studio",
     icon: InstagramLogo,
     isVisible: canAccessContent,
-    getLinks: () => [{ path: "/content/accounts", label: "Accounts" }],
+    getLinks: () => [
+      { path: "/content/accounts", label: "Accounts" },
+      { path: "/content/ideas", label: "Ideas" },
+      { path: "/content/settings", label: "Settings" },
+    ],
   },
   {
     id: "squash",

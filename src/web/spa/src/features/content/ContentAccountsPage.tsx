@@ -14,6 +14,7 @@ import {
   setAccessToken,
   updateAccount,
 } from "./api";
+import ContentNav from "./ContentNav";
 
 const inputCls =
   "rounded-md border border-border-hover bg-surface-3 px-3 py-2 text-sm text-text-primary placeholder-text-tertiary w-full";
@@ -454,6 +455,7 @@ const ContentAccountsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <ContentNav />
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-sans font-bold text-text-primary">Content Studio · Accounts</h1>
