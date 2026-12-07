@@ -631,6 +631,10 @@ def test_parse_credits_never_reads_used_as_the_balance(text):
     # text glued to the next word parses again (a \b after "credits?" made these None -> exit 6)
     ("1,250 creditsTop up", 1250, None), ("1,250 creditsleft", 1250, None),
     ("750 / 7,500 creditsUpgrade", 750, 7500), ("1 creditTop up", 1, None),
+    # lowercase glued text: only the small allowlist (left, remaining) parses
+    ("750 / 7,500 creditsremaining", 750, 7500), ("1 creditleft", 1, None),
+    # "credited" is not a credit balance: the real "750 credits" after it is read, not the 500
+    ("Bonus 500 credited · 750 credits", 750, None),
 ])
 def test_parse_credits_shapes(text, balance, allowance):
     assert parse_credits(text) == balance
@@ -650,7 +654,21 @@ def test_parse_credits_any_used_text_is_unreadable(text):
     assert parse_credit_allowance(text) is None
 
 
-@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750)])
+@pytest.mark.parametrize("text", [
+    # usage / spent / consumed wording: usage, not balance/allowance -> unreadable
+    "Usage: 6,750 / 7,500 credits", "Spent 6,750 / 7,500 credits", "6,750 / 7,500 credits spent",
+    "6,750 of 7,500 credits consumed", "CONSUMED 6,750 credits", "Credit usage 6,750 / 7,500 credits",
+    # a lowercase letter glued after "credit(s)" is another word, not the credits unit -> unreadable
+    "+5,000 credited to your balance", "750 / 7,500 credited", "1 creditor",
+    "6,750 / 7,500 creditsusedup", "1,250 creditsleftover", "1,250 creditsx",
+])
+def test_parse_credits_usage_words_and_lowercase_glue_are_unreadable(text):
+    assert parse_credits(text) is None
+    assert parse_credit_allowance(text) is None
+
+
+@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750),
+                                          ("1,250 credits, unspent", 1250), ("1,250 credits misusage", 1250)])
 def test_parse_credits_used_must_be_a_whole_word(text, balance):
     assert parse_credits(text) == balance
 
