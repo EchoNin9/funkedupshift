@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from urllib import error as urlerror
@@ -25,20 +26,31 @@ _HINTS = {
     401: "CONTENT_API_TOKEN missing, invalid or revoked (create a new one in Content -> Settings)",
     403: "token lacks a scope (needs ideas:read + media:write) or its owner lost Content access",
     404: "not found (the idea or media was deleted, or belongs to another owner)",
+    409: "conflict (the idea changed state or hit a media limit)",
     413: "file too large",
     429: "rate limited by the API",
 }
 
 
-def _message(status, body):
+_S3_HINTS = {
+    400: "S3 rejected the upload form (fields or file don't match the signed policy)",
+    403: "S3 refused the upload (presigned URL expired, or the file doesn't match the signed policy: size/type)",
+    413: "file too large for the signed policy",
+}
+_S3_CODE = re.compile(rb"<Code>([^<]{1,80})</Code>")
+
+
+def _message(status, body, hints=None):
+    hints = hints or _HINTS
     detail = ""
     try:
         data = json.loads(body or b"{}")
         if isinstance(data, dict):
             detail = data.get("error") or "; ".join(map(str, data.get("errors") or []))
     except ValueError:
-        detail = ""
-    hint = _HINTS.get(status, "server error" if status and status >= 500 else "request failed")
+        m = _S3_CODE.search(body or b"")
+        detail = m.group(1).decode(errors="replace") if m else ""
+    hint = hints.get(status, "server error" if status and status >= 500 else "request failed")
     return f"HTTP {status}: {hint}" + (f" ({str(detail)[:300]})" if detail else "")
 
 
@@ -89,13 +101,13 @@ class ContentApi:
     def __repr__(self):
         return f"ContentApi(base={self.base!r})"
 
-    def _call(self, req, timeout=None):
+    def _call(self, req, timeout=None, hints=None):
         try:
             with self._urlopen(req, timeout=timeout or self.timeout) as resp:
                 return resp.status, resp.read()
         except urlerror.HTTPError as e:
             body = e.read() if hasattr(e, "read") else b""
-            raise ApiError(_message(e.code, body), status=e.code) from None
+            raise ApiError(_message(e.code, body, hints), status=e.code) from None
         except (urlerror.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
             raise ApiError(f"network error: {reason}") from None
@@ -151,7 +163,7 @@ class ContentApi:
             req = request.Request(upload["url"], data=body, method=upload.get("method") or "POST")
             req.add_header("Content-Type", f"multipart/form-data; boundary={body.boundary}")
             req.add_header("Content-Length", str(body.length))
-            status, _ = self._call(req, timeout=max(self.timeout, 600))
+            status, _ = self._call(req, timeout=max(self.timeout, 600), hints=_S3_HINTS)
         finally:
             body.close()
         if status not in (200, 201, 204):

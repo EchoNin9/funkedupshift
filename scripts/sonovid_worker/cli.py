@@ -29,7 +29,7 @@ def build_parser():
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("healthcheck", help="check token, session, credits and selectors; submits/uploads nothing")
     run = sub.add_parser("run", help="process waiting sonovid requests")
-    run.add_argument("--dry-run", action="store_true", help="everything except submitting prompts and uploading")
+    run.add_argument("--dry-run", action="store_true", help="read-only: check session and credits, log each job's next step; no submit, wait, download, upload or ledger change")
     run.add_argument("--once", action="store_true", help="process at most one job (same as --max-jobs 1)")
     run.add_argument("--max-jobs", type=int, help=f"jobs this run (default SONOVID_MAX_JOBS or 2, max {config.MAX_JOBS_CAP})")
     login = sub.add_parser("login", help="log in and save the encrypted session")
@@ -60,22 +60,24 @@ def main(argv=None, env=None, api_factory=None, site_factory=None, sleep=time.sl
         headed = True if getattr(args, "interactive", False) else (args.headed or None)
         cfg = config.load(env, state_dir=args.state_dir, account_id=args.account_id, headed=headed,
                           max_jobs=max_jobs)
-        for s in cfg.secrets():
-            redactor.add(s)
+        for value, min_len in cfg.secrets():
+            redactor.add(value, min_len)
         store = StateStore(cfg.state_dir, cfg.state_key)
 
         def site():
             return site_factory(cfg, store)
 
-        if args.command == "healthcheck":
+        if args.command != "login":
             cfg.require_api()
-            return healthcheck(cfg, api_factory(cfg), site)
 
         lock = RunLock(cfg.state_dir)
         if not lock.acquire():
             log.info("another sonovid worker run is active; exiting")
             lock = None
             return EXIT_OK
+
+        if args.command == "healthcheck":
+            return healthcheck(cfg, api_factory(cfg), site)
 
         if args.command == "login":
             with site() as s:
@@ -88,7 +90,6 @@ def main(argv=None, env=None, api_factory=None, site_factory=None, sleep=time.sl
                     log.info("session ok")
             return EXIT_OK
 
-        cfg.require_api()
         worker = Worker(cfg, api_factory(cfg), Ledger(cfg.state_dir, cfg.max_attempts), site, sleep=sleep)
         return worker.run(dry_run=args.dry_run, max_jobs=cfg.max_jobs)
     except WorkerError as e:

@@ -3,28 +3,54 @@
     list requests -> (per idea) credits check -> submit -> wait for render
     -> download -> validate mp4 -> upload-url -> S3 POST -> confirm
 
+Credits are only ever spent by `submit`, and a job is only submitted when
+the ledger says SUBMIT (new idea, or sonovid.ai reported OUR render failed).
+Anything that goes wrong after a paid render keeps the job at its step or
+flags it `needsAttention`; see ledger.py.
+
 `site` is a SonovidSite (browser.py) or a test fake with the same methods.
 """
 import logging
 import random
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from . import ledger as L
 from . import selectors as S
-from .errors import EXIT_JOB_FAILED, EXIT_OK, ApiError, JobError, LowCreditsError, SelectorError
+from .browser import READY, RENDERING
+from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, RenderFailed, SelectorError
 from .video import validate_mp4
 
 log = logging.getLogger("sonovid_worker")
 
-MAX_DESCRIPTION = 300  # content/media.py MAX_DESCRIPTION
+# Mirrors src/lambda/content/media.py (MAX_DESCRIPTION / MAX_DESCRIPTION_ENCODED);
+# test_sonovid_worker.py checks describe() against media.validateUploadRequest itself.
+MAX_DESCRIPTION = 300
+MAX_DESCRIPTION_ENCODED = 1200
+MAX_DOWNLOAD_ATTEMPTS = 3
+# API answers that concern one job only (the run carries on with the next job)
+JOB_LEVEL_API = (400, 404, 409, 413)
+# ... of which these will not fix themselves: flag the job for the owner
+NEEDS_ATTENTION_API = (400, 404, 413)
 
 
-def describe(req):
+def _fits(text):
+    return len(text) <= MAX_DESCRIPTION and len(quote(text, safe="")) <= MAX_DESCRIPTION_ENCODED
+
+
+def describe(req, prompt=None):
+    """Media description within the server's 300-char AND 1,200-byte-encoded limits."""
+    prompt = prompt or req["sonovidPrompt"]
     title = (req.get("title") or "").strip()
-    text = f"sonovid.ai clip for \"{title}\": {req['sonovidPrompt']}" if title else f"sonovid.ai clip: {req['sonovidPrompt']}"
+    text = f"sonovid.ai clip for \"{title}\": {prompt}" if title else f"sonovid.ai clip: {prompt}"
     text = " ".join(text.split())
-    return text if len(text) <= MAX_DESCRIPTION else text[:MAX_DESCRIPTION - 1] + "…"
+    if _fits(text):
+        return text
+    cut = text[:MAX_DESCRIPTION - 1]
+    while cut and not _fits(cut.rstrip() + "…"):
+        cut = cut[:-1]
+    return cut.rstrip() + "…"
 
 
 def check_credit_floor(credits, floor):
@@ -45,15 +71,21 @@ class Worker:
         self.rng = rng or random.Random()
         self.validate = validate
 
-    def _plan(self, requests, max_jobs):
+    def _plan(self, requests, max_jobs, dry_run=False):
         work = []
         for req in requests:
             idea = req["ideaId"]
             action = self.ledger.next_action(idea)
+            job = self.ledger.get(idea) or {}
             if action == L.SKIP_EXHAUSTED:
-                job = self.ledger.get(idea) or {}
-                log.warning("idea %s: %d attempt(s) used, giving up (last error: %s). Delete its entry from "
-                            "ledger.json to allow another try.", idea, job.get("attempts", 0), job.get("lastError"))
+                log.warning("idea %s: sonovid.ai failed the render %d time(s); giving up (last error: %s). Delete "
+                            "its entry from ledger.json to allow another paid try.", idea, job.get("attempts", 0),
+                            job.get("lastError"))
+                if not dry_run:
+                    self._drop_file(idea)
+            elif action == L.SKIP_ATTENTION:
+                log.warning("idea %s: needs manual action, skipped: %s (see README, 'Needs attention')",
+                            idea, job.get("needsAttention"))
             elif action == L.SKIP_DONE:
                 log.warning("idea %s: ledger says attached but the API still lists it; skipping", idea)
             else:
@@ -66,121 +98,198 @@ class Worker:
         max_jobs = max_jobs or self.cfg.max_jobs
         requests = self.api.list_sonovid_requests(self.cfg.account_id or None)
         log.info("%d sonovid request(s) waiting", len(requests))
-        work = self._plan(requests, max_jobs)
+        work = self._plan(requests, max_jobs, dry_run)
         if not work:
             log.info("nothing to do")
             return EXIT_OK
-        failures = 0
+        failures = []
         with self.site_factory() as site:
             site.ensure_session()
             for i, (req, _) in enumerate(work):
                 if i:
                     self.sleep(self.rng.uniform(*self.cfg.job_delay))
+                idea = req["ideaId"]
                 try:
-                    self.process(site, req, dry_run)
+                    if dry_run:
+                        self.preview(site, req)
+                    else:
+                        self.process(site, req)
                 except JobError as e:
-                    failures += 1
-                    log.warning("idea %s: job failed: %s", req["ideaId"], e)
+                    failures.append(f"{idea}: {e}")
+                    log.warning("idea %s: %s", idea, e)
                 except ApiError as e:
-                    if e.status not in (400, 404, 413):
+                    if e.status not in JOB_LEVEL_API:
                         raise
-                    failures += 1
-                    self.ledger.update(req["ideaId"], L.FAILED, lastError=str(e))
-                    log.warning("idea %s: API rejected the clip: %s", req["ideaId"], e)
-        return EXIT_JOB_FAILED if failures else EXIT_OK
+                    failures.append(f"{idea}: {e}")
+                    log.warning("idea %s: API rejected the clip: %s", idea, e)
+        if failures:
+            raise JobError(f"{len(failures)} of {len(work)} job(s) failed: " + " | ".join(failures))
+        return EXIT_OK
+
+    # --- dry run: read-only -----------------------------------------------------
+    def preview(self, site, req):
+        """Reads credits and logs the next step. No submit, no waiting, no download, no ledger write."""
+        idea = req["ideaId"]
+        action = self.ledger.next_action(idea)
+        credits = site.read_credits()
+        if action == L.SUBMIT:
+            check_credit_floor(credits, self.cfg.credit_floor)
+            attempt = int((self.ledger.get(idea) or {}).get("attempts", 0)) + 1
+            log.info("[dry-run] idea %s: would submit a %d-char prompt (attempt %d/%d); credits %d",
+                     idea, len(req["sonovidPrompt"]), attempt, self.cfg.max_attempts, credits)
+        else:
+            log.info("[dry-run] idea %s: would resume at step %s; credits %d", idea, action, credits)
 
     # --- one job -----------------------------------------------------------
-    def process(self, site, req, dry_run=False):
-        idea, prompt = req["ideaId"], req["sonovidPrompt"]
+    def process(self, site, req):
+        idea = req["ideaId"]
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
         log.info("idea %s: next step %s; credit balance %s", idea, action, credits)
 
         if action == L.SUBMIT:
-            check_credit_floor(credits, self.cfg.credit_floor)
-            if len(prompt) > S.PROMPT_MAX_CHARS:
-                self.ledger.update(idea, L.FAILED, attempts=self.cfg.max_attempts,
-                                   lastError=f"prompt longer than {S.PROMPT_MAX_CHARS} chars")
-                raise JobError(f"sonovidPrompt is {len(prompt)} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}")
-            attempt = int((self.ledger.get(idea) or {}).get("attempts", 0)) + 1
-            if dry_run:
-                log.info("[dry-run] idea %s: would submit a %d-char prompt (attempt %d/%d); stopping here",
-                         idea, len(prompt), attempt, self.cfg.max_attempts)
-                return
-            log.info("idea %s: submitting prompt (attempt %d/%d)", idea, attempt, self.cfg.max_attempts)
-            ref = site.submit(prompt, before_click=lambda: self.ledger.mark_submitted(idea, prompt))
-            if ref:
-                self.ledger.update(idea, renderRef=ref)
+            self._submit(site, req, credits)
             action = L.AWAIT_RENDER
 
         if action in (L.AWAIT_RENDER, L.DOWNLOAD):
-            self._await_render(site, idea, prompt)
+            if not self._await_render(site, idea):
+                return  # still rendering / not listed yet: look again next run
             if action == L.AWAIT_RENDER:
-                self.ledger.update(idea, L.RENDERED)
+                self.ledger.update(idea, L.RENDERED, lastError=None)
             action = L.DOWNLOAD
 
         if action == L.DOWNLOAD:
-            dest = Path(self.cfg.state_dir) / "downloads" / f"{idea}.mp4"
-            site.download(dest)
-            try:
-                size = self.validate(dest)
-            except JobError as e:
-                dest.unlink(missing_ok=True)
-                self.ledger.update(idea, L.FAILED, lastError=str(e))
-                raise
-            self.ledger.update(idea, L.DOWNLOADED, file=str(dest), size=size)
-            log.info("idea %s: downloaded %d bytes", idea, size)
+            self._download(site, idea)
             action = L.UPLOAD
-
-        if dry_run:
-            log.info("[dry-run] idea %s: would upload and confirm %s; stopping here",
-                     idea, (self.ledger.get(idea) or {}).get("file"))
-            return
 
         if action == L.UPLOAD:
             self._upload(idea, req)
         self._confirm(idea, req)
 
-    def _await_render(self, site, idea, prompt):
-        job = self.ledger.get(idea) or {}
+    def _submit(self, site, req, credits):
+        idea, prompt = req["ideaId"], req["sonovidPrompt"]
+        check_credit_floor(credits, self.cfg.credit_floor)
+        if len(prompt) > S.PROMPT_MAX_CHARS:
+            msg = f"sonovidPrompt is {len(prompt)} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}"
+            self.ledger.update(idea, needsAttention=msg, lastError=msg)
+            raise JobError(msg + " (nothing submitted)")
+        exclude = site.matching_creations(prompt)
+        before = self.ledger.snapshot(idea)
+        clicked = []
+
+        def mark():
+            self.ledger.mark_submitted(idea, prompt, exclude)
+            clicked.append(True)
+
+        attempt = int((before or {}).get("attempts", 0)) + 1
+        log.info("idea %s: submitting prompt (attempt %d/%d)", idea, attempt, self.cfg.max_attempts)
         try:
-            site.wait_for_render(prompt, job.get("renderRef"), self.cfg.render_timeout)
-        except JobError as e:
-            if e.keep_waiting:
-                waits = int(job.get("renderWaits", 0)) + 1
-                if waits >= self.cfg.max_render_waits:
-                    self.ledger.update(idea, L.FAILED, renderWaits=waits,
-                                       lastError=f"gave up after {waits} waits: {e}")
-                else:
-                    self.ledger.update(idea, renderWaits=waits, lastError=str(e))
-            else:
-                self.ledger.update(idea, L.FAILED, lastError=str(e))
+            ref = site.submit(prompt, before_click=mark)
+        except LowCreditsError:
+            if clicked:  # sonovid refused after the click: no render, no credits spent
+                self.ledger.restore(idea, before)
             raise
+        if ref:
+            self.ledger.update(idea, renderRef=ref)
+
+    def _await_render(self, site, idea):
+        """True when our render is downloadable. Never leads to a new submission except RenderFailed."""
+        job = self.ledger.get(idea)
+        try:
+            status, ref = site.wait_for_render(job["prompt"], job.get("renderRef"), self.cfg.render_timeout,
+                                               exclude_refs=job.get("excludeRefs") or [])
+        except RenderFailed as e:
+            self.ledger.update(idea, L.FAILED, lastError=str(e))
+            left = self.cfg.max_attempts - int(job.get("attempts", 0))
+            raise JobError(f"{e}; {'will submit again next run' if left > 0 else 'no attempts left'}") from None
+        if ref and ref != job.get("renderRef"):
+            self.ledger.update(idea, renderRef=ref)
+        if status == READY:
+            return True
+        cap = self.cfg.max_render_waits
+        if status == RENDERING:
+            waits = int(job.get("renderWaits") or 0) + 1
+            if waits >= cap:
+                msg = f"render still not finished after {waits} runs ({ref})"
+                self.ledger.update(idea, renderWaits=waits, needsAttention=msg, lastError=msg)
+                raise JobError(msg + "; not resubmitting. Check it on sonovid.ai")
+            self.ledger.update(idea, renderWaits=waits)
+            log.info("idea %s: still rendering (%d/%d); will check again next run", idea, waits, cap)
+            return False
+        misses = int(job.get("renderMisses") or 0) + 1
+        self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
+        if misses >= cap:
+            raise SelectorError(f"idea {idea}: our creation was not found on /creations after {misses} runs "
+                                "(selectors.CREATION_ITEM?). It stays 'submitted'; nothing will be resubmitted")
+        log.info("idea %s: our creation is not listed yet (%d/%d); will look again next run", idea, misses, cap)
+        return False
+
+    def _download(self, site, idea):
+        job = self.ledger.get(idea)
+        dest = Path(self.cfg.state_dir) / "downloads" / f"{idea}.mp4"
+        site.download(dest)
+        try:
+            size = self.validate(dest)
+        except JobError as e:
+            dest.unlink(missing_ok=True)
+            n = int(job.get("downloadAttempts") or 0) + 1
+            if n >= MAX_DOWNLOAD_ATTEMPTS:
+                msg = f"download was not a valid MP4 {n} times: {e}"
+                self.ledger.update(idea, L.RENDERED, downloadAttempts=n, needsAttention=msg, lastError=msg)
+                raise JobError(msg + "; not resubmitting") from None
+            self.ledger.update(idea, L.RENDERED, downloadAttempts=n, lastError=str(e))
+            raise JobError(f"{e}; will download again next run ({n}/{MAX_DOWNLOAD_ATTEMPTS})") from None
+        self.ledger.update(idea, L.DOWNLOADED, file=str(dest), size=size, lastError=None)
+        log.info("idea %s: downloaded %d bytes", idea, size)
+
+    def _api_rejected(self, idea, e):
+        """Keep the job at its step. Permanent rejections need the owner; never resubmit."""
+        if e.status in NEEDS_ATTENTION_API:
+            self.ledger.update(idea, needsAttention=f"API rejected the clip: {e}", lastError=str(e))
+        else:
+            self.ledger.update(idea, lastError=str(e))
 
     def _upload(self, idea, req):
         job = self.ledger.get(idea)
         path = Path(job["file"])
-        size = path.stat().st_size
-        grant = self.api.upload_url(idea, size, f"sonovid-{idea[:8]}.mp4", describe(req))
+        try:
+            grant = self.api.upload_url(idea, path.stat().st_size, f"sonovid-{idea[:8]}.mp4",
+                                        describe(req, job.get("prompt")))
+        except ApiError as e:
+            self._api_rejected(idea, e)
+            raise
         self.ledger.update(idea, L.UPLOADED, mediaId=grant["mediaId"])
-        self.api.upload_file(grant, path)
+        try:
+            self.api.upload_file(grant, path)
+        except ApiError as e:
+            self._api_rejected(idea, e)
+            raise
         log.info("idea %s: uploaded media %s", idea, grant["mediaId"])
 
     def _confirm(self, idea, req):
         job = self.ledger.get(idea)
         try:
-            out = self.api.confirm(idea, job["mediaId"])
+            try:
+                out = self.api.confirm(idea, job["mediaId"])
+            except ApiError as e:
+                # e.g. a crash between upload-url and the S3 POST: "upload not found" -> upload again once
+                if e.status != 400 or not job.get("file") or not Path(job["file"]).exists():
+                    raise
+                log.warning("idea %s: confirm failed (%s); uploading again", idea, e)
+                self._upload(idea, req)
+                out = self.api.confirm(idea, self.ledger.get(idea)["mediaId"])
         except ApiError as e:
-            # e.g. a crash between upload-url and the S3 POST: "upload not found" -> upload again once
-            if e.status != 400 or not job.get("file") or not Path(job["file"]).exists():
-                raise
-            log.warning("idea %s: confirm failed (%s); uploading again", idea, e)
-            self._upload(idea, req)
-            out = self.api.confirm(idea, self.ledger.get(idea)["mediaId"])
+            self._api_rejected(idea, e)
+            raise
         self.ledger.update(idea, L.ATTACHED, generationQueued=bool(out.get("generationQueued")), lastError=None)
-        if job.get("file"):
-            Path(job["file"]).unlink(missing_ok=True)
+        self._drop_file(idea)
         log.info("idea %s: clip attached (generation queued: %s)", idea, bool(out.get("generationQueued")))
+
+    def _drop_file(self, idea):
+        job = self.ledger.get(idea) or {}
+        if job.get("file") and Path(job["file"]).exists():
+            Path(job["file"]).unlink()
+            self.ledger.update(idea, file=None)
 
 
 def healthcheck(cfg, api, site_factory):

@@ -1,0 +1,338 @@
+"""JIN-16 sonovid worker: browser.SonovidSite against a FAKE page (no Playwright, no browser, no network).
+
+The fake implements only the slice of Playwright's sync API the driver uses.
+Pages are keyed by URL; each has HTML (for challenge detection) and a DOM map
+{(scope_selector or None, selector): [FakeEl, ...]} using the exact selector
+strings from selectors.py.
+"""
+import random
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
+
+from scripts.sonovid_worker import config  # noqa: E402
+from scripts.sonovid_worker import selectors as S  # noqa: E402
+from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, SonovidSite  # noqa: E402
+from scripts.sonovid_worker.errors import (  # noqa: E402
+    AuthError, ChallengeError, LowCreditsError, RenderFailed, SelectorError)
+
+PROMPT = "A slow dolly shot through a rain-soaked neon city at night, reflections on the street, cinematic"
+OLD = S.BASE_URL + "/creations/old"
+NEW = S.BASE_URL + "/creations/new"
+OTHER = S.BASE_URL + "/creations/other"
+
+
+class FakePWError(Exception):
+    pass
+
+
+class FakeEl:
+    def __init__(self, text="", attrs=None, visible=True, enabled=True, on_click=None):
+        self.text, self.attrs, self.visible, self.enabled, self.on_click = text, attrs or {}, visible, enabled, on_click
+
+
+class FakeLocator:
+    def __init__(self, page, key, els):
+        self.page, self.key, self.els = page, key, els
+
+    @property
+    def first(self):
+        return FakeLocator(self.page, self.key, self.els[:1])
+
+    def nth(self, i):
+        return FakeLocator(self.page, self.key, self.els[i:i + 1])
+
+    def count(self):
+        return len(self.els)
+
+    def is_visible(self):
+        return bool(self.els) and self.els[0].visible
+
+    def is_enabled(self):
+        return self.els[0].enabled
+
+    def wait_for(self, state="visible", timeout=None):
+        if not self.is_visible():
+            raise FakePWError(f"timeout waiting for {self.key}")
+
+    def _el(self):
+        if not self.els:
+            raise FakePWError(f"no element for {self.key}")
+        return self.els[0]
+
+    def click(self):
+        el = self._el()
+        self.page.events.append(("click", self.key[1]))
+        if el.on_click:
+            el.on_click()
+
+    def inner_text(self):
+        return self._el().text
+
+    def get_attribute(self, name):
+        return self._el().attrs.get(name)
+
+    def press_sequentially(self, text, delay=None):
+        self.page.events.append(("type", self.key[1], text))
+
+    def fill(self, text):
+        self.page.events.append(("fill", self.key[1]))
+
+    def press(self, key):
+        self.page.events.append(("press", key))
+
+    def locator(self, selector):
+        return self.page._loc(selector, scope=self.key[1])
+
+
+class FakeResponse:
+    def __init__(self, status):
+        self.status = status
+
+
+class FakePage:
+    def __init__(self, routes):
+        self.routes = routes
+        self.url = "about:blank"
+        self.events = []
+
+    def _route(self):
+        return self.routes.get(self.url, {})
+
+    def _loc(self, selector, scope=None):
+        return FakeLocator(self, (scope, selector), list(self._route().get("dom", {}).get((scope, selector), [])))
+
+    def locator(self, selector):
+        return self._loc(selector)
+
+    def goto(self, url, wait_until=None):
+        self.url = url
+        self.events.append(("goto", url))
+        return FakeResponse(self.routes.get(url, {}).get("status", 200))
+
+    def content(self):
+        return self._route().get("html", "<html><body></body></html>")
+
+    def wait_for_load_state(self, *a, **kw):
+        pass
+
+    def evaluate(self, js):
+        self.events.append(("evaluate",))
+
+    def screenshot(self, path, full_page=False):
+        Path(path).write_bytes(b"\x89PNG fake")
+        self.events.append(("screenshot", path))
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def _site(tmp_path, routes, logged_in=True):
+    clock = Clock()
+    cfg = config.Config(state_dir=tmp_path, action_delay=(0, 0), poll_interval=30)
+    site = SonovidSite(cfg, store=None, sleep=clock.sleep, rng=random.Random(0), clock=clock)
+    site.page = FakePage(routes)
+    site._PWError = FakePWError
+    site._logged_in = logged_in
+    return site
+
+
+def _logged_in_dom(more=None):
+    dom = {(None, S.LOGGED_IN_MARKER): [FakeEl("1,500 credits")]}
+    dom.update(more or {})
+    return dom
+
+
+def _creation_page(*inside, outside=()):
+    dom = _logged_in_dom()
+    dom[(None, S.CREATION_DETAIL_ROOT)] = [FakeEl()]
+    for sel in inside:
+        dom[(S.CREATION_DETAIL_ROOT, sel)] = [FakeEl("x", {"href": "/v.mp4"})]
+    for sel in outside:  # elements elsewhere on the page (another creation)
+        dom[(None, sel)] = [FakeEl("x")]
+    return {"dom": dom}
+
+
+def _creations_list(*cards):
+    return {"dom": _logged_in_dom({(None, S.CREATION_ITEM): [FakeEl(text, {"href": href}) for href, text in cards]})}
+
+
+# --- submit ----------------------------------------------------------------------------
+def _generator(on_click=None, after_click_dom=None):
+    routes = {S.GENERATE_URL: {"dom": _logged_in_dom({
+        (None, S.PROMPT_INPUT): [FakeEl()],
+        (None, S.GENERATE_BUTTON): [FakeEl("Generate", on_click=on_click)],
+    })}}
+    return routes
+
+
+def test_before_click_runs_before_generate_click_and_ref_is_returned(tmp_path):
+    site = None
+
+    def clicked():
+        site.page.url = NEW  # the app navigates to the new creation
+
+    routes = _generator(on_click=lambda: clicked())
+    routes[NEW] = {"dom": _logged_in_dom()}
+    site = _site(tmp_path, routes)
+    ref = site.submit(PROMPT, before_click=lambda: site.page.events.append(("before_click",)))
+    events = [e for e in site.page.events if e[0] in ("before_click", "type") or e == ("click", S.GENERATE_BUTTON)]
+    assert events == [("type", S.PROMPT_INPUT, PROMPT), ("before_click",), ("click", S.GENERATE_BUTTON)]
+    assert ref == NEW
+
+
+def test_submit_without_creation_url_returns_none(tmp_path):
+    site = _site(tmp_path, _generator())
+    assert site.submit(PROMPT, before_click=lambda: None) is None
+
+
+def test_insufficient_credits_after_click_raises_after_before_click(tmp_path):
+    routes = _generator()
+    site = _site(tmp_path, routes)
+    routes[S.GENERATE_URL]["dom"][(None, S.GENERATE_BUTTON)][0].on_click = (
+        lambda: routes[S.GENERATE_URL]["dom"].__setitem__((None, S.INSUFFICIENT_CREDITS), [FakeEl()]))
+    ran = []
+    with pytest.raises(LowCreditsError):
+        site.submit(PROMPT, before_click=lambda: ran.append(1))
+    assert ran == [1]
+
+
+def test_missing_generate_button_is_ui_changed_and_before_click_never_runs(tmp_path):
+    routes = _generator()
+    del routes[S.GENERATE_URL]["dom"][(None, S.GENERATE_BUTTON)]
+    ran = []
+    with pytest.raises(SelectorError):
+        _site(tmp_path, routes).submit(PROMPT, before_click=lambda: ran.append(1))
+    assert ran == []
+
+
+# --- finding OUR render -----------------------------------------------------------------
+def test_open_render_skips_preexisting_and_prefix_only_matches(tmp_path):
+    prefix_only = PROMPT[:60] + " but a totally different ending"
+    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (OTHER, prefix_only), (NEW, "  " + PROMPT.upper()))}
+    routes[NEW] = _creation_page()
+    site = _site(tmp_path, routes)
+    assert site._open_render(PROMPT, None, exclude_refs=[OLD]) == NEW
+    assert site.page.url == NEW
+
+
+def test_open_render_ambiguous_is_ui_changed(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (OTHER, PROMPT))}
+    with pytest.raises(SelectorError) as e:
+        _site(tmp_path, routes)._open_render(PROMPT, None, exclude_refs=[])
+    assert "cannot tell which creation is ours" in str(e.value)
+
+
+def test_open_render_card_without_link_is_ambiguous(tmp_path):
+    routes = {S.CREATIONS_URL: {"dom": _logged_in_dom({(None, S.CREATION_ITEM): [FakeEl(PROMPT)]})}}
+    with pytest.raises(SelectorError):
+        _site(tmp_path, routes)._open_render(PROMPT, None)
+
+
+def test_matching_creations_lists_existing_refs(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (OTHER, "something else"))}
+    assert _site(tmp_path, routes).matching_creations(PROMPT) == [OLD]
+
+
+def test_wait_for_render_ready_via_saved_ref(tmp_path):
+    site = _site(tmp_path, {NEW: _creation_page(S.DOWNLOAD_BUTTON)})
+    assert site.wait_for_render(PROMPT, NEW, timeout=900) == (READY, NEW)
+
+
+def test_wait_for_render_found_by_prompt(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (NEW, PROMPT)), NEW: _creation_page(S.DOWNLOAD_BUTTON)}
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 900, exclude_refs=[OLD]) == (READY, NEW)
+
+
+def test_wait_for_render_failed_on_our_creation(tmp_path):
+    site = _site(tmp_path, {NEW: _creation_page(S.RENDER_FAILED)})
+    with pytest.raises(RenderFailed):
+        site.wait_for_render(PROMPT, NEW, timeout=900)
+
+
+def test_status_checks_are_scoped_to_our_creation(tmp_path):
+    # another creation on the same page failed / has a download button: neither is ours
+    site = _site(tmp_path, {NEW: _creation_page(outside=(S.RENDER_FAILED, S.DOWNLOAD_BUTTON))})
+    assert site.wait_for_render(PROMPT, NEW, timeout=300) == (RENDERING, NEW)
+
+
+def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
+    site = _site(tmp_path, {NEW: _creation_page(S.RENDER_IN_PROGRESS)})
+    assert site.wait_for_render(PROMPT, NEW, timeout=900) == (RENDERING, NEW)
+    gotos = [e for e in site.page.events if e[0] == "goto"]
+    assert 5 <= len(gotos) <= 10  # reloads about every RELOAD_EVERY s, not on every poll
+    assert site.clock() >= 900
+
+
+def test_wait_for_render_not_found(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT))}
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 300, exclude_refs=[OLD]) == (NOT_FOUND, None)
+
+
+# --- challenge / login wall ----------------------------------------------------------------
+def test_challenge_page_stops_with_screenshot(tmp_path):
+    routes = {S.GENERATE_URL: {"html": '<html><body><div class="cf-turnstile"></div></body></html>',
+                               "dom": _logged_in_dom()}}
+    site = _site(tmp_path, routes)
+    with pytest.raises(ChallengeError) as e:
+        site.goto(S.GENERATE_URL)
+    assert e.value.screenshot and Path(e.value.screenshot).exists()
+    assert ("evaluate",) in site.page.events  # password fields cleared before the screenshot
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_blocked_status_stops(tmp_path, status):
+    site = _site(tmp_path, {S.CREATIONS_URL: {"status": status, "dom": _logged_in_dom()}})
+    with pytest.raises(ChallengeError):
+        site.goto(S.CREATIONS_URL)
+
+
+def test_challenge_element_stops(tmp_path):
+    dom = _logged_in_dom({(None, S.CHALLENGE_SELECTORS[0]): [FakeEl()]})
+    with pytest.raises(ChallengeError):
+        _site(tmp_path, {S.CREATIONS_URL: {"dom": dom}}).goto(S.CREATIONS_URL)
+
+
+def test_login_wall_mid_run_is_auth_with_screenshot(tmp_path):
+    site = _site(tmp_path, {S.CREATIONS_URL: {"dom": {(None, S.LOGIN_EMAIL_INPUT): [FakeEl()]}}})
+    with pytest.raises(AuthError) as e:
+        site.goto(S.CREATIONS_URL)
+    assert "login wall" in str(e.value)
+    assert any(ev[0] == "screenshot" for ev in site.page.events)
+
+
+def test_missing_credits_behind_login_wall_is_auth_not_ui_changed(tmp_path):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.LOGIN_OPEN_BUTTON): [FakeEl("Sign in")]}}})
+    site.page.url = S.GENERATE_URL
+    with pytest.raises(AuthError):
+        site.read_credits()
+
+
+def test_missing_credits_without_login_wall_is_ui_changed(tmp_path):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {}}})
+    site.page.url = S.GENERATE_URL
+    with pytest.raises(SelectorError):
+        site.read_credits()
+
+
+def test_login_form_before_login_is_not_a_wall(tmp_path):
+    site = _site(tmp_path, {S.LOGIN_URL: {"dom": {(None, S.LOGIN_EMAIL_INPUT): [FakeEl()]}}}, logged_in=False)
+    site.goto(S.LOGIN_URL)  # no AuthError: we are on the way to log in
+
+
+def test_read_credits(tmp_path):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("1,250 credits")]}}})
+    site.page.url = S.GENERATE_URL
+    assert site.read_credits() == 1250

@@ -56,10 +56,11 @@ class Config:
     headed: bool = False
 
     def secrets(self):
-        out = [self.api_token, self.state_key]
+        """(value, min_len) pairs for the log redactor; a password of any length is masked."""
+        out = [(self.api_token, 4), (self.state_key, 4)]
         if self.login:
-            out.append(self.login[1])
-        return [s for s in out if s]
+            out.append((self.login[1], 1))
+        return [(v, n) for v, n in out if v]
 
     def require_api(self):
         if not self.api_base:

@@ -20,9 +20,9 @@ class Redactor:
         for s in secrets:
             self.add(s)
 
-    def add(self, secret):
-        # Very short values would mask ordinary words; real secrets are longer.
-        if isinstance(secret, str) and len(secret) >= 4:
+    def add(self, secret, min_len=4):
+        """Tokens/keys: min_len guards against masking ordinary words. Passwords: pass min_len=1."""
+        if isinstance(secret, str) and len(secret) >= max(1, min_len):
             self._secrets.add(secret)
 
     def __call__(self, text):

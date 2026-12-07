@@ -1,4 +1,7 @@
-"""JIN-16 sonovid.ai worker (scripts/sonovid_worker): no network, no browser, no Playwright."""
+"""JIN-16 sonovid.ai worker (scripts/sonovid_worker): no network, no browser, no Playwright.
+
+Browser-driver tests against a fake page live in test_sonovid_worker_browser.py.
+"""
 import io
 import json
 import logging
@@ -7,6 +10,7 @@ import stat
 import sys
 from pathlib import Path
 from urllib import error as urlerror
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from cryptography.fernet import Fernet
@@ -14,13 +18,16 @@ from cryptography.fernet import Fernet
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from content import machine as server_machine  # noqa: E402  (the real server code: contract tests)
+from content import media as server_media  # noqa: E402
 from scripts.sonovid_worker import challenge, cli, config, ledger as L, video  # noqa: E402
 from scripts.sonovid_worker.api import ContentApi  # noqa: E402
-from scripts.sonovid_worker.browser import parse_credits  # noqa: E402
+from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, parse_credits  # noqa: E402
 from scripts.sonovid_worker.errors import (  # noqa: E402
-    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, SelectorError, StateDecryptError)
+    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, RenderFailed, SelectorError,
+    StateDecryptError)
 from scripts.sonovid_worker.redact import Redactor, setup_logging  # noqa: E402
-from scripts.sonovid_worker.state import RunLock, StateStore  # noqa: E402
+from scripts.sonovid_worker.state import RunLock, StateStore, write_private  # noqa: E402
 from scripts.sonovid_worker.worker import Worker, check_credit_floor, describe  # noqa: E402
 
 # Built by concatenation so a `git diff | grep fus_ct_` secret scan stays clean.
@@ -28,7 +35,10 @@ TOKEN = "fus" + "_ct_" + "T0kenValueForTestsOnly_abcdefghijklmnopqrstu"
 PASSWORD = "Sup3r-Secret-Pw!"
 IDEA1 = "11111111-1111-4111-8111-111111111111"
 IDEA2 = "22222222-2222-4222-8222-222222222222"
+MEDIA1 = "33333333-3333-4333-8333-333333333333"
 MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 4096
+NEW_REF = "https://sonovid.ai/creations/new1"
+JAPANESE = "東京の夜景、ネオンが輝く街並み、ゆっくりとしたドリー撮影、雨上がりの路面に映る光。" * 4
 
 
 def test_playwright_not_imported():
@@ -69,10 +79,13 @@ class FakeUrlopen:
 
 
 def _http_error(code, body):
-    return urlerror.HTTPError("https://api.example/x", code, "err", {}, io.BytesIO(json.dumps(body).encode()))
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return urlerror.HTTPError("https://api.example/x", code, "err", {}, io.BytesIO(raw))
 
 
 BASE = "https://abc123.execute-api.us-east-1.amazonaws.com"
+GRANT = {"mediaId": MEDIA1, "upload": {"url": "https://s3/b", "fields": {"key": "k"}, "method": "POST",
+                                        "fileField": "file"}, "maxBytes": 300 * 1024 * 1024}
 
 
 def test_list_sonovid_requests_auth_header_and_filter():
@@ -89,21 +102,6 @@ def test_list_sonovid_requests_auth_header_and_filter():
     assert TOKEN not in repr(api)
 
 
-def test_upload_url_body_and_confirm_path():
-    grant = {"mediaId": "m-1", "upload": {"url": "https://s3/b", "fields": {"key": "k"}, "method": "POST",
-                                           "fileField": "file"}, "maxBytes": 300 * 1024 * 1024}
-    op = FakeUrlopen(FakeResp(200, json.dumps(grant).encode()), FakeResp(200, b'{"generationQueued": true}'))
-    api = ContentApi(BASE, TOKEN, urlopen=op)
-    assert api.upload_url(IDEA1, 5000, "clip.mp4", "desc")["mediaId"] == "m-1"
-    body = json.loads(op.requests[0]["body"])
-    assert body == {"contentType": "video/mp4", "size": 5000, "filename": "clip.mp4", "description": "desc",
-                    "source": "sonovid", "isAiGenerated": True}
-    assert op.requests[0]["url"].endswith(f"/content/machine/ideas/{IDEA1}/media/upload-url")
-    assert api.confirm(IDEA1, "m/1")["generationQueued"] is True
-    assert op.requests[1]["url"].endswith(f"/content/machine/ideas/{IDEA1}/media/m%2F1/confirm")
-    assert op.requests[1]["method"] == "POST"
-
-
 def test_presigned_multipart_fields_first_file_last_no_auth(tmp_path):
     f = tmp_path / "clip.mp4"
     f.write_bytes(MP4)
@@ -116,8 +114,7 @@ def test_presigned_multipart_fields_first_file_last_no_auth(tmp_path):
     req = op.requests[0]
     assert req["url"] == "https://bucket.s3.amazonaws.com/"
     assert "Authorization" not in req["headers"]
-    ctype = req["headers"]["Content-type"]
-    boundary = ctype.split("boundary=")[1].encode()
+    boundary = req["headers"]["Content-type"].split("boundary=")[1].encode()
     body = req["body"]
     assert int(req["headers"]["Content-length"]) == len(body)
     order = [body.index(b'name="' + n.encode() + b'"') for n in grant["upload"]["fields"]]
@@ -136,13 +133,15 @@ def test_presigned_upload_respects_max_bytes(tmp_path):
     assert e.value.status == 413 and op.requests == []
 
 
-def test_s3_error_raises(tmp_path):
+def test_s3_403_hint_is_about_the_signed_policy_not_the_token(tmp_path):
     f = tmp_path / "c.mp4"
     f.write_bytes(MP4)
-    op = FakeUrlopen(_http_error(403, {}))
+    xml = b"<?xml version='1.0'?><Error><Code>AccessDenied</Code><Message>Policy expired</Message></Error>"
+    op = FakeUrlopen(_http_error(403, xml))
     with pytest.raises(ApiError) as e:
         ContentApi(BASE, TOKEN, urlopen=op).upload_file({"upload": {"url": "https://s3/", "fields": {}}}, f)
-    assert e.value.status == 403
+    msg = str(e.value)
+    assert e.value.status == 403 and "S3" in msg and "AccessDenied" in msg and "scope" not in msg
 
 
 @pytest.mark.parametrize("code,body,needle", [
@@ -150,6 +149,7 @@ def test_s3_error_raises(tmp_path):
     (403, {"error": "missing scope media:write"}, "scope"),
     (404, {"error": "not found"}, "not found"),
     (400, {"errors": ["description too long"]}, "description too long"),
+    (409, {"error": "idea is generating"}, "conflict"),
     (502, {}, "server error"),
 ])
 def test_api_errors(code, body, needle):
@@ -169,6 +169,51 @@ def test_api_network_error_and_bad_shape():
         ContentApi(BASE, TOKEN, urlopen=FakeUrlopen(FakeResp(200, b'{"mediaId": "m"}'))).upload_url(IDEA1, 1, "a", "b")
 
 
+# --- contract: the worker's requests against the REAL server code (CLAUDE.md lipsync gotcha #2) -------
+def _server_route(req):
+    parts = urlsplit(req["url"])
+    assert req["url"].startswith(BASE)
+    path = parts.path
+    return server_machine._match(req["method"], path, [unquote(p) for p in path.split("/") if p])
+
+
+@pytest.mark.parametrize("prompt", [
+    "slow dolly through a neon city at night",
+    JAPANESE,
+    "🎉🔥🌃 " * 120,
+    "x" * 2000,
+])
+def test_upload_url_body_passes_server_validation(prompt):
+    op = FakeUrlopen(FakeResp(200, json.dumps(GRANT).encode()))
+    ContentApi(BASE, TOKEN, urlopen=op).upload_url(IDEA1, 5000, f"sonovid-{IDEA1[:8]}.mp4",
+                                                    describe({"title": "City night", "sonovidPrompt": prompt}))
+    body = json.loads(op.requests[0]["body"])
+    norm, errors = server_media.validateUploadRequest(body, server_media.SOURCES_MACHINE)
+    assert errors is None, errors
+    assert norm["source"] == "sonovid" and norm["isAiGenerated"] is True and norm["kind"] == "video"
+    assert _server_route(op.requests[0]) == ("upload-url", {"ideaId": IDEA1})
+
+
+def test_old_300_char_cut_was_rejected_by_the_server():
+    """Regression for the review's blocker: a 300-char cut of a non-ASCII prompt is over 1,200 bytes encoded."""
+    body = {"contentType": "video/mp4", "size": 5000, "source": "sonovid", "isAiGenerated": True,
+            "description": ("sonovid.ai clip: " + JAPANESE)[:300]}
+    _, errors = server_media.validateUploadRequest(body, server_media.SOURCES_MACHINE)
+    assert errors and "encoded" in errors[0]
+
+
+def test_client_paths_match_server_routes():
+    op = FakeUrlopen(FakeResp(200, b'{"requests": []}'), FakeResp(200, b'{"requests": []}'),
+                     FakeResp(200, b'{"generationQueued": true}'))
+    api = ContentApi(BASE, TOKEN, urlopen=op)
+    api.list_sonovid_requests()
+    api.list_sonovid_requests("acc-1")
+    api.confirm(IDEA1, MEDIA1)
+    assert [_server_route(r) for r in op.requests] == [
+        ("sonovid", {}), ("sonovid", {}), ("confirm", {"ideaId": IDEA1, "mediaId": MEDIA1})]
+    assert urlsplit(op.requests[1]["url"]).query == "accountId=acc-1"
+
+
 # --- fakes for worker / CLI ------------------------------------------------------
 class FakeApi:
     def __init__(self, requests=None, list_error=None):
@@ -176,6 +221,7 @@ class FakeApi:
             {"ideaId": IDEA1, "sonovidPrompt": "neon city skyline at night", "title": "City"}]
         self.list_error = list_error
         self.calls = []
+        self.upload_url_errors = []
         self.confirm_errors = []
         self.n = 0
 
@@ -186,8 +232,10 @@ class FakeApi:
         return self.requests
 
     def upload_url(self, idea, size, filename, description):
-        self.n += 1
         self.calls.append(("upload_url", idea, size, filename, description))
+        if self.upload_url_errors:
+            raise self.upload_url_errors.pop(0)
+        self.n += 1
         return {"mediaId": f"m{self.n}", "maxBytes": 10 ** 9, "upload": {"url": "https://s3/", "fields": {}}}
 
     def upload_file(self, grant, path):
@@ -204,14 +252,19 @@ class FakeApi:
 
 
 class FakeSite:
-    def __init__(self, credits=500, crash_after_click=False, render_errors=(), session_error=None,
-                 missing=(), download_bytes=MP4):
+    """Same methods as browser.SonovidSite. `renders`: wait_for_render outcomes (tuples or exceptions)."""
+
+    def __init__(self, credits=500, crash_after_click=False, renders=(), session_error=None, missing=(),
+                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False):
         self.credits = credits
         self.crash_after_click = crash_after_click
-        self.render_errors = list(render_errors)
+        self.renders = list(renders)
         self.session_error = session_error
         self.missing = list(missing)
-        self.download_bytes = download_bytes
+        self.downloads = list(downloads)
+        self.existing = list(existing)
+        self.submit_ref = submit_ref
+        self.low_after_click = low_after_click
         self.calls = []
 
     def __enter__(self):
@@ -231,22 +284,31 @@ class FakeSite:
             raise self.credits
         return self.credits
 
+    def matching_creations(self, prompt):
+        self.calls.append(("matching", prompt))
+        return list(self.existing)
+
     def submit(self, prompt, before_click=None):
         self.calls.append(("submit", prompt))
         before_click()
         if self.crash_after_click:
             raise RuntimeError("process killed right after clicking Generate")
-        return "https://sonovid.ai/creations/abc"
+        if self.low_after_click:
+            raise LowCreditsError("sonovid.ai says: Insufficient credits (after Generate)")
+        return self.submit_ref
 
-    def wait_for_render(self, prompt, render_ref, timeout):
-        self.calls.append(("wait", render_ref))
-        if self.render_errors:
-            raise self.render_errors.pop(0)
+    def wait_for_render(self, prompt, render_ref, timeout, exclude_refs=()):
+        self.calls.append(("wait", prompt, render_ref, tuple(exclude_refs)))
+        r = self.renders.pop(0) if self.renders else (READY, render_ref or NEW_REF)
+        if isinstance(r, Exception):
+            raise r
+        return r
 
     def download(self, dest):
         self.calls.append(("download",))
+        data = self.downloads.pop(0) if len(self.downloads) > 1 else self.downloads[0]
         Path(dest).parent.mkdir(parents=True, exist_ok=True)
-        Path(dest).write_bytes(self.download_bytes)
+        Path(dest).write_bytes(data)
         return dest
 
     def missing_selectors(self):
@@ -269,36 +331,59 @@ def _worker(tmp_path, api, site, **kw):
                   validate=lambda p: video.validate_mp4(p, use_ffprobe=False))
 
 
+def _job(tmp_path, idea=IDEA1):
+    return L.Ledger(tmp_path).get(idea)
+
+
+def _next_run_does_not_submit(tmp_path, **site_kw):
+    site = FakeSite(**site_kw)
+    try:
+        _worker(tmp_path, FakeApi(), site).run()
+    except (JobError, SelectorError):
+        pass
+    assert "submit" not in site.names()
+    return site
+
+
 # --- ledger / job loop -------------------------------------------------------------
 def test_happy_path_attaches_and_cleans_up(tmp_path):
     api, site = FakeApi(), FakeSite()
     assert _worker(tmp_path, api, site).run() == 0
-    assert site.names() == ["session", "credits", "submit", "wait", "download"]
+    assert site.names() == ["session", "credits", "matching", "submit", "wait", "download"]
     assert api.names() == ["list", "upload_url", "upload_file", "confirm"]
     assert api.calls[2] == ("upload_file", "m1", True)
-    job = L.Ledger(tmp_path).get(IDEA1)
-    assert job["status"] == L.ATTACHED and job["attempts"] == 1 and job["renderRef"].endswith("/creations/abc")
+    job = _job(tmp_path)
+    assert job["status"] == L.ATTACHED and job["attempts"] == 1 and job["renderRef"] == NEW_REF
     assert not (tmp_path / "downloads" / f"{IDEA1}.mp4").exists()
 
 
 def test_crash_after_click_resumes_without_second_submit(tmp_path):
-    site = FakeSite(crash_after_click=True)
     with pytest.raises(RuntimeError):
-        _worker(tmp_path, FakeApi(), site).run()
-    assert L.Ledger(tmp_path).get(IDEA1)["status"] == L.SUBMITTED
-    api2, site2 = FakeApi(), FakeSite()
-    assert _worker(tmp_path, api2, site2).run() == 0
-    assert "submit" not in site2.names()
+        _worker(tmp_path, FakeApi(), FakeSite(crash_after_click=True)).run()
+    assert _job(tmp_path)["status"] == L.SUBMITTED
+    site2 = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site2).run() == 0
     assert site2.names() == ["session", "credits", "wait", "download"]
-    assert L.Ledger(tmp_path).get(IDEA1)["attempts"] == 1
+    assert _job(tmp_path)["attempts"] == 1
+
+
+def test_preexisting_matches_are_excluded_and_saved_prompt_is_used(tmp_path):
+    old = "https://sonovid.ai/creations/old"
+    with pytest.raises(RuntimeError):
+        _worker(tmp_path, FakeApi(), FakeSite(crash_after_click=True, existing=[old])).run()
+    assert _job(tmp_path)["excludeRefs"] == [old]
+    # the pack's prompt changed meanwhile: the render is still looked up by the prompt we submitted
+    site2 = FakeSite()
+    api2 = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "a different prompt", "title": "City"}])
+    assert _worker(tmp_path, api2, site2).run() == 0
+    assert site2.calls[2] == ("wait", "neon city skyline at night", None, (old,))
 
 
 def test_resume_reuses_downloaded_file(tmp_path):
-    led = L.Ledger(tmp_path)
     f = tmp_path / "downloads" / f"{IDEA1}.mp4"
     f.parent.mkdir()
     f.write_bytes(MP4)
-    led.update(IDEA1, L.DOWNLOADED, attempts=1, file=str(f))
+    L.Ledger(tmp_path).update(IDEA1, L.DOWNLOADED, attempts=1, file=str(f), prompt="p")
     api, site = FakeApi(), FakeSite()
     assert _worker(tmp_path, api, site).run() == 0
     assert site.names() == ["session", "credits"]
@@ -306,7 +391,7 @@ def test_resume_reuses_downloaded_file(tmp_path):
 
 
 def test_resume_downloaded_but_file_missing_downloads_again(tmp_path):
-    L.Ledger(tmp_path).update(IDEA1, L.DOWNLOADED, attempts=1, file=str(tmp_path / "gone.mp4"))
+    L.Ledger(tmp_path).update(IDEA1, L.DOWNLOADED, attempts=1, file=str(tmp_path / "gone.mp4"), prompt="p")
     site = FakeSite()
     assert _worker(tmp_path, FakeApi(), site).run() == 0
     assert site.names() == ["session", "credits", "wait", "download"]
@@ -315,7 +400,7 @@ def test_resume_downloaded_but_file_missing_downloads_again(tmp_path):
 def test_resume_uploaded_confirms_and_reuploads_on_upload_not_found(tmp_path):
     f = tmp_path / "c.mp4"
     f.write_bytes(MP4)
-    L.Ledger(tmp_path).update(IDEA1, L.UPLOADED, attempts=1, file=str(f), mediaId="m-old")
+    L.Ledger(tmp_path).update(IDEA1, L.UPLOADED, attempts=1, file=str(f), mediaId="m-old", prompt="p")
     api = FakeApi()
     api.confirm_errors = [ApiError("HTTP 400: upload not found", status=400)]
     assert _worker(tmp_path, api, FakeSite()).run() == 0
@@ -323,66 +408,132 @@ def test_resume_uploaded_confirms_and_reuploads_on_upload_not_found(tmp_path):
     assert api.calls[1][2] == "m-old" and api.calls[4][2] == "m1"
 
 
-def test_attempt_cap_skips_without_submitting(tmp_path):
-    L.Ledger(tmp_path).update(IDEA1, L.FAILED, attempts=2, lastError="boom")
-    site = FakeSite()
-    assert _worker(tmp_path, FakeApi(), site).run() == 0
-    assert site.calls == []  # browser never opened
-
-
-def test_failed_with_attempts_left_resubmits(tmp_path):
-    L.Ledger(tmp_path).update(IDEA1, L.FAILED, attempts=1)
-    site = FakeSite()
-    assert _worker(tmp_path, FakeApi(), site).run() == 0
-    assert "submit" in site.names() and L.Ledger(tmp_path).get(IDEA1)["attempts"] == 2
-
-
-def test_render_timeout_keeps_waiting_then_gives_up(tmp_path):
-    for i in range(3):
-        site = FakeSite(render_errors=[JobError("not ready", keep_waiting=True)])
-        assert _worker(tmp_path, FakeApi(), site).run() == 8
-        job = L.Ledger(tmp_path).get(IDEA1)
-        assert job["renderWaits"] == i + 1 and job["attempts"] == 1
-        assert site.names().count("submit") == (1 if i == 0 else 0)
-    assert job["status"] == L.FAILED
-    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SUBMIT  # one attempt left
-
-
-def test_render_failure_marks_failed(tmp_path):
-    assert _worker(tmp_path, FakeApi(), FakeSite(render_errors=[JobError("render failed")])).run() == 8
-    assert L.Ledger(tmp_path).get(IDEA1)["status"] == L.FAILED
-
-
-def test_bad_download_is_rejected(tmp_path):
-    site = FakeSite(download_bytes=b"<html>not a video</html>" * 100)
+# Blocker 1: nothing after a paid render may lead to a second submission.
+@pytest.mark.parametrize("where,status", [("upload_url", 400), ("upload_url", 404), ("upload_url", 413),
+                                          ("confirm", 404)])
+def test_api_rejection_after_render_flags_and_never_resubmits(tmp_path, where, status):
     api = FakeApi()
-    assert _worker(tmp_path, api, site).run() == 8
-    assert "upload_url" not in api.names()
-    assert L.Ledger(tmp_path).get(IDEA1)["status"] == L.FAILED
+    getattr(api, f"{where}_errors").append(ApiError(f"HTTP {status}: rejected", status=status))
+    with pytest.raises(JobError):
+        _worker(tmp_path, api, FakeSite()).run()
+    job = _job(tmp_path)
+    assert job["needsAttention"] and job["status"] in (L.DOWNLOADED, L.UPLOADED) and job["attempts"] == 1
+    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
+    assert _next_run_does_not_submit(tmp_path).calls == []  # skipped: browser never opened
 
 
-def test_api_404_on_one_job_continues(tmp_path):
+def test_api_409_skips_job_keeps_step_and_retries_next_run(tmp_path):
     api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
-    api.confirm_errors = [ApiError("HTTP 404: not found", status=404)]
-    assert _worker(tmp_path, api, FakeSite()).run() == 8
+    api.upload_url_errors = [ApiError("HTTP 409: conflict", status=409)]
+    with pytest.raises(JobError):
+        _worker(tmp_path, api, FakeSite()).run()
     led = L.Ledger(tmp_path)
-    assert led.get(IDEA1)["status"] == L.FAILED and led.get(IDEA2)["status"] == L.ATTACHED
+    assert led.get(IDEA2)["status"] == L.ATTACHED  # the run carried on
+    assert led.get(IDEA1)["status"] == L.DOWNLOADED and not led.get(IDEA1).get("needsAttention")
+    api2, site2 = FakeApi(), FakeSite()
+    assert _worker(tmp_path, api2, site2).run() == 0
+    assert "submit" not in site2.names() and _job(tmp_path)["status"] == L.ATTACHED
+
+
+def test_bad_download_goes_back_to_rendered_then_flags_never_resubmits(tmp_path):
+    bad = b"<html>not a video</html>" * 100
+    api = FakeApi()
+    with pytest.raises(JobError):
+        _worker(tmp_path, api, FakeSite(downloads=[bad])).run()
+    job = _job(tmp_path)
+    assert job["status"] == L.RENDERED and job["downloadAttempts"] == 1 and "upload_url" not in api.names()
+    assert not (tmp_path / "downloads" / f"{IDEA1}.mp4").exists()
+    for n in (2, 3):
+        site = _next_run_does_not_submit(tmp_path, downloads=[bad])
+        assert "download" in site.names() and _job(tmp_path)["downloadAttempts"] == n
+    assert _job(tmp_path)["needsAttention"]
+    assert _next_run_does_not_submit(tmp_path).calls == []
+
+
+def test_bad_download_then_good_download_attaches(tmp_path):
+    with pytest.raises(JobError):
+        _worker(tmp_path, FakeApi(), FakeSite(downloads=[b"x" * 5000])).run()
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert "submit" not in site.names() and _job(tmp_path)["status"] == L.ATTACHED
+
+
+def test_render_not_found_is_info_then_exit_6_never_resubmits(tmp_path):
+    with pytest.raises(RuntimeError):
+        _worker(tmp_path, FakeApi(), FakeSite(crash_after_click=True, submit_ref=None)).run()
+    for n in (1, 2):
+        site = FakeSite(renders=[(NOT_FOUND, None)])
+        assert _worker(tmp_path, FakeApi(), site).run() == 0
+        assert "submit" not in site.names() and _job(tmp_path)["renderMisses"] == n
+    with pytest.raises(SelectorError):
+        _worker(tmp_path, FakeApi(), FakeSite(renders=[(NOT_FOUND, None)])).run()
+    assert _job(tmp_path)["status"] == L.SUBMITTED and _job(tmp_path)["attempts"] == 1
+    _next_run_does_not_submit(tmp_path, renders=[(NOT_FOUND, None)])
+
+
+def test_still_rendering_is_exit_0_then_flags_never_resubmits(tmp_path):
+    for n in (1, 2):
+        site = FakeSite(renders=[(RENDERING, NEW_REF)])
+        assert _worker(tmp_path, FakeApi(), site).run() == 0
+        assert site.names().count("submit") == (1 if n == 1 else 0)
+        assert _job(tmp_path)["renderWaits"] == n and _job(tmp_path)["status"] == L.SUBMITTED
+    with pytest.raises(JobError):
+        _worker(tmp_path, FakeApi(), FakeSite(renders=[(RENDERING, NEW_REF)])).run()
+    assert _job(tmp_path)["needsAttention"] and _job(tmp_path)["attempts"] == 1
+    assert _next_run_does_not_submit(tmp_path).calls == []
+
+
+def test_render_failed_on_our_creation_is_the_only_resubmit(tmp_path):
+    with pytest.raises(JobError):
+        _worker(tmp_path, FakeApi(), FakeSite(renders=[RenderFailed("sonovid.ai reported the render failed")])).run()
+    assert _job(tmp_path)["status"] == L.FAILED
+    site = FakeSite(existing=[NEW_REF])
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert site.names().count("submit") == 1 and _job(tmp_path)["attempts"] == 2
+    assert NEW_REF in _job(tmp_path)["excludeRefs"]  # our failed render can never be picked up again
+
+
+def test_attempt_cap_skips_and_deletes_leftover_file(tmp_path):
+    f = tmp_path / "left.mp4"
+    f.write_bytes(MP4)
+    L.Ledger(tmp_path).update(IDEA1, L.FAILED, attempts=2, lastError="boom", file=str(f))
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert site.calls == [] and not f.exists()
+
+
+def test_insufficient_credits_after_click_rolls_back_submitted(tmp_path):
+    with pytest.raises(LowCreditsError):
+        _worker(tmp_path, FakeApi(), FakeSite(low_after_click=True)).run()
+    assert _job(tmp_path) is None  # back to "never submitted"
+    L.Ledger(tmp_path).update(IDEA1, L.FAILED, attempts=1)
+    with pytest.raises(LowCreditsError):
+        _worker(tmp_path, FakeApi(), FakeSite(low_after_click=True)).run()
+    assert _job(tmp_path)["status"] == L.FAILED and _job(tmp_path)["attempts"] == 1
 
 
 def test_max_jobs_and_in_flight_first(tmp_path):
-    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1)
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two")
     api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
     site = FakeSite()
     assert _worker(tmp_path, api, site).run(max_jobs=1) == 0
     assert "submit" not in site.names()  # the in-flight IDEA2 went first; IDEA1 waits for next run
-    assert L.Ledger(tmp_path).get(IDEA1) is None
+    assert _job(tmp_path) is None
 
 
-def test_dry_run_submits_and_uploads_nothing(tmp_path):
-    api, site = FakeApi(), FakeSite()
+def test_dry_run_is_read_only(tmp_path):
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two")
+    f = tmp_path / "left.mp4"
+    f.write_bytes(MP4)
+    L.Ledger(tmp_path).update("exhausted", L.FAILED, attempts=9, file=str(f))
+    before = (tmp_path / "ledger.json").read_bytes()
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"},
+                            {"ideaId": "exhausted", "sonovidPrompt": "p"}])
+    site = FakeSite()
     assert _worker(tmp_path, api, site).run(dry_run=True) == 0
-    assert "submit" not in site.names() and api.names() == ["list"]
-    assert L.Ledger(tmp_path).get(IDEA1) is None
+    assert site.names() == ["session", "credits", "credits"]  # no matching/submit/wait/download
+    assert api.names() == ["list"]
+    assert (tmp_path / "ledger.json").read_bytes() == before and f.exists()
 
 
 def test_nothing_to_do_never_opens_browser(tmp_path):
@@ -391,16 +542,27 @@ def test_nothing_to_do_never_opens_browser(tmp_path):
     assert site.calls == []
 
 
-def test_prompt_too_long_fails_without_submit(tmp_path):
+def test_prompt_too_long_flags_without_submit(tmp_path):
     site = FakeSite()
-    assert _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "x" * 2001}]), site).run() == 8
-    assert "submit" not in site.names()
-    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_EXHAUSTED
+    with pytest.raises(JobError):
+        _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "x" * 2001}]), site).run()
+    assert "submit" not in site.names() and "matching" not in site.names()
+    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
 
 
-def test_ledger_file_is_private(tmp_path):
-    L.Ledger(tmp_path).update(IDEA1, L.SUBMITTED)
+def test_ledger_file_is_private_and_writes_leave_no_temp_files(tmp_path):
+    led = L.Ledger(tmp_path)
+    for i in range(3):
+        led.update(IDEA1, L.SUBMITTED, n=i)
     assert stat.S_IMODE(os.stat(tmp_path / "ledger.json").st_mode) == 0o600
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ledger.json"]
+
+
+def test_write_private_cleans_up_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        write_private(tmp_path / "x.json", b"{}")
+    assert list(tmp_path.iterdir()) == []
 
 
 # --- credits -----------------------------------------------------------------------
@@ -416,11 +578,11 @@ def test_low_credits_stops_before_submit(tmp_path):
     site = FakeSite(credits=20)
     with pytest.raises(LowCreditsError):
         _worker(tmp_path, FakeApi(), site).run()
-    assert "submit" not in site.names() and L.Ledger(tmp_path).get(IDEA1) is None
+    assert "submit" not in site.names() and _job(tmp_path) is None
 
 
 def test_low_credits_still_finishes_in_flight_job(tmp_path):
-    L.Ledger(tmp_path).update(IDEA1, L.SUBMITTED, attempts=1)
+    L.Ledger(tmp_path).update(IDEA1, L.SUBMITTED, attempts=1, prompt="p")
     assert _worker(tmp_path, FakeApi(), FakeSite(credits=0)).run() == 0
 
 
@@ -431,8 +593,9 @@ def test_unreadable_credits_stops(tmp_path):
     assert "submit" not in site.names()
 
 
-@pytest.mark.parametrize("text,value", [("1,250 credits", 1250), ("Credits: 40", 40), ("7 credit", 7), ("none", None)])
-def test_parse_credits(text, value):
+@pytest.mark.parametrize("text,value", [("1,250 credits", 1250), ("7 credit", 7), ("Credits: 40", None),
+                                        ("Plan renews on 2027-01-01", None), ("none", None)])
+def test_parse_credits_needs_the_credits_shape(text, value):
     assert parse_credits(text) == value
 
 
@@ -522,6 +685,13 @@ def test_redactor_masks_token_password_and_bearer():
     assert PASSWORD not in out and TOKEN not in out and "abc.def" not in out and "hunter22" not in out
 
 
+def test_redactor_masks_short_password_when_asked():
+    r = Redactor()
+    r.add("q7", min_len=1)
+    r.add("ab")  # default min_len: short tokens are not masked
+    assert r("pw q7 ok ab") == "pw *** ok ab"
+
+
 def test_logging_redacts_exceptions():
     stream = io.StringIO()
     log = setup_logging(stream=stream, redactor=Redactor([PASSWORD]))
@@ -541,9 +711,10 @@ def test_parse_login():
         assert PASSWORD not in str(e.value)
 
 
-def test_describe_fits_media_limit():
+def test_describe_fits_media_limits():
     d = describe({"title": "T", "sonovidPrompt": "word " * 200})
     assert len(d) <= 300 and d.startswith('sonovid.ai clip for "T"')
+    assert describe({"sonovidPrompt": "short"}) == "sonovid.ai clip: short"
 
 
 def test_validate_mp4(tmp_path):
@@ -573,21 +744,21 @@ def _run(argv, env, api=None, site=None):
     return code, stream.getvalue()
 
 
-def _patch_pacing(monkeypatch):
+@pytest.fixture
+def fast(monkeypatch):
     orig = config.load
 
-    def fast(*a, **kw):
+    def load(*a, **kw):
         cfg = orig(*a, **kw)
         cfg.action_delay = cfg.job_delay = (0, 0)
         return cfg
-    monkeypatch.setattr(config, "load", fast)
+    monkeypatch.setattr(config, "load", load)
 
 
-def test_cli_run_ok(env, monkeypatch):
-    _patch_pacing(monkeypatch)
+def test_cli_run_ok(env, fast):
     api = FakeApi()
     code, out = _run(["run", "--once"], env, api=api)
-    assert code == 0 and "confirm" in api.names() and TOKEN not in out
+    assert code == 0 and "confirm" in api.names() and TOKEN not in out and "ERROR" not in out
 
 
 @pytest.mark.parametrize("drop,extra,argv", [
@@ -602,29 +773,41 @@ def test_cli_config_errors_exit_2(env, drop, extra, argv):
     env = {k: v for k, v in env.items() if k != drop}
     env.update(extra)
     code, out = _run(argv, env)
-    assert code == 2 and "ERROR" in out and PASSWORD not in out and TOKEN not in out
-    assert out.count("ERROR") == 1
+    assert code == 2 and out.count("ERROR") == 1 and PASSWORD not in out and TOKEN not in out
 
 
 def test_cli_login_without_credentials_exit_2(env):
     assert _run(["login"], env)[0] == 2
 
 
-@pytest.mark.parametrize("site,api,code", [
-    (FakeSite(session_error=ChallengeError("turnstile")), None, 4),
-    (FakeSite(session_error=AuthError("expired")), None, 3),
-    (FakeSite(credits=1), None, 5),
-    (FakeSite(credits=SelectorError("credit balance unreadable")), None, 6),
-    (None, FakeApi(list_error=ApiError("HTTP 401: revoked " + TOKEN, status=401)), 7),
-    (FakeSite(render_errors=[JobError("render failed")]), None, 8),
-    (FakeSite(crash_after_click=True), None, 1),
+@pytest.mark.parametrize("site,api,extra_env,code", [
+    (FakeSite(session_error=ChallengeError("turnstile")), None, {}, 4),
+    (FakeSite(session_error=AuthError("expired")), None, {}, 3),
+    (FakeSite(credits=1), None, {}, 5),
+    (FakeSite(credits=SelectorError("credit balance unreadable")), None, {}, 6),
+    (None, FakeApi(list_error=ApiError("HTTP 401: revoked " + TOKEN, status=401)), {}, 7),
+    (FakeSite(renders=[RenderFailed("render failed")]), None, {}, 8),
+    (FakeSite(renders=[(RENDERING, NEW_REF)]), None, {}, 0),
+    (FakeSite(renders=[(NOT_FOUND, None)]), None, {"SONOVID_MAX_RENDER_WAITS": "1"}, 6),
+    (FakeSite(crash_after_click=True), None, {}, 1),
 ])
-def test_cli_exit_codes(env, monkeypatch, site, api, code):
-    _patch_pacing(monkeypatch)
-    rc, out = _run(["run"], env, api=api, site=site)
+def test_cli_exit_codes_and_one_error_line(env, fast, site, api, extra_env, code):
+    rc, out = _run(["run"], {**env, **extra_env}, api=api, site=site)
     assert rc == code
-    assert out.count("ERROR") == (1 if code not in (0, 8) else 0)
+    assert out.count("ERROR") == (0 if code == 0 else 1), out
     assert TOKEN not in out
+
+
+def test_cli_still_rendering_logs_info(env, fast):
+    rc, out = _run(["run"], env, site=FakeSite(renders=[(RENDERING, NEW_REF)]))
+    assert rc == 0 and "INFO" in out and "still rendering" in out
+
+
+def test_cli_password_of_any_length_is_redacted(env, fast):
+    short = "Zq9"
+    env = {**env, "SONOVID_LOGIN": json.dumps({"email": "o@example.com", "password": short})}
+    rc, out = _run(["run"], env, site=FakeSite(session_error=AuthError(f"bad password {short}")))
+    assert rc == 3 and short not in out
 
 
 def test_cli_healthcheck(env):
@@ -635,12 +818,13 @@ def test_cli_healthcheck(env):
     assert _run(["healthcheck"], env, site=FakeSite(credits=3))[0] == 5
 
 
-def test_cli_overlapping_run_exits_0(env, tmp_path):
+@pytest.mark.parametrize("argv", [["run"], ["healthcheck"]])
+def test_cli_overlapping_run_exits_0(env, tmp_path, argv):
     lock = RunLock(tmp_path)
     assert lock.acquire()
     try:
         site = FakeSite()
-        assert _run(["run"], env, site=site)[0] == 0
+        assert _run(argv, env, site=site)[0] == 0
         assert site.calls == []
     finally:
         lock.release()

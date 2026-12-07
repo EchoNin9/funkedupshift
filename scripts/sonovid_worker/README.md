@@ -97,7 +97,7 @@ lines and tracebacks are redacted).
 
 ```bash
 python -m scripts.sonovid_worker healthcheck      # token + list, session, credits, selectors; changes nothing
-python -m scripts.sonovid_worker run --dry-run    # everything except submitting prompts and uploading
+python -m scripts.sonovid_worker run --dry-run    # read-only: lists jobs, checks session + credits, logs each next step
 python -m scripts.sonovid_worker run --once       # one real job
 python -m scripts.sonovid_worker run              # up to SONOVID_MAX_JOBS jobs
 ```
@@ -106,11 +106,11 @@ Add `--headed` to watch the browser and `-v` for debug logs.
 
 ## Schedule (every 30 min, never overlapping)
 
-cron (`crontab -e`). `flock -n` skips a run while the previous one is
-still going; the worker also holds its own lock in the state dir.
+cron (`crontab -e`). `flock -n -E 0` skips a run while the previous one is
+still going, and exits 0 so the skip is not reported as a failure; the worker also holds its own lock in the state dir.
 
 ```cron
-*/30 * * * * cd /path/to/funkedupshift && . $HOME/.config/funkedupshift/sonovid.env && flock -n /tmp/sonovid-worker.lock $HOME/.venvs/sonovid/bin/python -m scripts.sonovid_worker run >> $HOME/.config/funkedupshift/sonovid/worker.log 2>&1 || /path/to/notify-owner "sonovid worker exit $?"
+*/30 * * * * cd /path/to/funkedupshift && . $HOME/.config/funkedupshift/sonovid.env && flock -n -E 0 /tmp/sonovid-worker.lock $HOME/.venvs/sonovid/bin/python -m scripts.sonovid_worker run >> $HOME/.config/funkedupshift/sonovid/worker.log 2>&1 || /path/to/notify-owner "sonovid worker exit $?"
 ```
 
 `sonovid.env` (mode 0600) exports the variables above. Or use a systemd
@@ -122,7 +122,7 @@ user timer:
 Type=oneshot
 WorkingDirectory=/path/to/funkedupshift
 EnvironmentFile=%h/.config/funkedupshift/sonovid.env
-ExecStart=/usr/bin/flock -n /tmp/sonovid-worker.lock %h/.venvs/sonovid/bin/python -m scripts.sonovid_worker run
+ExecStart=/usr/bin/flock -n -E 0 /tmp/sonovid-worker.lock %h/.venvs/sonovid/bin/python -m scripts.sonovid_worker run
 
 # ~/.config/systemd/user/sonovid-worker.timer
 [Timer]
@@ -143,15 +143,15 @@ Every failure also logs exactly one `ERROR sonovid-worker: … [exit N name]` li
 
 | Code | Name | Meaning | What to do |
 |---|---|---|---|
-| 0 | ok | done, nothing to do, or another run is active | nothing |
+| 0 | ok | done, nothing to do, another run is active, or a render is still in progress (INFO line; checked again next run) | nothing |
 | 1 | unexpected | bug / crash | rerun with `-v`, report the log |
 | 2 | config | missing or bad env/flags, Playwright not installed, session file can't be decrypted | fix the env; for a decrypt error delete `session.enc` and `login` again |
-| 3 | auth | sonovid.ai login failed or the session expired (no `SONOVID_LOGIN`) | `login --interactive` |
+| 3 | auth | sonovid.ai login failed, the session expired (no `SONOVID_LOGIN`), or a login wall appeared mid-run (screenshot saved) | `login --interactive` |
 | 4 | challenge | CAPTCHA / "verify you are human" / Cloudflare check / HTTP 403 or 429 | see below |
-| 5 | low-credits | balance below `SONOVID_CREDIT_FLOOR` (or "Insufficient credits"); nothing submitted | top up sonovid.ai |
-| 6 | ui-changed | a selector didn't match, or the credit balance is unreadable | see below |
-| 7 | api | Content API / S3 error (401 bad or revoked token, 403 missing scope or owner lost Content access, 5xx, network) | fix the token / scopes; retry later |
-| 8 | job-failed | a render failed or timed out, or the download wasn't a valid MP4; other jobs in the run may have succeeded | check `ledger.json` (`lastError`) |
+| 5 | low-credits | balance below `SONOVID_CREDIT_FLOOR`, or "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai |
+| 6 | ui-changed | a selector didn't match, the credit balance is unreadable, our creation isn't found on `/creations` after `SONOVID_MAX_RENDER_WAITS` runs, or more than one new creation matches the prompt | see below; nothing is resubmitted |
+| 7 | api | Content API error (401 bad or revoked token, 403 missing scope or owner lost Content access, 5xx, network) or S3 refused the upload (403: presigned URL expired / policy mismatch) | fix the token / scopes; retry later |
+| 8 | job-failed | at least one job failed or now needs manual action (sonovid.ai failed the render; bad download; API rejected the clip; render stuck). One ERROR line lists them; other jobs in the run may have succeeded | check `ledger.json` (`lastError`, `needsAttention`); see "Needs attention" |
 
 ### On a challenge (exit 4)
 
@@ -179,23 +179,56 @@ the first unattended run.
 ## Idempotency (no double spending)
 
 `ledger.json` in the state dir tracks each idea:
-`submitted → rendered → downloaded → uploaded → attached` (or `failed`).
-"submitted" is written **immediately before** Generate is clicked, so after
-a crash the next run looks for the existing render (by its URL, else by
-prompt text on `/creations`) instead of submitting again. A downloaded file
-is reused, and a confirm that says "upload not found" re-uploads once.
-`SONOVID_MAX_ATTEMPTS` caps submissions per idea. To force a retry of an
-idea, delete its entry from `ledger.json`.
+`submitted → rendered → downloaded → uploaded → attached`.
+
+- **Credits are spent only by a submission**, and an idea is submitted only
+  when it is new, or when sonovid.ai itself showed **"failed" on our
+  creation** (ledger status `failed`). `SONOVID_MAX_ATTEMPTS` caps
+  submissions per idea.
+- "submitted" is written **immediately before** Generate is clicked. After a
+  crash, the next run looks for the existing render instead of submitting
+  again. If sonovid.ai answers "Insufficient credits" after the click, the
+  entry is rolled back (nothing was rendered).
+- **Finding our render:** by the creation URL saved after Generate, else on
+  `/creations` by the **full** prompt (the one saved in the ledger, ignoring
+  whitespace and case). Creations that already matched before Generate was
+  clicked are ignored. If more than one new creation matches, the worker
+  stops with exit 6 instead of guessing.
+- Everything that goes wrong **after** a paid render keeps the job at its
+  step and never submits again:
+  - still rendering → INFO, exit 0, checked next run; after
+    `SONOVID_MAX_RENDER_WAITS` runs it is flagged *needs attention*;
+  - not found on `/creations` → INFO, exit 0; after
+    `SONOVID_MAX_RENDER_WAITS` runs, exit 6 every run until fixed;
+  - download not a valid MP4 → back to `rendered`, downloaded again next
+    run; after 3 bad downloads it is flagged *needs attention*;
+  - API rejects the clip (400 / 404 / 413) → flagged *needs attention*,
+    the file is kept; 409 or a network error → retried next run;
+  - confirm says "upload not found" → uploaded again once.
+
+### Needs attention
+
+A flagged idea is skipped (with a WARNING) until you act. The run that
+flagged it exits 8. Look at `needsAttention` / `lastError` in `ledger.json`:
+
+- **Fix and retry the same step** (no new credits): fix the cause, then
+  delete the `needsAttention` key from that idea's entry. The next run
+  carries on from its `status`.
+- **The clip is fine but the API rejected it:** upload
+  `downloads/<ideaId>.mp4` by hand in the app, then delete the entry.
+- **Start over with a new paid render:** delete the idea's whole entry.
 
 ## Files in the state dir
 
 `session.enc` (encrypted session), `state.key` (if no env key),
-`ledger.json`, `downloads/` (deleted after attach), `screenshots/`,
+`ledger.json`, `downloads/` (deleted after attach or when an idea runs out of attempts; kept for a rejected clip), `screenshots/`,
 `worker.lock`. All are 0600 in a 0700 dir. Nothing is written inside the
 repo. If you point `SONOVID_STATE_DIR` into the checkout, use
 `.sonovid-state/` (git-ignored).
 
 ## Tests
 
-`src/lambda/tests/test_sonovid_worker.py` (run by PR Check). No network,
-browser or Playwright needed.
+`src/lambda/tests/test_sonovid_worker.py` (API client incl. contract tests
+against the real `content/media.py` + `content/machine.py`, ledger, worker,
+CLI) and `test_sonovid_worker_browser.py` (the browser driver against a
+fake page). Both run in PR Check. No network, browser or Playwright needed.

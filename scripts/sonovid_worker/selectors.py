@@ -14,7 +14,8 @@ Everything marked `# UNVERIFIED` must be checked with the real login
 Selectors use Playwright syntax; a comma-separated list matches any branch.
 """
 
-BASE_URL = "https://sonovid.ai"
+HOST = "sonovid.ai"
+BASE_URL = "https://" + HOST
 HOME_URL = BASE_URL + "/"
 DASHBOARD_URL = BASE_URL + "/dashboard"   # verified: public nav link + CTA target
 CREATIONS_URL = BASE_URL + "/creations"   # verified: public nav link ("revisit previous generations")
@@ -52,10 +53,18 @@ RENDER_IN_PROGRESS = ':text("Generating...")'  # UNVERIFIED (string verified)
 RENDER_FAILED = ':text-matches("generation failed|failed to generate", "i")'  # UNVERIFIED
 DOWNLOAD_BUTTON = 'a:has-text("Download Video"), button:has-text("Download Video"), a[download][href*=".mp4"]'  # UNVERIFIED (string verified)
 
-# Finding an existing render after a crash: the creations list, matched by prompt text.
-CREATION_ITEM = '[data-creation-id], a[href^="/creations/"], [data-testid="creation-card"]'  # UNVERIFIED
+# Our creation. After Generate the worker saves the creation URL if the app
+# navigates to one; otherwise it finds the creation on /creations by the FULL
+# prompt (normalised whitespace/case), ignoring creations that already matched
+# before it clicked Generate. Zero matches = not found yet; more than one =
+# ambiguous -> exit 6 (never guess, never resubmit).
+CREATION_PATH_PREFIX = "/creations/"  # UNVERIFIED: assumes each creation has its own /creations/<id> page
+CREATION_ITEM = 'a[href^="/creations/"], [data-creation-id], [data-testid="creation-card"]'  # UNVERIFIED
 CREATION_ID_ATTR = "data-creation-id"  # UNVERIFIED
-PROMPT_MATCH_CHARS = 60  # leading prompt characters used to recognise our creation
+CREATIONS_SCAN_LIMIT = 30  # newest cards checked on /creations
+# Status and download checks are scoped to this element on our creation's page,
+# so another creation shown on the same page can't be mistaken for ours.
+CREATION_DETAIL_ROOT = "main"  # UNVERIFIED
 
 # --- challenge / bot-check markers (pure detection, see challenge.py) ------
 CHALLENGE_IFRAME_SRC = (

@@ -7,6 +7,7 @@ first use with mode 0600. Nothing here is written inside the repo.
 import fcntl
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from .errors import ConfigError, StateDecryptError
@@ -25,20 +26,19 @@ def ensure_dir(path):
 
 
 def write_private(path, data):
-    """Atomic write with mode 0600 (bytes)."""
+    """Atomic write with mode 0600 (bytes), via a unique temp file in the same dir."""
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        Path(tmp).unlink(missing_ok=True)
         raise
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
 
 
 class StateStore:

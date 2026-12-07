@@ -12,7 +12,7 @@ EXIT_CHALLENGE = 4     # CAPTCHA / bot check / 403 / 429 seen: stopped
 EXIT_LOW_CREDITS = 5   # credit balance below the floor: nothing submitted
 EXIT_UI_CHANGED = 6    # a selector did not match (UI changed, or credits unreadable)
 EXIT_API = 7           # Content machine API / S3 upload error
-EXIT_JOB_FAILED = 8    # a job failed (render failed/timed out, bad mp4); others may have succeeded
+EXIT_JOB_FAILED = 8    # a job failed or needs manual action; other jobs in the run may have succeeded
 
 EXIT_NAMES = {
     EXIT_OK: "ok",
@@ -68,11 +68,9 @@ class ApiError(WorkerError):
 
 
 class JobError(WorkerError):
-    """One job failed; the run carries on with the next job."""
+    """One job failed or needs manual action; the run carries on with the next job."""
     exit_code = EXIT_JOB_FAILED
 
-    def __init__(self, message, keep_waiting=False):
-        super().__init__(message)
-        # True: the render may still finish (timeout) -> stay "submitted" and
-        # look for it again next run instead of spending credits again.
-        self.keep_waiting = keep_waiting
+
+class RenderFailed(JobError):
+    """sonovid.ai itself reported that OUR render failed: the only case that allows a new submission."""
