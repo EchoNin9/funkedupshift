@@ -27,6 +27,8 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from botocore.exceptions import ClientError
+
 from content import media, models, secrets, slots, social_bridge, storage
 
 logger = logging.getLogger(__name__)
@@ -200,7 +202,8 @@ def approveDraft(draft, account, actor=APPROVED_BY_USER):
         "caption": "" if fmt == models.FORMAT_STORIES else models.composeCaption(
             draft.get("caption"), models.normalizeHashtags(draft.get("hashtags"))),
         "mediaKeys": list(draft["mediaKeys"]),
-        "isAiGenerated": bool(draft.get("isAiGenerated")),
+        # JIN-12 names the draft field after the Graph API parameter.
+        "isAiGenerated": bool(draft.get("is_ai_generated")),
     }
     try:
         resp = social_bridge.createContentPost(payload)
@@ -321,6 +324,8 @@ def regenerateDraft(draft):
     if not models.canRequeueIdea(idea.get("status")):
         raise PublishError("the idea is already being generated", 409)
 
+    ideaStatus = idea.get("status")
+
     now = _iso(_nowUtc())
     newDraft = dict(draft, regenerateRequestedAt=now, updatedAt=now)
     if status == models.STATUS_PENDING_APPROVAL:
@@ -328,12 +333,29 @@ def regenerateDraft(draft):
     if not _put(newDraft, status):
         raise PublishError("the draft changed meanwhile; reload and try again", 409)
 
+    # Back to `idea` AWAITING A SCRIPT: JIN-12's scriptwriter only picks up
+    # ideas in `idea` with no scriptPack, and submitting the new pack queues
+    # generation. The old pack is kept as previousScriptPack for reference.
     newIdea = dict(
         idea, status=models.STATUS_IDEA, requeuedAt=now, requeuedFromDraftId=draft["draftId"],
         regenerateCount=int(idea.get("regenerateCount") or 0) + 1, updatedAt=now,
     )
-    newIdea.pop("error", None)
-    storage.putItem(newIdea, mustExist=True)
+    if idea.get("scriptPack"):
+        newIdea["previousScriptPack"] = idea["scriptPack"]
+    for key in ("scriptPack", "scriptPackSubmittedAt", "scriptPackSubmittedBy", "awaitingSonovid",
+                "error", "failureReason"):
+        newIdea.pop(key, None)
+    try:
+        # Conditional on the status we read, so a generation that started
+        # meanwhile is never overwritten.
+        storage.putItem(newIdea, expectedStatus=ideaStatus)
+    except ClientError as e:
+        if not storage.isConditionFailed(e):
+            raise
+        raise PublishError(
+            "the idea changed meanwhile (e.g. it started generating) and was not re-queued; "
+            "reload and check the Ideas page", 409,
+        )
     return newDraft, newIdea
 
 
@@ -345,6 +367,42 @@ def cancelForAccountDelete(draft):
 
 
 # --- social -> content result callback ----------------------------------------------
+
+
+GENERATE_EVENT_SOURCE = "fus-content-generate"
+
+
+def isGenerateEvent(event):
+    """A direct IAM invoke from the generate worker (content/generate.py)
+    saying a draft just reached pending_approval on an autoPublish account.
+    Same trust model as isSocialEvent: no requestContext means it did not
+    come through API Gateway (infra/content_generate.tf grants the generate
+    role lambda:InvokeFunction on this function)."""
+    return (
+        isinstance(event, dict)
+        and not event.get("requestContext")
+        and event.get("source") == GENERATE_EVENT_SOURCE
+        and event.get("action") == "draftReady"
+    )
+
+
+def handleGenerateEvent(event):
+    """{"source":"fus-content-generate","action":"draftReady","ownerSub","draftId"}
+    -> onDraftReady(stored draft). The event carries ids only: the draft and
+    account are re-read here, so a replayed or forged event can do no more
+    than the owner's own autoPublish setting already allows. Never raises."""
+    owner = str(event.get("ownerSub") or "")
+    draftId = str(event.get("draftId") or "")
+    if not (_SUB_RE.fullmatch(owner) and _UUID_RE.fullmatch(draftId)):
+        logger.warning("content: malformed draftReady event ignored")
+        return {"ok": False, "error": "malformed event"}
+    draft = storage.getItem(owner, storage.draftSk(draftId))
+    if not draft or draft.get("entityType") != storage.ENTITY_DRAFT:
+        return {"ok": False, "error": "draft not found"}
+    out = onDraftReady(draft)
+    if "draft" in out:
+        out = dict(out, draft={"draftId": draftId, "status": out["draft"].get("status")})
+    return {"ok": True, **out}
 
 
 def isSocialEvent(event):

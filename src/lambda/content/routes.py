@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - mirrors lipsync/routes.py fallback
 from botocore.exceptions import ClientError
 
 from content import access, media, models, publishing, secrets, storage
+from content import idea_routes, machine  # JIN-12: ideas/media/generate/tokens + machine API
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -557,6 +558,10 @@ def updateDraft(event, ctx, draftId):
     errors = models.validateCaption(merged.get("caption"), tags)
     if errors:
         return _badRequest(errors)
+    # Store in generation's (JIN-12) form: "#tag" list + captionFull = the
+    # exact text that will be posted.
+    merged["hashtags"] = [f"#{t}" for t in tags]
+    merged["captionFull"] = models.composeCaption(merged.get("caption"), tags)
     merged["updatedAt"] = _now()
     try:
         storage.putItem(merged, expectedStatus=models.STATUS_PENDING_APPROVAL)
@@ -615,6 +620,13 @@ def route(event):
     path = event.get("rawPath", "") or event.get("requestContext", {}).get("http", {}).get("path", "")
     method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
 
+    # JIN-12: /content/machine/* is the machine-client API. Its gateway
+    # routes are authorization NONE; content/machine.py authenticates every
+    # call with a per-user API token (scope + Content gate re-check) and
+    # never looks at JWT claims.
+    if path.startswith("/content/machine/"):
+        return machine.route(event)
+
     claims = access.getClaims(event)
     sub = str(claims.get("sub") or "").strip()
     if not sub:
@@ -644,6 +656,20 @@ def route(event):
         return _listChildren(event, ctx, storage.ENTITY_IDEA, "IDEA#", "ideas")
     if method == "GET" and path == "/content/drafts":
         return _listChildren(event, ctx, storage.ENTITY_DRAFT, "DRAFT#", "drafts")
+
+    # JIN-12 owner routes (content/idea_routes.py)
+    if method == "POST" and path == "/content/ideas":
+        return idea_routes.createIdea(event, ctx)
+    if method == "GET" and path == "/content/tokens":
+        return idea_routes.listTokens(event, ctx)
+    if method == "POST" and path == "/content/tokens":
+        return idea_routes.createToken(event, ctx)
+    if method == "GET" and path == "/content/integrations":
+        return idea_routes.integrationStatus(event, ctx)
+    if method == "GET" and path == "/content/music":
+        return idea_routes.listMusic(event, ctx)
+    if method == "POST" and path == "/content/music/upload-url":
+        return idea_routes.musicUploadUrl(event, ctx)
 
     pathParams = event.get("pathParameters") or {}
     parts = [p for p in path.split("/") if p]
@@ -684,6 +710,11 @@ def route(event):
         if action:
             return action(event, ctx, draftId)
 
+    # JIN-12 parameterised owner routes (ideas/{id}/..., tokens/{id}, music/{id})
+    resp = idea_routes.dispatch(method, path, parts, event, ctx)
+    if resp is not None:
+        return resp
+
     return _notFound()
 
 
@@ -695,6 +726,15 @@ def handler(event, context):
             return publishing.handleSocialEvent(event)
         except Exception:
             logger.exception("content social result handling failed")
+            return {"ok": False, "error": "internal error"}
+
+    # Generate worker -> "draft is ready" on an autoPublish account (direct
+    # IAM invoke, see publishing.isGenerateEvent). Returns a plain dict.
+    if publishing.isGenerateEvent(event):
+        try:
+            return publishing.handleGenerateEvent(event)
+        except Exception:
+            logger.exception("content draftReady handling failed")
             return {"ok": False, "error": "internal error"}
 
     method = (event or {}).get("requestContext", {}).get("http", {}).get("method", "")

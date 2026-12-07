@@ -14,6 +14,7 @@ import {
   setAccessToken,
   updateAccount,
 } from "./api";
+import ContentNav from "./ContentNav";
 import { dangerBtn, errorText, inputCls, labelCls, primaryBtn, secondaryBtn } from "./ui";
 
 function emptyInput(): AccountInput {
@@ -456,6 +457,7 @@ const ContentAccountsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <ContentNav />
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-sans font-bold text-text-primary">Content Studio · Accounts</h1>

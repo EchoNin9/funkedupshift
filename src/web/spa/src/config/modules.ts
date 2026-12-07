@@ -269,7 +269,9 @@ const MODULE_GROUPS: ModuleGroup[] = [
     isVisible: canAccessContent,
     getLinks: () => [
       { path: "/content/accounts", label: "Accounts" },
+      { path: "/content/ideas", label: "Ideas" },
       { path: "/content/approvals", label: "Approvals" },
+      { path: "/content/settings", label: "Settings" },
     ],
   },
   {

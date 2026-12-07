@@ -44,8 +44,9 @@ function hashtagCount(caption: string, tags: string[]): number {
   return unique.size + (caption.match(/#[^\s#@]+/g)?.length ?? 0);
 }
 
+/** Stored tags may carry their '#' (generation stores "#tag"); show each with exactly one. */
 function tagsToText(tags: string[] | undefined): string {
-  return (tags ?? []).map((t) => `#${t}`).join(" ");
+  return (tags ?? []).map((t) => `#${t.replace(/^#+/, "")}`).join(" ");
 }
 
 type Busy = null | "save" | "approve" | "reject" | "regenerate";
@@ -79,7 +80,7 @@ const DraftCard: React.FC<DraftCardProps> = ({ draft, accountLabel, canAct, onCh
 
   const tags = parseHashtags(tagsText);
   const length = composedLength(caption, tags);
-  const dirty = caption !== serverCaption || tags.join(" ") !== (draft.hashtags ?? []).join(" ");
+  const dirty = caption !== serverCaption || tags.join(" ") !== parseHashtags(serverTagsText).join(" ");
   const tagCount = hashtagCount(caption, tags);
   const overLimit = length > CAPTION_MAX_CHARS || tagCount > HASHTAGS_MAX;
   const disabled = !canAct || busy !== null;
@@ -140,7 +141,7 @@ const DraftCard: React.FC<DraftCardProps> = ({ draft, accountLabel, canAct, onCh
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-sm font-semibold text-text-primary">{accountLabel}</span>
             {draft.format && <span className={`${chipCls} text-text-secondary`}>{draft.format}</span>}
-            {draft.isAiGenerated && <span className={`${chipCls} text-accent-500`}>AI-generated</span>}
+            {draft.is_ai_generated && <span className={`${chipCls} text-accent-500`}>AI-generated</span>}
             {!canAct && <span className={`${chipCls} text-text-tertiary`}>Read-only (another user's draft)</span>}
             <span className="text-text-tertiary">Created {formatInTimezone(draft.createdAt, draft.scheduleTimezone)}</span>
           </div>

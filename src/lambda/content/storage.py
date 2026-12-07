@@ -197,3 +197,159 @@ def getById(sk):
         return None
     items = _queryAll(IndexName=INDEX_BY_ID, KeyConditionExpression=Key("SK").eq(sk))
     return items[0] if items else None
+
+
+# --- JIN-12 additions (generate pipeline) ----------------------------------------
+# Kept additive and below the foundation helpers so parallel work on this file
+# merges cleanly.
+
+ENTITY_TOKEN = "APITOKEN"
+
+
+def tokenSk(tokenId):
+    return f"APITOKEN#{tokenId}"
+
+
+def tokenHashPk(tokenHash):
+    """Lookup item PK=APITOKENHASH#{sha256hex}, SK=LOOKUP -> {ownerSub, tokenId}.
+    No entityType, so it never shows up in the byEntity admin lists."""
+    return f"APITOKENHASH#{tokenHash}"
+
+
+TOKEN_HASH_SK = "LOOKUP"
+
+# Per-owner active-token counter (PK=OWNER#{sub}). Not "APITOKEN#..." so it
+# never shows up in queryOwner(sub, "APITOKEN#"); no entityType.
+TOKEN_COUNT_SK = "APITOKENCOUNT"
+
+
+def driveFileSk(accountId, fileId):
+    """Idempotency marker for one Google Drive file copied into an idea."""
+    return f"DRIVEFILE#{accountId}#{fileId}"
+
+
+def updateItem(ownerSub, sk, **kwargs):
+    """Thin pass-through to Table.update_item on one owner's item. Callers
+    pass UpdateExpression / ConditionExpression (boto3 conditions objects) /
+    ExpressionAttributeValues; values go through toDynamo (no raw floats)."""
+    if "ExpressionAttributeValues" in kwargs:
+        kwargs["ExpressionAttributeValues"] = toDynamo(kwargs["ExpressionAttributeValues"])
+    return _tbl().update_item(Key={"PK": ownerPk(ownerSub), "SK": sk}, **kwargs)
+
+
+def getRaw(pk, sk):
+    resp = _tbl().get_item(Key={"PK": pk, "SK": sk})
+    return resp.get("Item")
+
+
+def putRaw(item, mustNotExist=False):
+    kwargs = {"Item": toDynamo(item)}
+    if mustNotExist:
+        kwargs["ConditionExpression"] = "attribute_not_exists(PK)"
+    _tbl().put_item(**kwargs)
+
+
+def deleteRaw(pk, sk):
+    _tbl().delete_item(Key={"PK": pk, "SK": sk})
+
+
+def queryEntityWithAttr(entityType, attrName):
+    """Every item of one entity type that has `attrName` set (e.g. accounts
+    with a driveFolderId) -- byEntity GSI, no Scan."""
+    return _queryAll(
+        IndexName=INDEX_BY_ENTITY,
+        KeyConditionExpression=Key("entityType").eq(entityType),
+        FilterExpression=Attr(attrName).exists(),
+    )
+
+
+def isConditionFailed(err):
+    resp = getattr(err, "response", None) or {}
+    return resp.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+# --- transactions (JIN-12 review: atomic token cap) -------------------------------
+
+
+def lowerTransactItems(ops, tableName=None):
+    """TransactItems for the low-level client from high-level ops:
+
+        {"Put":    {"Item": {...}, "ConditionExpression": cond}}
+        {"Update": {"Key": {...}, "UpdateExpression": "...", "ConditionExpression": cond,
+                    "ExpressionAttributeNames": {...}, "ExpressionAttributeValues": {...}}}
+        {"Delete": {"Key": {...}, "ConditionExpression": cond}}
+
+    `cond` may be a boto3 conditions object (Attr(...)): boto3's automatic
+    condition injection puts placeholders at the TOP level of the request,
+    which TransactWriteItems rejects, so each condition is built into its
+    own item here. Values go through toDynamo (no raw floats)."""
+    from boto3.dynamodb.conditions import ConditionBase, ConditionExpressionBuilder
+
+    builder = ConditionExpressionBuilder()  # one builder => placeholders unique across items
+    out = []
+    for op in ops:
+        (kind, body), = op.items()
+        body = dict(body)
+        body["TableName"] = tableName or CONTENT_TABLE
+        if "Item" in body:
+            body["Item"] = toDynamo(body["Item"])
+        cond = body.get("ConditionExpression")
+        if cond is None:
+            body.pop("ConditionExpression", None)
+        elif isinstance(cond, ConditionBase):
+            built = builder.build_expression(cond)
+            clash = (set(body.get("ExpressionAttributeNames") or {}) & set(built.attribute_name_placeholders)) | \
+                (set(body.get("ExpressionAttributeValues") or {}) & set(built.attribute_value_placeholders))
+            if clash:
+                # The builder names its placeholders #n0.. / :v0..; a caller
+                # key with the same name would be silently overwritten.
+                raise ValueError(f"expression placeholder(s) {sorted(clash)} collide with the condition "
+                                 "builder's #n*/:v* names; rename them")
+            body["ConditionExpression"] = built.condition_expression
+            body["ExpressionAttributeNames"] = {**body.get("ExpressionAttributeNames", {}),
+                                                **built.attribute_name_placeholders}
+            body["ExpressionAttributeValues"] = {**body.get("ExpressionAttributeValues", {}),
+                                                 **built.attribute_value_placeholders}
+        if "ExpressionAttributeValues" in body:
+            body["ExpressionAttributeValues"] = toDynamo(body["ExpressionAttributeValues"])
+        for k in ("ExpressionAttributeNames", "ExpressionAttributeValues"):
+            if k in body and not body[k]:
+                del body[k]
+        out.append({kind: body})
+    return out
+
+
+def _txWrite(ops, clientRequestToken=None):
+    """The impure part of transactWrite (tests swap it for a fake). The
+    resource's client still serializes native Python values."""
+    kwargs = {"TransactItems": lowerTransactItems(ops)}
+    if clientRequestToken:
+        kwargs["ClientRequestToken"] = clientRequestToken
+    _resource().meta.client.transact_write_items(**kwargs)
+
+
+def transactWrite(ops, clientRequestToken=None):
+    """All-or-nothing write of several items (see lowerTransactItems for
+    the op format). Raises ClientError TransactionCanceledException if any
+    condition fails; use cancellationReasons() to see which.
+
+    `clientRequestToken` makes the call idempotent for 10 minutes: an SDK
+    retry after a lost response doesn't apply the writes twice. Reuse it
+    only for the SAME ops."""
+    _txWrite(ops, clientRequestToken=clientRequestToken)
+
+
+def cancellationReasons(err):
+    """['None' | 'ConditionalCheckFailed' | ...] per op of a cancelled
+    transaction, or [] for any other error."""
+    resp = getattr(err, "response", None) or {}
+    if resp.get("Error", {}).get("Code") != "TransactionCanceledException":
+        return []
+    return [str((r or {}).get("Code") or "None") for r in resp.get("CancellationReasons") or []]
+
+
+def isTransactionConflict(err):
+    """A transaction cancelled ONLY because another transaction was
+    touching the same item (retryable), not because a condition failed."""
+    reasons = cancellationReasons(err)
+    return "TransactionConflict" in reasons and "ConditionalCheckFailed" not in reasons

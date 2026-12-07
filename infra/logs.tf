@@ -1,7 +1,9 @@
 # ------------------------------------------------------------------------------
 # Lambda CloudWatch log groups, managed in IaC so retention is enforced.
 # ponytail: a new Lambda must be added to this map, or its group is auto-created
-# by Lambda with never-expire retention.
+# by Lambda with never-expire retention. Groups are created after their function, so a
+# scheduled/event-triggered Lambda can be invoked first and Lambda auto-creates the group,
+# failing the apply; such new Lambdas may need an import block (see below).
 # ------------------------------------------------------------------------------
 locals {
   lambdaLogGroups = {
@@ -20,6 +22,8 @@ locals {
     feedsApi           = aws_lambda_function.feedsApi.function_name
     feedsFetcher       = aws_lambda_function.feedsFetcher.function_name
     contentApi         = aws_lambda_function.contentApi.function_name
+    contentGenerate    = aws_lambda_function.contentGenerate.function_name
+    contentDrivePoller = aws_lambda_function.contentDrivePoller.function_name
   }
 }
 
@@ -78,4 +82,9 @@ import {
 import {
   to = aws_cloudwatch_log_group.lambda["mcp"]
   id = "/aws/lambda/fus-finances-mcp"
+}
+# contentDrivePoller was invoked by its schedule before Terraform created its group (JIN-26).
+import {
+  to = aws_cloudwatch_log_group.lambda["contentDrivePoller"]
+  id = "/aws/lambda/fus-content-drive-poller"
 }

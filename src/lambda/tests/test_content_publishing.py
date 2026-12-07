@@ -54,7 +54,7 @@ def env(monkeypatch):
     monkeypatch.setattr(access, "_client", lambda: main)
     monkeypatch.setattr(access, "MAIN_TABLE", "fus-main")
     monkeypatch.setattr(media, "_client", lambda: FakeS3())
-    monkeypatch.setattr(media, "CONTENT_MEDIA_BUCKET", "fus-content-media-test")
+    monkeypatch.setattr(media, "BUCKET", "fus-content-media-test")
     monkeypatch.setattr(social_bridge, "createContentPost", social.createContentPost)
     monkeypatch.setattr(social_bridge, "cancelContentPost", social.cancelContentPost)
     clock = {"now": NOW}
@@ -96,8 +96,8 @@ def _draft(env, owner, accountId, status="pending_approval", fmt="REELS", keys=N
     item = {
         "PK": f"OWNER#{owner}", "SK": f"DRAFT#{draftId}", "entityType": "DRAFT",
         "ownerSub": owner, "accountId": accountId, "draftId": draftId, "status": status,
-        "format": fmt, "mediaKeys": keys, "caption": "Fresh drop", "hashtags": ["funk", "shift"],
-        "isAiGenerated": True, "createdAt": "2026-12-01T00:00:00Z",
+        "format": fmt, "mediaKeys": keys, "caption": "Fresh drop", "hashtags": ["#funk", "#shift"],
+        "is_ai_generated": True, "createdAt": "2026-12-01T00:00:00Z",
     }
     if ideaId:
         item["ideaId"] = ideaId
@@ -176,7 +176,8 @@ def test_patch_caption_and_hashtags(env):
     status, body = call("PATCH", f"/content/drafts/{d}", body={"caption": " New caption ", "hashtags": ["#One", "two", "one"]})
     assert status == 200, body
     assert body["draft"]["caption"] == "New caption"
-    assert body["draft"]["hashtags"] == ["One", "two"]
+    assert body["draft"]["hashtags"] == ["#One", "#two"]
+    assert body["draft"]["captionFull"] == "New caption\n\n#One #two"
     assert _stored(env, ALICE, d)["caption"] == "New caption"
 
 
@@ -497,6 +498,43 @@ def test_regenerate_guards(env):
     assert _stored(env, ALICE, d)["status"] == "pending_approval"
 
 
+def test_regenerate_sends_the_idea_back_awaiting_a_new_script(env):
+    """JIN-12's scriptwriter only picks up ideas in `idea` WITHOUT a pack, so
+    regenerate clears it (kept as previousScriptPack for reference)."""
+    acc = _account(env)
+    ideaId = _idea(env, ALICE, acc["accountId"], status="pending_approval")
+    key = (f"OWNER#{ALICE}", f"IDEA#{ideaId}")
+    env.table.items[key].update(scriptPack={"angle": "old"}, scriptPackSubmittedAt="2026-12-01T00:00:00Z",
+                                scriptPackSubmittedBy="token:t1", awaitingSonovid=False)
+    d = _draft(env, ALICE, acc["accountId"], ideaId=ideaId)
+    status, body = call("POST", f"/content/drafts/{d}/regenerate")
+    assert status == 200, body
+    stored = env.table.items[key]
+    assert stored["status"] == "idea" and "scriptPack" not in stored
+    assert stored["previousScriptPack"] == {"angle": "old"}
+    assert not {"scriptPackSubmittedAt", "scriptPackSubmittedBy", "awaitingSonovid"} & set(stored)
+
+
+def test_regenerate_never_overwrites_an_idea_that_changed_meanwhile(env, monkeypatch):
+    acc = _account(env)
+    ideaId = _idea(env, ALICE, acc["accountId"], status="pending_approval")
+    key = (f"OWNER#{ALICE}", f"IDEA#{ideaId}")
+    d = _draft(env, ALICE, acc["accountId"], ideaId=ideaId)
+    realGet = storage.getItem
+
+    def staleRead(owner, sk):
+        item = realGet(owner, sk)
+        if sk.startswith("IDEA#"):
+            # A generation starts right after our read.
+            env.table.items[key]["status"] = "generating"
+        return item
+
+    monkeypatch.setattr(storage, "getItem", staleRead)
+    status, body = call("POST", f"/content/drafts/{d}/regenerate")
+    assert status == 409 and "not re-queued" in body["error"]
+    assert env.table.items[key]["status"] == "generating"
+
+
 # --- autoPublish -------------------------------------------------------------------------
 
 
@@ -566,6 +604,48 @@ def test_on_draft_ready_ignores_non_pending(env):
     d = _draft(env, ALICE, acc["accountId"], status="generating")
     assert publishing.onDraftReady(_stored(env, ALICE, d))["autoApproved"] is False
     assert env.social.created == []
+
+
+def _readyEvent(draftId, owner=ALICE):
+    return {"source": "fus-content-generate", "action": "draftReady", "ownerSub": owner, "draftId": draftId}
+
+
+def test_generate_draft_ready_event_auto_approves_on_auto_publish_account(env):
+    acc = _account(env)
+    call("PUT", f"/content/accounts/{acc['accountId']}", body={"autoPublish": True})
+    d = _draft(env, ALICE, acc["accountId"])
+    out = routes.handler(_readyEvent(d), None)
+    assert out["ok"] is True and out["autoApproved"] is True
+    assert out["draft"] == {"draftId": d, "status": "scheduled"}
+    assert _stored(env, ALICE, d)["approvedBy"] == "auto" and len(env.social.created) == 1
+
+
+def test_generate_draft_ready_event_respects_auto_publish_off(env):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    out = routes.handler(_readyEvent(d), None)
+    assert out["autoApproved"] is False and env.social.created == []
+    assert _stored(env, ALICE, d)["status"] == "pending_approval"
+
+
+def test_generate_draft_ready_event_rereads_ids_and_ignores_bad_ones(env):
+    acc = _account(env)
+    call("PUT", f"/content/accounts/{acc['accountId']}", body={"autoPublish": True})
+    d = _draft(env, ALICE, acc["accountId"])
+    # Wrong owner for the draft id -> not found, nothing happens.
+    assert routes.handler(_readyEvent(d, owner=BOB), None)["ok"] is False
+    assert routes.handler(_readyEvent("not-a-uuid"), None)["error"] == "malformed event"
+    assert env.social.created == [] and _stored(env, ALICE, d)["status"] == "pending_approval"
+
+
+def test_draft_ready_shape_via_api_gateway_is_not_accepted(env):
+    acc = _account(env)
+    call("PUT", f"/content/accounts/{acc['accountId']}", body={"autoPublish": True})
+    d = _draft(env, ALICE, acc["accountId"])
+    ev = _event("POST", "/content/internal", sub=ALICE)
+    ev.update(_readyEvent(d))
+    assert routes.handler(ev, None)["statusCode"] == 404
+    assert env.social.created == [] and _stored(env, ALICE, d)["status"] == "pending_approval"
 
 
 # --- social -> content result callback ---------------------------------------------------

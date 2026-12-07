@@ -303,6 +303,9 @@ resource "aws_lambda_function" "contentApi" {
       CONTENT_MEDIA_BUCKET = aws_s3_bucket.contentMedia.bucket
       MAIN_TABLE           = aws_dynamodb_table.main.name
       SOCIAL_API_FUNCTION  = aws_lambda_function.socialApi.function_name
+      # JIN-12 (infra/content_generate.tf): generate queue + machine-token gate
+      CONTENT_GENERATE_QUEUE_URL = aws_sqs_queue.contentGenerate.url
+      COGNITO_USER_POOL_ID       = aws_cognito_user_pool.main.id
     }
   }
 }

@@ -338,7 +338,7 @@ def validateAccountInput(body, partial):
     return out
 
 
-# --- Draft content shape (JIN-13; JIN-12 generation conforms to this) -------------
+# --- Draft fields publishing uses (generation, JIN-12, writes them) ---------------
 #
 # A Draft item carries, besides the common keys (draftId, ownerSub, accountId,
 # ideaId, status, createdAt, updatedAt):
@@ -348,8 +348,9 @@ def validateAccountInput(body, partial):
 #                 video; IMAGE: one image; CAROUSEL: 2-10 items; STORIES: one
 #                 image or video.
 #   caption       str (without the hashtags)
-#   hashtags      [str] without the leading '#'
-#   isAiGenerated bool -> Instagram `is_ai_generated` on the container
+#   hashtags      [str] stored as "#tag" (normalizeHashtags strips the '#')
+#   captionFull   str  caption + blank line + hashtags (PATCH refreshes it)
+#   is_ai_generated bool -> Instagram `is_ai_generated` on the container
 #   storyText     str, optional (shown in the Story preview; Instagram's API
 #                 has no caption for Stories, so it is not sent)
 # Approval / publishing adds: scheduledAt (UTC ISO "Z"), scheduledAtLocal (ISO

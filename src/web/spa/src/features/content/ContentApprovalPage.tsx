@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useState } from "react";
 import { useAuth, canAccessContent } from "../../shell/AuthContext";
 import { Draft, DraftStatus, IGAccount, listAccounts, listDrafts } from "./api";
+import ContentNav from "./ContentNav";
 import DraftCard from "./DraftCard";
 import ScheduledList from "./ScheduledList";
 import { errorBox, errorText, inputCls, labelCls, noticeBox, secondaryBtn } from "./ui";
@@ -86,6 +87,7 @@ const ContentApprovalPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <ContentNav />
       <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-sans font-bold text-text-primary">Content Studio · Approvals</h1>
