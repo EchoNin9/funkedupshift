@@ -179,7 +179,7 @@ Every failure also logs exactly one `ERROR sonovid-worker: … [exit N name]` li
 |---|---|---|---|
 | 0 | ok | done, nothing to do, another run is active, or a render is still in progress (INFO line; checked again next run) | nothing |
 | 1 | unexpected | bug / crash | rerun with `-v`, report the log |
-| 2 | config | missing or bad env/flags (e.g. `SONOVID_CREDIT_RESERVE_PCT` outside 0–100), credit allowance unknown, Playwright not installed, session file can't be decrypted | fix the env; for a decrypt error delete `session.enc` and `login --interactive` again |
+| 2 | config | missing or bad env/flags (e.g. `SONOVID_CREDIT_RESERVE_PCT` outside 0–100), credit allowance unknown, credit balance above the 7,500 Plus default allowance with `SONOVID_CREDIT_ALLOWANCE` unset (yearly plan or top-ups), Playwright not installed, session file can't be decrypted | fix the env (yearly Plus: `SONOVID_CREDIT_ALLOWANCE=90000`, or set `SONOVID_CREDIT_FLOOR`); for a decrypt error delete `session.enc` and `login --interactive` again |
 | 3 | auth | no saved session or it expired (SSO: only you can renew it), a login wall appeared mid-run (screenshot saved), or the legacy `SONOVID_LOGIN` login failed | `python -m scripts.sonovid_worker login --interactive`; check `SONOVID_STATE_DIR` if runs use another user / `$HOME` |
 | 4 | challenge | CAPTCHA / "verify you are human" / Cloudflare check / HTTP 403 or 429 | see below |
 | 5 | low-credits | a submission would dip into the credit reserve (balance below the floor, or below floor + `SONOVID_CREDITS_PER_RENDER` when set; floor = 20% of the allowance by default), or sonovid.ai said "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai, or wait for the next credit period; see below |
@@ -218,8 +218,9 @@ floor = ceil(allowance × reserve% / 100)        # Plus: ceil(7500 × 20 / 100) 
 Before each submission it logs `credit balance N (floor F = 20% of M,
 allowance from …)` and skips the job when `balance < floor`, or, if
 `SONOVID_CREDITS_PER_RENDER` is set, when `balance - cost < floor`.
-`healthcheck` logs the same line and exits 5 if the balance is already
-below the floor.
+`healthcheck` logs the same line and exits 5 under the same rule: when
+`balance < floor`, or, with `SONOVID_CREDITS_PER_RENDER` set, when
+`balance - cost < floor`.
 
 The allowance `M` comes from the first of:
 
@@ -234,6 +235,24 @@ The allowance `M` comes from the first of:
 
 If none is available the worker exits 2 and names the variable to set. An
 explicit `SONOVID_CREDIT_FLOOR` (absolute credits) overrides all of this.
+
+**Balance above the allowance.** A balance larger than the allowance means
+the allowance is too small for the plan, so the reserve would be too:
+
+- allowance from the **7,500 Plus default** (`SONOVID_CREDIT_ALLOWANCE`
+  unset, no total in the app): `run` and `healthcheck` stop with **exit 2**
+  before submitting anything. The plan is probably yearly (e.g. 90,000 up
+  front) or has top-ups: set `SONOVID_CREDIT_ALLOWANCE` to the plan's
+  per-period total (e.g. `90000` for yearly Plus), or `SONOVID_CREDIT_FLOOR`;
+- allowance from **the app or `SONOVID_CREDIT_ALLOWANCE`**: one WARNING
+  naming `SONOVID_CREDIT_ALLOWANCE`, then the job continues;
+- **`SONOVID_CREDIT_FLOOR`** set: no check.
+
+A display such as `6,750 / 7,500 credits used` is usage, not a balance: it
+is not read as a balance or a total (the balance is unreadable, exit 6).
+
+`run` with an empty queue does not check the session, so use `healthcheck`
+to catch an expired SSO session early.
 
 ### On a selector change (exit 6)
 

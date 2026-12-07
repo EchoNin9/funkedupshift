@@ -1,5 +1,6 @@
 """Configuration from env vars (+ CLI overrides). Secret values never appear in errors."""
 import json
+import logging
 import math
 import os
 from dataclasses import dataclass, field
@@ -8,11 +9,14 @@ from pathlib import Path
 
 from .errors import ConfigError
 
+log = logging.getLogger("sonovid_worker")
+
 DEFAULT_STATE_DIR = Path.home() / ".config" / "funkedupshift" / "sonovid"
 MAX_JOBS_CAP = 3  # human pacing: never more than this many renders per run
 
 # Keep this share of the plan's credit allowance unspent (owner decision, 2026-12-07).
 DEFAULT_CREDIT_RESERVE_PCT = 20
+SOURCE_FLOOR, SOURCE_UI, SOURCE_ENV, SOURCE_DEFAULT = "floor", "ui", "env", "default"
 # Plus plan: "7,500 credits per month", read from the PUBLIC page https://sonovid.ai/pricing
 # (one unauthenticated load, 2026-12-07; Plus $37.5/month billed yearly, Pro 18,000, Enterprise 40,000).
 # Monthly allowance. The same page says annual subscribers get the whole year's credits in one
@@ -59,6 +63,7 @@ class CreditFloor:
     allowance: int = None   # None when SONOVID_CREDIT_FLOOR set the floor directly
     pct: float = None
     source: str = ""
+    kind: str = SOURCE_FLOOR  # SOURCE_* : where the floor / allowance came from
 
     def describe(self):
         if self.allowance is None:
@@ -70,26 +75,49 @@ def _pct(pct):
     return str(int(pct)) if float(pct).is_integer() else str(pct)
 
 
-def resolve_credit_floor(cfg, ui_allowance=None):
+def resolve_credit_floor(cfg, ui_allowance=None, balance=None):
     """Floor = ceil(allowance x reserve% / 100); an explicit SONOVID_CREDIT_FLOOR wins.
 
     Allowance source, first that is set: the sonovid.ai UI ("N / M credits"),
     SONOVID_CREDIT_ALLOWANCE, the public Plus-plan default. None of them -> exit 2.
+    With a known `balance`, also sanity-checks it against the allowance (see check_balance_vs_allowance).
     """
     if cfg.credit_floor is not None:
-        return CreditFloor(cfg.credit_floor, source="SONOVID_CREDIT_FLOOR")
+        return CreditFloor(cfg.credit_floor, source="SONOVID_CREDIT_FLOOR", kind=SOURCE_FLOOR)
     if ui_allowance:
-        allowance, source = int(ui_allowance), "the sonovid.ai balance"
+        allowance, source, kind = int(ui_allowance), "the sonovid.ai balance", SOURCE_UI
     elif cfg.credit_allowance:
-        allowance, source = cfg.credit_allowance, "SONOVID_CREDIT_ALLOWANCE"
+        allowance, source, kind = cfg.credit_allowance, "SONOVID_CREDIT_ALLOWANCE", SOURCE_ENV
     elif PLUS_PLAN_CREDIT_ALLOWANCE:
-        allowance, source = PLUS_PLAN_CREDIT_ALLOWANCE, "the Plus-plan default (sonovid.ai/pricing)"
+        allowance, kind = PLUS_PLAN_CREDIT_ALLOWANCE, SOURCE_DEFAULT
+        source = "the Plus-plan default (sonovid.ai/pricing)"
     else:
         raise ConfigError("credit allowance unknown: set SONOVID_CREDIT_ALLOWANCE to the plan's credits per period "
                           "(or SONOVID_CREDIT_FLOOR to an absolute floor); nothing submitted")
     # Decimal(str()) so e.g. 7500 x 20% is exactly 1500, never 1500.0000001 -> 1501
     floor = math.ceil(Decimal(allowance) * Decimal(str(cfg.credit_reserve_pct)) / 100)
-    return CreditFloor(int(floor), allowance, cfg.credit_reserve_pct, source)
+    resolved = CreditFloor(int(floor), allowance, cfg.credit_reserve_pct, source, kind)
+    if balance is not None:
+        check_balance_vs_allowance(resolved, balance)
+    return resolved
+
+
+def check_balance_vs_allowance(floor, balance):
+    """A balance above the allowance means the allowance (and so the reserve) is too small.
+
+    Plus-plan default -> exit 2 (likely a yearly plan or top-ups: the floor would be a fraction of the
+    real 20%). Allowance from the UI or SONOVID_CREDIT_ALLOWANCE -> one WARNING, continue.
+    An absolute SONOVID_CREDIT_FLOOR -> no check.
+    """
+    if floor.allowance is None or balance is None or balance <= floor.allowance:
+        return
+    if floor.kind == SOURCE_DEFAULT:
+        raise ConfigError(f"credit balance {balance} exceeds the default Plus allowance {floor.allowance}, so the "
+                          "plan is probably yearly or has top-ups: set SONOVID_CREDIT_ALLOWANCE to the plan's "
+                          "per-period total (e.g. 90000 for yearly Plus) or SONOVID_CREDIT_FLOOR; nothing submitted")
+    log.warning("credit balance %d exceeds the allowance %d from %s; the reserve floor %d may be too low. "
+                "Check SONOVID_CREDIT_ALLOWANCE (the plan's per-period total).",
+                balance, floor.allowance, floor.source, floor.floor)
 
 
 @dataclass

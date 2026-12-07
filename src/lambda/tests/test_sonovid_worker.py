@@ -613,6 +613,14 @@ def test_parse_credit_allowance_reads_the_total_not_as_the_balance(text, balance
     assert parse_credit_allowance(text) == allowance
 
 
+@pytest.mark.parametrize("text", ["6,750 / 7,500 credits used", "6,750 / 7,500 Credits Used",
+                                  "6750/7500 credits  USED", "6,750 of 7,500 credit used", "6,750 credits used"])
+def test_parse_credits_never_reads_used_as_the_balance(text):
+    # used/total is usage, not balance/allowance: neither number is a balance, and no total is read
+    assert parse_credits(text) is None
+    assert parse_credit_allowance(text) is None
+
+
 # --- 20% credit reserve (owner decision 2026-12-07) -----------------------------------
 def _reserve_cfg(**kw):
     return config.Config(**kw)
@@ -709,6 +717,61 @@ def test_worker_in_flight_job_needs_no_allowance(tmp_path, monkeypatch):
 def test_dry_run_checks_the_reserve(tmp_path):
     with pytest.raises(LowCreditsError):
         _worker(tmp_path, FakeApi(), FakeSite(credits=10), credit_floor=None).run(dry_run=True)
+
+
+# --- balance above the allowance (yearly plan / top-ups) --------------------------------
+def test_default_allowance_below_balance_is_a_config_error():
+    with pytest.raises(ConfigError) as e:
+        config.resolve_credit_floor(_reserve_cfg(), balance=90000)
+    msg = str(e.value)
+    assert e.value.exit_code == 2 and "SONOVID_CREDIT_ALLOWANCE" in msg and "SONOVID_CREDIT_FLOOR" in msg
+    assert "90000" in msg and "nothing submitted" in msg
+    # at (not above) the default allowance: fine
+    assert config.resolve_credit_floor(_reserve_cfg(), balance=7500).floor == 1500
+
+
+@pytest.mark.parametrize("cfg_kw,ui,source", [({"credit_allowance": 1000}, None, "SONOVID_CREDIT_ALLOWANCE"),
+                                              ({}, 1000, "sonovid.ai balance")])
+def test_env_or_ui_allowance_below_balance_warns(caplog, cfg_kw, ui, source):
+    caplog.set_level(logging.INFO, logger="sonovid_worker")
+    f = config.resolve_credit_floor(_reserve_cfg(**cfg_kw), ui_allowance=ui, balance=5000)
+    assert (f.floor, f.allowance) == (200, 1000)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "SONOVID_CREDIT_ALLOWANCE" in warnings[0].getMessage()
+    assert source in warnings[0].getMessage()
+
+
+def test_absolute_floor_skips_the_balance_sanity_check(caplog):
+    caplog.set_level(logging.INFO, logger="sonovid_worker")
+    f = config.resolve_credit_floor(_reserve_cfg(credit_floor=10), balance=10**6)
+    assert f.floor == 10 and not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_worker_default_allowance_below_balance_exit_2_before_submit(tmp_path):
+    site = FakeSite(credits=90000)                      # yearly Plus, SONOVID_CREDIT_ALLOWANCE unset
+    with pytest.raises(ConfigError) as e:
+        _worker(tmp_path, FakeApi(), site, credit_floor=None).run()
+    assert e.value.exit_code == 2 and "SONOVID_CREDIT_ALLOWANCE" in str(e.value)
+    assert "submit" not in site.names() and _job(tmp_path) is None
+    with pytest.raises(ConfigError):                    # dry-run stops the same way
+        _worker(tmp_path / "d", FakeApi(), FakeSite(credits=90000), credit_floor=None).run(dry_run=True)
+
+
+@pytest.mark.parametrize("worker_kw,site_kw", [({"credit_allowance": 1000}, {}), ({}, {"allowance": 1000})])
+def test_worker_env_or_ui_allowance_below_balance_warns_and_submits(tmp_path, caplog, worker_kw, site_kw):
+    caplog.set_level(logging.INFO, logger="sonovid_worker")
+    site = FakeSite(credits=5000, **site_kw)
+    assert _worker(tmp_path, FakeApi(), site, credit_floor=None, **worker_kw).run() == 0
+    assert "submit" in site.names()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "SONOVID_CREDIT_ALLOWANCE" in warnings[0]
+
+
+def test_worker_absolute_floor_no_balance_sanity_check(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="sonovid_worker")
+    site = FakeSite(credits=10**6)
+    assert _worker(tmp_path, FakeApi(), site, credit_floor=100).run() == 0
+    assert "submit" in site.names() and not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 @pytest.mark.parametrize("extra,attr,value", [
@@ -981,6 +1044,27 @@ def test_cli_healthcheck_logs_state_dir_and_reserve(env, tmp_path):
     assert "floor 200 = 20% of 1000" in _run(["healthcheck"], env, site=FakeSite(credits=300, allowance=1000))[1]
     code, out = _run(["healthcheck"], {**env, "SONOVID_CREDIT_FLOOR": "10"}, site=FakeSite(credits=11))
     assert code == 0 and "floor 10 = SONOVID_CREDIT_FLOOR" in out
+
+
+@pytest.mark.parametrize("argv", [["run"], ["run", "--dry-run"], ["healthcheck"]])
+def test_cli_balance_above_default_allowance_exit_2(env, fast, argv):
+    site = FakeSite(credits=90000)                      # yearly Plus with SONOVID_CREDIT_ALLOWANCE unset
+    code, out = _run(argv, env, site=site)
+    errors = [line for line in out.splitlines() if "ERROR" in line]
+    assert code == 2 and len(errors) == 1, out
+    assert "SONOVID_CREDIT_ALLOWANCE" in errors[0] and "nothing submitted" in errors[0]
+    assert "submit" not in site.names() and TOKEN not in out
+
+
+@pytest.mark.parametrize("argv", [["run"], ["healthcheck"]])
+def test_cli_balance_above_env_allowance_warns_and_continues(env, fast, argv):
+    site = FakeSite(credits=90000)
+    code, out = _run(argv, {**env, "SONOVID_CREDIT_ALLOWANCE": "7500"}, site=site)
+    assert code == 0 and out.count("WARNING") == 1 and "SONOVID_CREDIT_ALLOWANCE" in out and "ERROR" not in out
+    assert ("submit" in site.names()) == (argv == ["run"])
+    assert "exceeds the allowance 7500" in out
+    code, out = _run(argv, {**env, "SONOVID_CREDIT_FLOOR": "100"}, site=FakeSite(credits=90000))
+    assert code == 0 and "exceeds the" not in out      # absolute floor: no sanity check
 
 
 def test_cli_healthcheck_unknown_allowance_exit_2(env, monkeypatch):

@@ -73,12 +73,15 @@ def check_credit_floor(credits, floor, cost=None, label=None):
         raise LowCreditsError(f"credit balance {credits} is below the reserve ({label}); nothing submitted. {hint}")
 
 
-def credit_floor_for(cfg, site):
-    """Resolve the floor; reads the plan allowance from the UI only when no absolute floor is set."""
+def credit_floor_for(cfg, site, balance=None):
+    """Resolve the floor; reads the plan allowance from the UI only when no absolute floor is set.
+
+    With `balance`, a balance above the allowance stops with exit 2 (Plus default) or logs a WARNING.
+    """
     ui_allowance = None
     if cfg.credit_floor is None and hasattr(site, "read_credit_allowance"):
         ui_allowance = site.read_credit_allowance()
-    return resolve_credit_floor(cfg, ui_allowance)
+    return resolve_credit_floor(cfg, ui_allowance, balance)
 
 
 class Worker:
@@ -97,7 +100,7 @@ class Worker:
         if credits is None:
             check_credit_floor(None, 0)  # unreadable -> exit 6
         if self._floor is None:
-            self._floor = credit_floor_for(self.cfg, site)
+            self._floor = credit_floor_for(self.cfg, site, credits)
         cost = self.cfg.credits_per_render
         log.info("credit balance %d (%s%s)", credits, self._floor.describe(),
                  f"; one render costs {cost}" if cost else "")
@@ -338,7 +341,7 @@ def healthcheck(cfg, api, site_factory):
         if missing:
             raise SelectorError("selectors not found on the generator page: " + ", ".join(missing))
         log.info("selectors present: %s", ", ".join(S.HEALTHCHECK_SELECTORS))
-        floor = credit_floor_for(cfg, site)
+        floor = credit_floor_for(cfg, site, credits)
     cost = cfg.credits_per_render
     log.info("credit balance %d (%s%s)", credits, floor.describe(), f"; one render costs {cost}" if cost else "")
     check_credit_floor(credits, floor.floor, cost, floor.describe())
