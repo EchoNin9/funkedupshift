@@ -1,0 +1,45 @@
+{
+  "angle": "Explainer: turn a rambling voice note into a clean, grouped to-do list with an AI assistant, and why you still read the result before trusting it.",
+  "reel": {
+    "voiceover": [
+      {"text": "Your voice notes are full of to-dos you never write down.", "durationSec": 4},
+      {"text": "Step one: record the note the way you normally would. Ramble. It's fine.", "durationSec": 5},
+      {"text": "Step two: paste the transcript into your AI assistant.", "durationSec": 4},
+      {"text": "Step three: ask for a checklist grouped by project, and tell it to flag anything unclear.", "durationSec": 6},
+      {"text": "Step four, the important one: read it. AI can miss items, or add ones you never said.", "durationSec": 6},
+      {"text": "Full walkthrough and the exact prompt are on funkedupshift dot com.", "durationSec": 4}
+    ],
+    "shots": [
+      {"description": "Hook: phone on a desk, voice-memo app open with a long recording, text overlay 'Your to-dos are hiding in here'.", "durationSec": 4, "brollQuery": "phone voice recording desk"},
+      {"description": "Close-up of someone talking into a phone while walking; overlay '1. Record as usual'.", "durationSec": 5, "brollQuery": "person recording voice memo walking"},
+      {"description": "Screen-style graphic: a block of transcript text being pasted into a chat box; overlay '2. Paste the transcript'.", "durationSec": 4},
+      {"description": "Graphic of the prompt text: 'Turn this into a checklist grouped by project. Flag anything unclear.'; overlay '3. Ask for a grouped checklist'.", "durationSec": 6},
+      {"description": "Checklist graphic with one item highlighted and a question mark beside it; overlay '4. Read it before you trust it'.", "durationSec": 6},
+      {"description": "End card: funkedupshift.com, 'Full walkthrough + prompt'.", "durationSec": 4}
+    ]
+  },
+  "carousel": {
+    "slides": [
+      {"heading": "Voice note → to-do list", "body": "A 4-step routine with any AI assistant."},
+      {"heading": "1. Record as usual", "body": "Don't tidy your thoughts first. Rambling is fine."},
+      {"heading": "2. Paste the transcript", "body": "Use your phone's transcript, or any transcription tool you already have."},
+      {"heading": "3. Ask for structure", "body": "\"Turn this into a checklist grouped by project. Flag anything unclear.\""},
+      {"heading": "4. Read before you trust", "body": "AI can drop items or add ones you never said. Check it against the note."},
+      {"heading": "Get the exact prompt", "body": "Full walkthrough on funkedupshift.com"}
+    ]
+  },
+  "story": {
+    "text": "Voice note → clean to-do list in 4 steps. Walkthrough + prompt on funkedupshift.com"
+  },
+  "caption": "Your voice notes are full of to-dos you never write down. 🎙️➡️✅\n\n1. Record the note the way you normally would.\n2. Paste the transcript into your AI assistant.\n3. Ask for a checklist grouped by project, with anything unclear flagged.\n4. Read it before you trust it: AI can miss items or add ones you never said.\n\nFull walkthrough and the exact prompt: funkedupshift.com\nVisuals: AI-generated.",
+  "hashtags": [
+    "#funkedupshift", "#aitools", "#productivity", "#ai", "#aiassistant", "#productivitytips",
+    "#todolist", "#voicenotes", "#productivityhacks", "#aiworkflow", "#workflow",
+    "#techtips", "#getorganized", "#aiexplained", "#automation", "#digitalproductivity",
+    "#adhdproductivity", "#learnai"
+  ],
+  "imagePrompts": [
+    "Flat vector illustration for an Instagram feed post, 4:5 aspect ratio: a smartphone showing a sound-wave voice memo on the left, an arrow in the middle, and a neat paper checklist with three ticked boxes on the right. Warm off-white background, teal and coral accents, soft shadows, no text, no logos, no brand marks, no real people.",
+    "Vertical 9:16 background for an Instagram Story: abstract soft gradient from teal to coral with subtle floating checkbox and microphone line icons, plenty of empty space in the centre for overlaid text. No text, no logos, no real people."
+  ]
+}
