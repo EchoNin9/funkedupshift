@@ -14,15 +14,7 @@ import {
   setAccessToken,
   updateAccount,
 } from "./api";
-
-const inputCls =
-  "rounded-md border border-border-hover bg-surface-3 px-3 py-2 text-sm text-text-primary placeholder-text-tertiary w-full";
-const labelCls = "block text-xs font-medium text-text-secondary mb-1";
-const primaryBtn =
-  "rounded-md bg-accent-500 px-4 py-2 text-sm font-medium text-white hover:bg-accent-600 disabled:opacity-50";
-const secondaryBtn =
-  "rounded-md border border-border-hover bg-surface-3 px-4 py-2 text-sm text-text-primary hover:bg-surface-3/80 disabled:opacity-50";
-const dangerBtn = "rounded-md border border-danger px-4 py-2 text-sm text-danger hover:bg-danger/10 disabled:opacity-50";
+import { dangerBtn, errorText, inputCls, labelCls, primaryBtn, secondaryBtn } from "./ui";
 
 function emptyInput(): AccountInput {
   return {
@@ -51,22 +43,19 @@ function inputFromAccount(a: IGAccount): AccountInput {
   };
 }
 
-function errorText(e: unknown): string {
-  if (e instanceof ApiError && e.errors?.length) return e.errors.join(" ");
-  return e instanceof Error ? e.message : String(e);
-}
-
 /* ── Account form (add / edit) ────────────────────────────────────── */
 
 interface AccountFormProps {
   initial: AccountInput;
   submitLabel: string;
   saving: boolean;
+  /** Only the account owner may change auto-publish (the API 403s anyone else). */
+  canSetAutoPublish: boolean;
   onSubmit: (input: AccountInput) => void;
   onCancel: () => void;
 }
 
-const AccountForm: React.FC<AccountFormProps> = ({ initial, submitLabel, saving, onSubmit, onCancel }) => {
+const AccountForm: React.FC<AccountFormProps> = ({ initial, submitLabel, saving, canSetAutoPublish, onSubmit, onCancel }) => {
   const uid = useId();
   const [form, setForm] = useState<AccountInput>(initial);
   const [urlsText, setUrlsText] = useState(initial.styleProfile.referencePostUrls.join("\n"));
@@ -244,21 +233,31 @@ const AccountForm: React.FC<AccountFormProps> = ({ initial, submitLabel, saving,
         </div>
       </fieldset>
 
-      <div className="space-y-1">
-        <label className="flex items-center gap-2 text-sm text-text-primary">
-          <input
-            type="checkbox"
-            checked={form.autoPublish}
-            onChange={(e) => setForm({ ...form, autoPublish: e.target.checked })}
-          />
-          Auto-publish
-        </label>
-        {form.autoPublish && (
-          <p className="text-xs text-danger">
-            Warning: with auto-publish on, generated posts are published to Instagram without your approval.
+      {canSetAutoPublish ? (
+        <div className="space-y-1">
+          <label className="flex items-center gap-2 text-sm text-text-primary">
+            <input
+              type="checkbox"
+              checked={form.autoPublish}
+              onChange={(e) => setForm({ ...form, autoPublish: e.target.checked })}
+              aria-describedby={`${uid}-autopub-help`}
+            />
+            Auto-publish (skip the approval queue)
+          </label>
+          <p id={`${uid}-autopub-help`} className="text-xs text-text-tertiary">
+            When on, new drafts for this account skip the approval queue and are scheduled automatically.
           </p>
-        )}
-      </div>
+          {form.autoPublish && (
+            <p className="text-xs text-danger">
+              Warning: with auto-publish on, generated posts are published to Instagram without your approval.
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className="text-xs text-text-tertiary">
+          Auto-publish is {form.autoPublish ? "on" : "off"}. Only the account owner can change it.
+        </p>
+      )}
 
       <div className="flex gap-2">
         <button type="submit" className={primaryBtn} disabled={saving}>
@@ -402,7 +401,10 @@ const ContentAccountsPage: React.FC = () => {
     setSaving(true);
     setError(null);
     try {
-      await updateAccount(account.accountId, input, account.ownerSub);
+      // Non-owners (admins editing someone else's account) never send autoPublish: the API 403s it.
+      const { autoPublish, ...rest } = input;
+      const payload: Partial<AccountInput> = user.userId === account.ownerSub ? { ...rest, autoPublish } : rest;
+      await updateAccount(account.accountId, payload, account.ownerSub);
       setEditingId(null);
       setNotice(`Saved @${account.handle}.`);
       await load();
@@ -506,6 +508,7 @@ const ContentAccountsPage: React.FC = () => {
             initial={emptyInput()}
             submitLabel="Add account"
             saving={saving}
+            canSetAutoPublish
             onSubmit={handleCreate}
             onCancel={() => setAdding(false)}
           />
@@ -604,6 +607,7 @@ const ContentAccountsPage: React.FC = () => {
                     initial={inputFromAccount(a)}
                     submitLabel="Save changes"
                     saving={saving}
+                    canSetAutoPublish={user.userId === a.ownerSub}
                     onSubmit={(input) => handleUpdate(a, input)}
                     onCancel={() => setEditingId(null)}
                   />

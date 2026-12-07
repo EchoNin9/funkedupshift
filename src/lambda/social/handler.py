@@ -19,9 +19,11 @@ lives in exactly one place.
 """
 import base64
 import logging
+import re
 import uuid
+from datetime import datetime, timezone
 
-from social import publisher, scheduling, storage
+from social import media, publisher, scheduling, secrets, storage
 from social.publishers import PublishRequest, UnknownPublisherError, getPublisher
 
 logger = logging.getLogger(__name__)
@@ -222,12 +224,180 @@ def _actionRetry(event):
     return {"ok": True, "postId": postId, "publishResult": result}
 
 
+# --- Content Studio actions (JIN-13) ---------------------------------------------
+#
+# Invoked ONLY by the content Lambda (its role may lambda:InvokeFunction this
+# function; API Gateway events never reach _ACTIONS because they carry
+# requestContext.http). The content Lambda has already authorised the owner
+# and assigned the slot; these actions re-validate everything they write.
+
+_CONTENT_POST_ID_RE = re.compile(r"[0-9a-f]{32}")
+_CONTENT_ID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
+_SOCIAL_ACCOUNT_ID_RE = re.compile(r"[0-9A-Za-z._-]{1,64}")
+_IG_USER_ID_RE = re.compile(r"\d{1,32}")
+CONTENT_MEDIA_TYPES = ("REELS", "CAROUSEL", "IMAGE", "STORIES")
+
+
+def _contentRef(event):
+    ref = event.get("contentRef") if isinstance(event.get("contentRef"), dict) else {}
+    out = {k: str(ref.get(k) or "") for k in ("ownerSub", "accountId", "draftId")}
+    if not all(_CONTENT_ID_RE.fullmatch(v) for v in out.values()):
+        return None
+    return out
+
+
+def _actionCreateContentPost(event):
+    """Schedule one Instagram post for a Content Studio draft.
+
+    event: {postId (32 hex), scheduledAt (UTC ISO), createdBy, contentRef
+    {ownerSub, accountId, draftId}, target {kind: "content", igUserId} |
+    {kind: "social", socialAccountId}, format, caption, mediaKeys
+    (content bucket, under content/{ownerSub}/), isAiGenerated}.
+    Never publishes synchronously: a scheduledAt under the EventBridge lead
+    is rejected (content picks the slot, so this means a clock/latency
+    problem -- publishing while content still thinks the draft is
+    'approved' would lose the result callback)."""
+    postId = str(event.get("postId") or "")
+    if not _CONTENT_POST_ID_RE.fullmatch(postId):
+        return {"ok": False, "error": "postId must be 32 lowercase hex characters"}
+    ref = _contentRef(event)
+    if ref is None:
+        return {"ok": False, "error": "contentRef {ownerSub, accountId, draftId} is required"}
+    scheduledAt = str(event.get("scheduledAt") or "")
+    try:
+        when = scheduling._parseIsoToUtc(scheduledAt)
+    except ValueError:
+        return {"ok": False, "error": "scheduledAt must be an ISO-8601 timestamp"}
+    if (when - datetime.now(timezone.utc)).total_seconds() < scheduling.MIN_LEAD_SECONDS:
+        return {"ok": False, "error": f"scheduledAt must be at least {scheduling.MIN_LEAD_SECONDS}s in the future"}
+
+    fmt = event.get("format")
+    if fmt not in CONTENT_MEDIA_TYPES:
+        return {"ok": False, "error": f"format must be one of {', '.join(CONTENT_MEDIA_TYPES)}"}
+    overrides = {"igMediaType": fmt, "isAiGenerated": event.get("isAiGenerated") is True}
+
+    target = event.get("target") if isinstance(event.get("target"), dict) else {}
+    kind = target.get("kind")
+    if kind == "content":
+        igUserId = str(target.get("igUserId") or "")
+        if not _IG_USER_ID_RE.fullmatch(igUserId):
+            return {"ok": False, "error": "target.igUserId must be digits"}
+        accountId = secrets.contentAccountKey(ref["ownerSub"], ref["accountId"])
+        overrides["igUserId"] = igUserId
+    elif kind == "social":
+        accountId = str(target.get("socialAccountId") or "")
+        if not _SOCIAL_ACCOUNT_ID_RE.fullmatch(accountId):
+            return {"ok": False, "error": "target.socialAccountId is invalid"}
+    else:
+        return {"ok": False, "error": "target.kind must be 'content' or 'social'"}
+
+    mediaKeys = event.get("mediaKeys")
+    prefix = f"content/{ref['ownerSub']}/"
+    if (
+        not isinstance(mediaKeys, list) or not mediaKeys
+        or not all(isinstance(k, str) and k.startswith(prefix) and ".." not in k for k in mediaKeys)
+    ):
+        return {"ok": False, "error": f"mediaKeys must be a non-empty list of keys under {prefix}"}
+    caption = event.get("caption") or ""
+    if not isinstance(caption, str):
+        return {"ok": False, "error": "caption must be a string"}
+
+    PublisherClass = getPublisher("instagram")
+    request = PublishRequest(
+        accountId=accountId, text=caption, links=[], overrides=overrides,
+        media=[{"key": k, "mimeType": publisher._guessMimeType(k), "alt": ""} for k in mediaKeys],
+    )
+    errors = PublisherClass().validate(request)
+    if errors:
+        return {"ok": False, "errors": errors}
+
+    try:
+        outcome = scheduling.createOneShot(postId, scheduledAt)
+    except Exception as e:
+        logger.exception("createOneShot failed for content postId=%s", postId)
+        return {"ok": False, "error": f"Could not create schedule: {type(e).__name__}"}
+    if outcome.get("immediate"):  # lead shrank between the check and here
+        return {"ok": False, "error": "scheduledAt is too close to now; pick a later slot"}
+
+    scheduleName = outcome.get("scheduleName") or ""
+    try:
+        storage.createPost(
+            postId=postId,
+            text=caption,
+            mediaKeys=mediaKeys,
+            links=[],
+            scheduledAt=scheduledAt,
+            createdBy=str(event.get("createdBy") or f"content:{ref['ownerSub']}"),
+            targets=[{"platform": "instagram", "accountId": accountId, "overrides": overrides}],
+            scheduleName=scheduleName,
+            extra={"contentRef": ref, "mediaSource": media.MEDIA_SOURCE_CONTENT},
+        )
+    except Exception as e:
+        # Don't leave a schedule pointing at a post that doesn't exist.
+        logger.exception("createPost failed for content postId=%s", postId)
+        try:
+            scheduling.cancelOneShot(scheduleName)
+        except Exception:  # noqa: BLE001
+            logger.exception("cleanup cancelOneShot failed for content postId=%s", postId)
+        return {"ok": False, "error": f"Could not store the post: {type(e).__name__}"}
+    return {"ok": True, "postId": postId, "scheduleName": scheduleName, "scheduledAt": scheduledAt}
+
+
+_CANCELLABLE = (storage.STATUS_PENDING, storage.STATUS_PROCESSING)
+
+
+def _actionCancelContentPost(event):
+    """Cancel a Content Studio post: delete its schedule (a fired/missing
+    schedule is fine) and cancel its targets -- including a 'processing'
+    one, whose container-check schedule then finds it terminal and stops.
+    ok:true when cancelled or already gone/failed; ok:false + state when it
+    is too late (published / publishing right now)."""
+    postId = str(event.get("postId") or "")
+    ref = _contentRef(event)
+    if not _CONTENT_POST_ID_RE.fullmatch(postId) or ref is None:
+        return {"ok": False, "error": "postId and contentRef are required"}
+    post = storage.getPost(postId)
+    parent = post["parent"]
+    if parent is None:
+        return {"ok": True, "postId": postId, "notFound": True}
+    pref = parent.get("contentRef") or {}
+    if pref.get("ownerSub") != ref["ownerSub"] or pref.get("draftId") != ref["draftId"]:
+        return {"ok": False, "error": "not a Content Studio post for this draft"}
+
+    def tooLate(targets):
+        for state in (storage.STATUS_PUBLISHED, storage.STATUS_PUBLISHING):
+            if any(t["status"] == state for t in targets):
+                return {"ok": False, "postId": postId, "state": state}
+        return None
+
+    late = tooLate(post["targets"])
+    if late:
+        return late
+    try:
+        scheduling.cancelOneShot(parent.get("scheduleName") or scheduling.scheduleNameFor(postId))
+    except Exception as e:
+        logger.exception("cancelOneShot failed for content postId=%s", postId)
+        return {"ok": False, "postId": postId, "error": f"Could not cancel schedule: {type(e).__name__}"}
+    for t in post["targets"]:
+        if t["status"] in _CANCELLABLE and not storage.cancelTargetIfStatusIn(
+            postId, t["platform"], t["accountId"], _CANCELLABLE
+        ):
+            # Claimed by a publisher between our read and the write.
+            return tooLate(storage.getPost(postId)["targets"]) or {
+                "ok": False, "postId": postId, "state": storage.STATUS_PUBLISHING,
+            }
+    storage.updateParentStatus(postId, storage.STATUS_CANCELLED)
+    return {"ok": True, "postId": postId, "cancelled": True}
+
+
 _ACTIONS = {
     "create": _actionCreate,
     "get": _actionGet,
     "listMonth": _actionListMonth,
     "cancel": _actionCancel,
     "retry": _actionRetry,
+    "createContentPost": _actionCreateContentPost,
+    "cancelContentPost": _actionCancelContentPost,
 }
 
 

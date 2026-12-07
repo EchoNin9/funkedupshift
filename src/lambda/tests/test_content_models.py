@@ -14,9 +14,11 @@ LEGAL = {
     ("pending_approval", "approved"),
     ("pending_approval", "rejected"),
     ("approved", "scheduled"),
+    ("approved", "pending_approval"),  # JIN-13: social hand-off failed, back to the queue
     ("rejected", "idea"),
     ("scheduled", "published"),
     ("scheduled", "failed"),
+    ("scheduled", "rejected"),  # JIN-13: reject after scheduling (cancel first)
     ("failed", "idea"),
 }
 

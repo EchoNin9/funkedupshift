@@ -95,7 +95,7 @@ def _targetKey(postId, platform, accountId):
 # --- writes -------------------------------------------------------------------
 
 
-def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, scheduleName=None):
+def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, scheduleName=None, extra=None):
     """Write the parent META item plus one TARGET item per fan-out account.
 
     `targets` is a list of {"platform": str, "accountId": str, "overrides": dict}.
@@ -124,6 +124,10 @@ def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, 
         "createdBy": createdBy or "",
         "scheduleName": scheduleName or "",
     }
+    # Additional parent attributes (Content Studio posts: contentRef +
+    # mediaSource). Never allowed to override the fields above.
+    for k, v in (extra or {}).items():
+        parent.setdefault(k, v)
 
     table = _tbl()
     try:
@@ -391,6 +395,28 @@ def incrementAttempt(postId, platform, accountId):
         ReturnValues="UPDATED_NEW",
     )
     return int(resp.get("Attributes", {}).get("attemptCount", 0))
+
+
+def cancelTargetIfStatusIn(postId, platform, accountId, allowedStatuses):
+    """Conditionally cancel one target: only while its status is one of
+    `allowedStatuses`. Returns True if cancelled, False if the target had
+    already moved on (e.g. a publisher claimed it). Used by the Content
+    Studio cancel, which must also stop a 'processing' target (otherwise its
+    container-check schedule would still publish it)."""
+    table = _tbl()
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET #s = :s, updatedAt = :u",
+            ConditionExpression=Attr("status").is_in(list(allowedStatuses)),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": STATUS_CANCELLED, ":u": _isoNowUtc()},
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def cancelPost(postId):

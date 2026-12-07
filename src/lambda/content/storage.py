@@ -85,13 +85,64 @@ def toDynamo(value):
     return value
 
 
-def putItem(item, mustNotExist=False, mustExist=False):
+def putItem(item, mustNotExist=False, mustExist=False, expectedStatus=None):
+    """`expectedStatus`: only write if the stored item's status is exactly
+    this (optimistic lock for Draft status transitions); a mismatch -- or a
+    missing item -- raises ClientError ConditionalCheckFailedException."""
     kwargs = {"Item": toDynamo(item)}
-    if mustNotExist:
+    if expectedStatus is not None:
+        kwargs["ConditionExpression"] = Attr("status").eq(expectedStatus)
+    elif mustNotExist:
         kwargs["ConditionExpression"] = "attribute_not_exists(PK)"
     elif mustExist:
         kwargs["ConditionExpression"] = "attribute_exists(PK)"
     _tbl().put_item(**kwargs)
+
+
+def isConditionFailed(err):
+    return getattr(err, "response", {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+# --- slot claims ---------------------------------------------------------------
+#
+#   SlotClaim  PK=OWNER#{sub}  SK=SLOT#{accountId}#{lane}#{utcIso}
+#              (draftId, format, at)
+#
+# One item per occupied posting slot, written with attribute_not_exists so two
+# concurrent approvals can never take the same slot. The claims are also the
+# "taken slots" input to content/slots.py (published ones keep counting
+# towards weekly caps). No entityType/createdAt, so claims stay out of the
+# byEntity GSI (and every list). Released when a scheduled draft is rejected
+# or its hand-off fails; deleted with the account.
+
+
+def slotSk(accountId, lane, atIso):
+    return f"SLOT#{accountId}#{lane}#{atIso}"
+
+
+def claimSlot(ownerSub, accountId, lane, atIso, draftId, fmt):
+    """True if claimed, False if someone else already holds the slot."""
+    from botocore.exceptions import ClientError
+
+    try:
+        putItem(
+            {
+                "PK": ownerPk(ownerSub), "SK": slotSk(accountId, lane, atIso),
+                "ownerSub": ownerSub, "accountId": accountId, "draftId": draftId,
+                "format": fmt, "at": atIso,
+            },
+            mustNotExist=True,
+        )
+        return True
+    except ClientError as e:
+        if isConditionFailed(e):
+            return False
+        raise
+
+
+def releaseSlot(ownerSub, accountId, lane, atIso):
+    if ownerSub and accountId and lane and atIso:
+        deleteItem(ownerSub, slotSk(accountId, lane, atIso))
 
 
 def getItem(ownerSub, sk):

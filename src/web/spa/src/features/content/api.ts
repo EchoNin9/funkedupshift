@@ -71,6 +71,61 @@ export interface ImportResult {
   skipped: { socialAccountRef: string; accountId?: string; reason: string }[];
 }
 
+export type DraftStatus =
+  | "idea"
+  | "generating"
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "scheduled"
+  | "published"
+  | "failed";
+export type DraftFormat = "REELS" | "CAROUSEL" | "IMAGE" | "STORIES";
+
+/** url is a presigned S3 GET (~1h expiry); reload the list to refresh it. */
+export interface DraftMedia {
+  key: string;
+  url: string;
+  mimeType: string;
+}
+
+export interface Draft {
+  draftId: string;
+  ownerSub: string;
+  accountId: string;
+  ideaId?: string;
+  status: DraftStatus;
+  format?: DraftFormat;
+  mediaKeys?: string[];
+  /** Attached by the server, same order as mediaKeys. */
+  media?: DraftMedia[];
+  caption?: string;
+  /** Without the leading '#'. */
+  hashtags?: string[];
+  isAiGenerated?: boolean;
+  storyText?: string;
+  /** UTC ISO. */
+  scheduledAt?: string;
+  /** ISO with offset in the account timezone. */
+  scheduledAtLocal?: string;
+  scheduleTimezone?: string;
+  socialPostId?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
+  rejectNote?: string;
+  publishedAt?: string;
+  permalink?: string;
+  igMediaId?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+/** Server-enforced limits, mirrored for live counters only. */
+export const CAPTION_MAX_CHARS = 2200;
+export const HASHTAGS_MAX = 30;
+export const REJECT_NOTE_MAX = 1000;
+
 export class ApiError extends Error {
   status: number;
   errors?: string[];
@@ -160,5 +215,46 @@ export async function setAccessToken(accountId: string, accessToken: string, own
 
 export async function importSocialAccounts(): Promise<ImportResult> {
   const resp = await fetchWithAuth(`${requireBase()}/content/admin/import-social`, { method: "POST" });
+  return parseJsonOrThrow(resp);
+}
+
+/* ── Drafts (approval queue) ──────────────────────────────────────── */
+
+/** Newest first. */
+export async function listDrafts(opts: { status?: DraftStatus[]; accountId?: string } = {}): Promise<Draft[]> {
+  const qs = new URLSearchParams();
+  if (opts.status?.length) qs.set("status", opts.status.join(","));
+  if (opts.accountId) qs.set("accountId", opts.accountId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetchWithAuth(`${requireBase()}/content/drafts${suffix}`);
+  const data = await parseJsonOrThrow<{ drafts: Draft[] }>(resp);
+  return data.drafts ?? [];
+}
+
+function draftUrl(draftId: string, action?: string): string {
+  return `${requireBase()}/content/drafts/${encodeURIComponent(draftId)}${action ? `/${action}` : ""}`;
+}
+
+/** Only while pending_approval (409 otherwise); 400 {errors} on caption/hashtag limits. */
+export async function updateDraft(draftId: string, input: { caption?: string; hashtags?: string[] }): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId), jsonInit("PATCH", input));
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Returns the draft as "scheduled". 409 = wrong status / no token / no free slot; 502 = publisher hand-off failed. */
+export async function approveDraft(draftId: string): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "approve"), { method: "POST" });
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Allowed from pending_approval or scheduled (cancels the scheduled post). */
+export async function rejectDraft(draftId: string, note?: string): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "reject"), jsonInit("POST", { note: note ?? "" }));
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Rejects the draft and re-queues its idea. 409 if scheduled (reject first) or it has no idea. */
+export async function regenerateDraft(draftId: string): Promise<{ draft: Draft; idea: unknown }> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "regenerate"), { method: "POST" });
   return parseJsonOrThrow(resp);
 }

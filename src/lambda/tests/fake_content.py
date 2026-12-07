@@ -51,6 +51,11 @@ class FakeContentTable:
             raise _clientError("ConditionalCheckFailedException", "PutItem")
         if ConditionExpression == "attribute_exists(PK)" and not exists:
             raise _clientError("ConditionalCheckFailedException", "PutItem")
+        if ConditionExpression is not None and not isinstance(ConditionExpression, str):
+            # boto3 condition object (e.g. Attr("status").eq(...)): evaluated
+            # against the stored item; a missing item never matches.
+            if not exists or not _eval(ConditionExpression, self.items[key]):
+                raise _clientError("ConditionalCheckFailedException", "PutItem")
         self.writes.append(("put", copy.deepcopy(Item)))
         self.items[key] = copy.deepcopy(Item)
 

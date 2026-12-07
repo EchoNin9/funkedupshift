@@ -2,15 +2,18 @@
 
 Multi-user Instagram content module: each user manages their own Instagram
 accounts, the way Vehicles Expenses lets each user manage their own vehicles.
-This is task 1 of 4 (foundation). Later tasks add generation,
-approval/publishing and analytics.
+Task 1 (JIN-11) built the foundation; JIN-13 adds the approval queue and
+scheduled Instagram publishing (see [Approval & publishing](#approval--publishing-jin-13)).
+Generation (JIN-12) and analytics come separately.
 
 - Backend: `src/lambda/content/` (`routes.py` entrypoint, `access.py`,
-  `storage.py`, `secrets.py`, `models.py`)
+  `storage.py`, `secrets.py`, `models.py`; JIN-13: `publishing.py`,
+  `slots.py`, `social_bridge.py`, `media.py`)
 - Infra: `infra/content.tf` (own Lambda `fus-content-api`, IAM role, table
   `fus-content`, bucket `fus-content-media-{account}`, routes on the shared
   HTTP API)
-- SPA: `src/web/spa/src/features/content/` with the Accounts page at `/content/accounts`
+- SPA: `src/web/spa/src/features/content/` with the Accounts page at
+  `/content/accounts` and the Approval queue at `/content/approvals`
 
 ## Access: the `Content` group
 
@@ -53,6 +56,7 @@ the caller's own access. Every other route returns 403 to non-members.
 | IGAccount | `OWNER#{sub}`   | `ACCOUNT#{accountId}`  |                           |
 | Idea      | `OWNER#{sub}`   | `IDEA#{ideaId}`        | has `accountId`           |
 | Draft     | `OWNER#{sub}`   | `DRAFT#{draftId}`      | has `accountId`, `ideaId` |
+| SlotClaim | `OWNER#{sub}`   | `SLOT#{accountId}#{lane}#{utcIso}` | one per occupied posting slot (JIN-13); no `entityType` |
 
 Every item carries `entityType` (`ACCOUNT`/`IDEA`/`DRAFT`), `ownerSub`,
 `createdAt`. GSIs:
@@ -67,8 +71,33 @@ is ignored. Ids are server-generated uuid4.
 
 `idea → generating → pending_approval → approved | rejected`,
 `approved → scheduled → published | failed`. `rejected`/`failed` may go back to
-`idea`, and `generating` may go to `failed`. The transition table and
+`idea`, and `generating` may go to `failed`. JIN-13 adds
+`approved → pending_approval` (the hand-off to the social publisher failed, so
+nothing is scheduled and the draft returns to the queue) and
+`scheduled → rejected` (reject after scheduling; the social post and its
+EventBridge schedule are cancelled first). The transition table and
 `canTransition(from, to)` live in `content/models.py`.
+
+### Draft content shape (JIN-12 generation must produce this)
+
+| Field | Type | Notes |
+|---|---|---|
+| `format` | `REELS` \| `CAROUSEL` \| `IMAGE` \| `STORIES` | |
+| `mediaKeys` | `string[]` | keys in the content media bucket, **all under `content/{ownerSub}/`**. Images must be JPEG (`.jpg`/`.jpeg`), video MP4. REELS: 1 video; IMAGE: 1 image; CAROUSEL: 2-10 items; STORIES: 1 image or video |
+| `caption` | `string` | without the hashtags |
+| `hashtags` | `string[]` | without the leading `#` |
+| `isAiGenerated` | `bool` | sent to Instagram as `is_ai_generated` |
+| `storyText` | `string?` | preview only; the Graph API has no Story caption, so it is not sent |
+
+What gets posted is `caption`, a blank line, then `#tag #tag ...`. That
+composed text must be ≤ **2200** characters with ≤ **30** hashtags in total
+(inline `#tags` in the caption count too). `PATCH` validates the same rule.
+
+Approval/publishing adds `scheduledAt` (UTC, `...Z`), `scheduledAtLocal` (ISO
+with the account timezone's offset), `scheduleTimezone`, `slotLane`,
+`socialPostId`, `scheduleName`, `publishTarget` (`content`/`social`),
+`approvedAt`, `approvedBy` (`user`/`auto`), `rejectedAt`, `rejectNote`,
+`publishedAt`, `permalink`, `igMediaId`, `error`, `failedAt`.
 
 ## API
 
@@ -82,14 +111,30 @@ All routes need a JWT plus the access gate above.
 | `GET/PUT/DELETE /content/accounts/{accountId}` | another user's account → 404 |
 | `PUT /content/accounts/{accountId}/token` | write-only, body `{accessToken}` → `{hasToken:true}` |
 | `POST /content/admin/import-social` | admin only |
-| `GET /content/ideas`, `GET /content/drafts` | optional `?accountId=`; admin `?all=true` / `?ownerSub=` |
+| `GET /content/ideas`, `GET /content/drafts` | optional `?accountId=`, `?status=a,b`; admin `?all=true` / `?ownerSub=`. Drafts include `media: [{key, url, mimeType}]` (presigned GET, 1 h) |
 | `GET /content/ideas/{ideaId}`, `GET /content/drafts/{draftId}` | |
+| `PATCH /content/drafts/{draftId}` | `{caption?, hashtags?}` while `pending_approval` (409 otherwise) |
+| `POST /content/drafts/{draftId}/approve` | schedule the next free slot and hand off to social; 409 (status / no token / no slot), 502 (hand-off failed: draft back in the queue with `error`) |
+| `POST /content/drafts/{draftId}/reject` | `{note?}` (≤ 1000 chars) from `pending_approval` or `scheduled` (cancels first; 409 if already publishing/published) |
+| `POST /content/drafts/{draftId}/regenerate` | reject (if pending) and re-queue the draft's Idea to `idea`; 409 if scheduled (reject first), no idea, or idea `generating` |
 
 Non-admins who pass `all=true` or `ownerSub` get only their own data. Another
 owner's item answers **404** (not 403), so ids can't be probed.
 
+**Draft mutations are owner-only.** `PATCH`/approve/reject/regenerate look the
+draft up in the caller's OWN partition only, so another user's draft is 404
+for everyone, admins included. Admins can still view any draft with `GET`.
+
+**`autoPublish` is owner-only.** `PUT /content/accounts/{id}` returns **403**
+when a non-owner (an admin editing someone else's account) tries to change
+`autoPublish`. Re-sending the unchanged value is allowed.
+
 ### Deleting an account
 
+- `?force=true` first cancels every `scheduled` draft's social post and
+  EventBridge schedule. If one can't be cancelled (already publishing, or social
+  unreachable), the delete is aborted with 409/502 and nothing is removed. Slot
+  claims are deleted with the account.
 - If any idea/draft for the account is in a non-terminal status (`idea`,
   `generating`, `pending_approval`, `approved`, `scheduled`), the delete returns
   **409** with `pendingCount` / `pendingIdeas` / `pendingDrafts`.
@@ -158,3 +203,106 @@ Instagram account that the social module has configured:
 - Imported accounts have `source = "social-import"` and keep using the social
   module's token. `hasToken` reflects only a Content Studio token at the path
   above, so the UI labels imported accounts as using the social module's token.
+
+## Approval & publishing (JIN-13)
+
+```
+pending_approval --approve--> approved --hand-off ok--> scheduled --callback--> published | failed
+                                  \--hand-off failed--> pending_approval (error set)
+pending_approval | scheduled --reject--> rejected      (scheduled: social post cancelled first)
+```
+
+Every status change is an optimistic-locked write (`status` must still be the
+expected value), so two concurrent approve/reject calls can't both win.
+
+### Who publishes, with which token
+
+The content Lambda never publishes. On approve it invokes the **social API
+Lambda** (`fus-social-api`) with a direct-invoke action, and the existing
+social publisher + EventBridge Scheduler path does the rest:
+
+- `createContentPost`: `{postId, scheduledAt, contentRef {ownerSub, accountId, draftId},
+  target, format, caption, mediaKeys, isAiGenerated}` → social writes a post
+  in its own table (parent carries `contentRef` + `mediaSource: "content"`)
+  and creates the one-shot schedule.
+- `cancelContentPost`: `{postId, contentRef}` → deletes the schedule (an
+  already-fired/missing one is fine), cancels the target (including one that
+  is mid-`processing`, so its container check stops), or answers
+  `{ok:false, state: published|publishing}` when it is too late.
+
+`target` is chosen per account:
+
+- the account has its **own token** (`/funkedupshift/content/{ownerSub}/{accountId}/access-token`)
+  → `{kind:"content", igUserId}`; social publishes as the social account
+  `content:{ownerSub}:{accountId}` and reads that token (uncached) plus the
+  `igUserId` passed in the target overrides. The account must have `igUserId`
+  set (409 otherwise).
+- no token, but the account was **admin-imported** (`source: social-import`)
+  → `{kind:"social", socialAccountId}`: the social module's own token.
+- otherwise approve answers 409 ("set an access token").
+
+At publish time social presigns a GET for each media key in the content bucket
+(read-only access to `content/*`) and uses the Graph API container →
+status poll → `media_publish` flow (Reels, Carousel, Image, and Stories via
+`media_type=STORIES`). `is_ai_generated=true` is set on the top-level container
+(single, Story or carousel parent, not on carousel children) when
+`isAiGenerated` is true.
+
+### Results back to content
+
+Social can't touch the content table, so on a terminal outcome the publisher
+**directly invokes the content Lambda** (async) with
+`{"source":"fus-social","action":"contentPublishResult", postId, contentRef, status,
+permalink, igMediaId, publishedAt, error}`. `content/routes.py` handles that
+event **only when it has no `requestContext`** (API Gateway always sets one,
+so only an IAM principal allowed to invoke the function, the social role,
+can deliver it). It applies only to a `scheduled` draft whose `socialPostId`
+matches, and is idempotent. Failures (expired/invalid token, the 24 h
+publishing quota, container errors) go through social's normal retry ladder
+(3 attempts, 5 min apart). The final failure alerts via SNS (`social/alerts.py`)
+exactly like other social failures, and the draft becomes `failed` with the
+error. A callback that can't be delivered also alerts.
+
+### Slot assignment (`content/slots.py`)
+
+On approve the draft gets the account's **next free slot**:
+
+- **Slot times** = the *start* of each `schedule.reels.windows` entry
+  (`"11:00-12:00"` → 11:00), wall-clock time in `schedule.timezone`
+  (default `America/Vancouver`).
+- **Slot days**: REELS/CAROUSEL/IMAGE use `schedule.reels.days` (the post days).
+  STORIES use the post days when `stories.onPostDays` is true, otherwise
+  every day.
+- **Lanes**: REELS, CAROUSEL and IMAGE share one *feed* lane (one feed post per
+  slot). STORIES have their own lane, so a Story can share a time with a feed
+  post but never with another Story.
+- **Weekly caps**: at most `carousels.perWeek` carousels and `images.perWeek`
+  images per local ISO week (Mon–Sun in the schedule timezone). `0` means that
+  format can't be scheduled (409). Published posts still count for their week.
+  REELS and STORIES are limited only by the slots.
+- **Never in the past**: a slot must be at least **2 minutes** after now
+  (EventBridge Scheduler needs ≥ 1 min). If the slot already passed, or is too
+  close, the next free one is used.
+- **DST**: a wall time that doesn't exist (spring-forward gap) moves *forward*
+  by the gap (02:30 → 03:30 PDT). A time that occurs twice (fall-back overlap)
+  uses the *first* occurrence. Slots are de-duplicated by UTC instant.
+- Taken slots are the account's `SLOT#` claim items, written with
+  `attribute_not_exists`, so two concurrent approvals never share a slot (the
+  loser moves to the next one). Rejecting a scheduled draft or a failed
+  hand-off releases the claim.
+
+**tzdata note:** offsets come from the runtime's IANA tzdata. **tzdata 2026f
+moves `America/Vancouver` to permanent UTC-7 from 2026-11-01**, so with current
+data Vancouver has no DST transitions after that date; older tzdata (and the
+Lambda runtime, until AWS updates it) still applies PST/PDT. The code is the
+same either way. The tests pin the gap/overlap behaviour on
+`America/Los_Angeles` and accept either Vancouver variant.
+
+### Auto-publish and the generation hook
+
+`publishing.onDraftReady(draft)` is the hook for generation (JIN-12): call it
+after a draft enters `pending_approval`. If the account's `autoPublish` is
+exactly `true` it runs the same approve path (slot + hand-off, `approvedBy:
+"auto"`). If that fails the draft stays in the queue. With `autoPublish` false
+it does nothing: **nothing publishes without an explicit approve.** It never
+raises; it returns `{autoApproved, draft?, error?}`.

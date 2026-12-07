@@ -6,7 +6,7 @@ a daily heartbeat so operational silence itself is visible.
 import logging
 from datetime import datetime, timedelta, timezone
 
-from social import alerts, publisher, storage
+from social import alerts, content_bridge, publisher, storage
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -29,6 +29,17 @@ def _isoNowUtc():
 def _isoSinceHours(hours):
     when = datetime.now(timezone.utc) - timedelta(hours=hours)
     return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _notifyContentFailed(postId, error, parent=None):
+    """Content Studio posts (parent.contentRef) learn about failures the
+    sweep decides, too. Never raises."""
+    try:
+        if parent is None:
+            parent = storage.getPost(postId)["parent"]
+        content_bridge.notifyResult(parent, storage.STATUS_FAILED, error=error)
+    except Exception:  # noqa: BLE001
+        logger.exception("content failure callback for postId=%s failed", postId)
 
 
 def _recoverStrandedContainers():
@@ -62,12 +73,15 @@ def _recoverStrandedContainers():
     expiredTargets = storage.findExpiredContainerTargets(CONTAINER_VALIDITY_HOURS)
     for t in expiredTargets:
         postId, targetPlatform, accountId = t["postId"], t["platform"], t["accountId"]
-        storage.updateTargetStatus(
+        lastError = f"Container expired (exceeded {CONTAINER_VALIDITY_HOURS}h validity window)"
+        marked = storage.updateTargetStatus(
             postId, targetPlatform, accountId, storage.STATUS_FAILED,
             expectedNotStatus=storage.STATUS_PUBLISHED,
-            lastError=f"Container expired (exceeded {CONTAINER_VALIDITY_HOURS}h validity window)",
+            lastError=lastError,
         )
         storage.rollupParentStatus(postId)
+        if marked:
+            _notifyContentFailed(postId, lastError)
         expired.append({"postId": postId, "platform": targetPlatform, "accountId": accountId})
 
     if expired:
@@ -104,11 +118,13 @@ def _reconcile(graceMinutes=DEFAULT_GRACE_MINUTES):
         ]
         if overCap:
             for t in overCap:
+                lastError = t.get("lastError") or "Exceeded retry attempts (reconciliation sweep)"
                 storage.updateTargetStatus(
                     postId, t["platform"], t["accountId"], storage.STATUS_FAILED,
-                    lastError=t.get("lastError") or "Exceeded retry attempts (reconciliation sweep)",
+                    lastError=lastError,
                 )
                 cappedTargets.append({"postId": postId, "platform": t["platform"], "accountId": t["accountId"]})
+                _notifyContentFailed(postId, lastError, parent=post["parent"] or parent)
             storage.rollupParentStatus(postId)
         else:
             publisher.processPost(postId)

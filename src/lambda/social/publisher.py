@@ -16,7 +16,7 @@ via checkContainer() below, instead of the normal one-shot postId schedule.
 import logging
 from datetime import datetime, timedelta, timezone
 
-from social import alerts, media, scheduling, storage
+from social import alerts, content_bridge, media, scheduling, storage
 from social.publishers import PublishRequest, PublishResult, UnknownPublisherError, getPublisher
 
 logger = logging.getLogger(__name__)
@@ -113,13 +113,19 @@ def _buildPublishRequest(parent, target, PublisherClass=None):
         PublisherClass = getPublisher(platform)
     needsMediaBytes = getattr(PublisherClass, "needsMediaBytes", True)
 
+    # Content Studio posts (JIN-13) keep their media in the content bucket;
+    # every other post is unchanged (social bucket, same call shapes).
+    bucketKw = {}
+    if parent.get("mediaSource") == media.MEDIA_SOURCE_CONTENT:
+        bucketKw = {"bucket": media.bucketFor(media.MEDIA_SOURCE_CONTENT)}
+
     mediaItems = []
     for key in parent.get("mediaKeys") or []:
         item = {"key": key, "mimeType": _guessMimeType(key), "alt": altByKey.get(key, "")}
         if needsMediaBytes:
-            item["bytes"] = media.getBytes(key)
+            item["bytes"] = media.getBytes(key, **bucketKw)
         else:
-            item["url"] = media.presignGet(key, expiresIn=CONTAINER_MEDIA_URL_EXPIRES_SEC)
+            item["url"] = media.presignGet(key, expiresIn=CONTAINER_MEDIA_URL_EXPIRES_SEC, **bucketKw)
         mediaItems.append(item)
 
     def _onContainerCreated(containerId):
@@ -148,6 +154,7 @@ def _handleFailure(parent, platform, accountId, errorMessage):
     attemptCount = storage.incrementAttempt(postId, platform, accountId)
     if attemptCount >= MAX_ATTEMPTS:
         storage.updateTargetStatus(postId, platform, accountId, storage.STATUS_FAILED, lastError=errorMessage or "")
+        content_bridge.notifyResult(parent, storage.STATUS_FAILED, error=errorMessage or "")
         return {
             "platform": platform, "accountId": accountId, "status": storage.STATUS_FAILED,
             "error": errorMessage, "attemptCount": attemptCount, "skipped": False,
@@ -228,6 +235,9 @@ def _processTarget(parent, target):
         storage.updateTargetStatus(
             postId, platform, accountId, storage.STATUS_PUBLISHED,
             permalink=result.permalink or "", platformPostId=result.platformPostId or "", lastError="",
+        )
+        content_bridge.notifyResult(
+            parent, storage.STATUS_PUBLISHED, permalink=result.permalink, platformPostId=result.platformPostId
         )
         return {"platform": platform, "accountId": accountId, "status": storage.STATUS_PUBLISHED, "skipped": False}
 
@@ -344,6 +354,9 @@ def checkContainer(postId, platform, accountId, checkCount):
             storage.updateTargetStatus(
                 postId, platform, accountId, storage.STATUS_PUBLISHED,
                 permalink=result.permalink or "", platformPostId=result.platformPostId or "", lastError="",
+            )
+            content_bridge.notifyResult(
+                parent, storage.STATUS_PUBLISHED, permalink=result.permalink, platformPostId=result.platformPostId
             )
             derivedStatus = storage.rollupParentStatus(postId)
             return {
