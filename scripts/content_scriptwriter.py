@@ -17,27 +17,26 @@ Stdlib only (urllib, json, argparse), so it runs anywhere python3 does.
 
 Configuration (environment only):
 
-    FUS_CONTENT_API_TOKEN  machine token (fus_ct_...), scopes ideas:read +
-                           scripts:write. Never a CLI argument, never
-                           printed, never put in error output.
-    FUS_CONTENT_API_BASE   API base URL (https). Set it explicitly for the
-                           routine. If unset it is read from window.API_BASE_URL
-                           in https://funkedupshift.com/config.js, and then only
-                           an API Gateway (*.execute-api.<region>.amazonaws.com)
-                           or funkedupshift.com host is accepted.
+    FUS_CONTENT_API_TOKEN  machine token (fus_ct_ + 43 url-safe characters),
+                           scopes ideas:read + scripts:write. Never a CLI
+                           argument, never printed, never put in error
+                           output. A value that isn't in that format is
+                           rejected before any request (exit 2).
+    FUS_CONTENT_API_BASE   API base URL, https (required; there is no
+                           fallback, so the token only ever goes where the
+                           routine's own settings say).
 
-Requests that carry the token never follow HTTP redirects (urllib would
-re-send the Authorization header to wherever a 3xx points); a 3xx is an
-error (exit 2).
+Requests never follow HTTP redirects (urllib would re-send the
+Authorization header to wherever a 3xx points); a 3xx is an error (exit 2).
 
 Validation = the server's schema (content.scriptpack.validateScriptPack,
 imported from src/lambda) PLUS house rules the server does not enforce
 (see houseRules()). House-rule ERRORS block submit just like schema errors;
 WARNINGS are printed and do not block.
 
-Exit codes: 0 ok; 1 validation error, bad input or HTTP 4xx other than
-401/403; 2 configuration, network, redirect or HTTP 5xx; 3 HTTP 401/403 (the
-token is missing, revoked or lacks a scope: stop the whole run).
+Exit codes: 0 ok; 1 validation error, bad input, bad command-line usage or
+HTTP 4xx other than 401/403; 2 configuration, network, redirect or HTTP 5xx;
+3 HTTP 401/403 (the token is revoked or lacks a scope: stop the whole run).
 """
 import argparse
 import json
@@ -59,7 +58,6 @@ from content.models import ValidationError  # noqa: E402
 
 TOKEN_ENV = "FUS_CONTENT_API_TOKEN"
 BASE_ENV = "FUS_CONTENT_API_BASE"
-CONFIG_JS_URL = "https://funkedupshift.com/config.js"
 
 TIMEOUT_S = 20
 RETRY_BACKOFF_S = 2.0
@@ -76,15 +74,27 @@ MAX_HASHTAGS = 25
 BRAND_HASHTAG = "#funkedupshift"
 CTA_DOMAIN = "funkedupshift.com"
 
-_API_HOST_RE = re.compile(r"^[a-z0-9]+\.execute-api\.[a-z0-9-]+\.amazonaws\.com$")
-_CONFIG_RE = re.compile(r"""window\.API_BASE_URL\s*=\s*["']([^"']+)["']""")
-_AI_DISCLOSURE_RE = re.compile(r"\bAI[\s\-‐‑]generated\b", re.IGNORECASE)
+# Mirrors content.tokens._TOKEN_RE (a test keeps them in sync); not imported
+# so the CLI stays stdlib-only without pulling in the Lambda's AWS imports.
+_TOKEN_RE = re.compile(r"fus_ct_[A-Za-z0-9_-]{43}")
+# The disclosure is a line of its own in the positive form, e.g.
+# "Visuals: AI-generated." ("not AI-generated" must not count).
+_AI_DISCLOSURE_RE = re.compile(r"^\s*visuals?\s*:\s*(?:partly\s+|partially\s+)?AI[\s\-‐‑]generated\b",
+                               re.IGNORECASE | re.MULTILINE)
 _ASPECT_RE = re.compile(r"\b(4\s*:\s*5|9\s*:\s*16)\b")
 _INLINE_TAG_RE = re.compile(r"(?:^|\s)#\w+", re.UNICODE)
-_ENGAGEMENT_BAIT = (
-    "tag a friend", "tag someone", "tag your", "like if", "like this if", "share if",
-    "comment yes", "comment below if", "smash that", "double tap if", "type amen",
-)
+# Whole-phrase patterns: "Tag your files automatically" or "what it would look
+# like if AI ran your inbox" are fine; "tag a friend who..." is not.
+_ENGAGEMENT_BAIT = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"\btag (?:a|your) (?:friend|friends|bestie|bff|mate|partner)\b",
+    r"\btag someone who\b",
+    r"\b(?:like|share) (?:this )?if you\b",
+    r"\bcomment\s+[\"'“‘]?(?:yes|amen)\b",
+    r"\bcomment below if\b",
+    r"\bsmash (?:that|the) (?:like|follow)\b",
+    r"\bdouble[- ]tap if\b",
+    r"\btype (?:amen|yes)\b",
+))
 
 
 class CliError(Exception):
@@ -113,52 +123,23 @@ def getToken(env):
             "(scopes ideas:read + scripts:write) and provide it via the environment.",
             EXIT_ENV,
         )
+    if not _TOKEN_RE.fullmatch(token):
+        # Never echo any part of it: a malformed value may still be a secret.
+        raise CliError(f"{TOKEN_ENV} is not a machine token (expected fus_ct_ followed by 43 url-safe "
+                       "characters, nothing else). Re-copy it from Content -> Settings.", EXIT_ENV)
     return token
 
 
-def parseConfigJs(text):
-    """API base URL from config.js text, or None."""
-    m = _CONFIG_RE.search(text or "")
-    return m.group(1).strip() if m else None
-
-
-def _trustedApiHost(host):
-    host = (host or "").lower()
-    return bool(_API_HOST_RE.match(host)) or host == CTA_DOMAIN or host.endswith("." + CTA_DOMAIN)
-
-
-def _checkBase(base, source, restrictHost=False):
-    base = (base or "").strip().rstrip("/")
+def resolveBase(env):
+    """FUS_CONTENT_API_BASE (required, https)."""
+    base = (env.get(BASE_ENV) or "").strip().rstrip("/")
+    if not base:
+        raise CliError(f"{BASE_ENV} not set. Set it to the Content API base URL "
+                       "(https://<id>.execute-api.<region>.amazonaws.com).", EXIT_ENV)
     parts = urllib.parse.urlsplit(base)
     if parts.scheme != "https" or not parts.hostname:
-        raise CliError(f"API base URL from {source} must be an https URL (got {base[:80]!r}).", EXIT_ENV)
-    if restrictHost and not _trustedApiHost(parts.hostname):
-        raise CliError(f"API base URL from {source} has an unexpected host {parts.hostname[:80]!r} "
-                       f"(only *.execute-api.<region>.amazonaws.com or {CTA_DOMAIN}); set {BASE_ENV} explicitly.",
-                       EXIT_ENV)
+        raise CliError(f"{BASE_ENV} must be an https URL (got {base[:80]!r}).", EXIT_ENV)
     return base
-
-
-def resolveBase(env, fetchText=None):
-    """FUS_CONTENT_API_BASE, else window.API_BASE_URL from config.js."""
-    if (env.get(BASE_ENV) or "").strip():
-        return _checkBase(env[BASE_ENV], BASE_ENV)
-    fetchText = fetchText or _fetchConfigJs
-    try:
-        text = fetchText(CONFIG_JS_URL)
-    except CliError as e:
-        raise CliError(f"{BASE_ENV} not set and {CONFIG_JS_URL} could not be read ({e}).", EXIT_ENV)
-    base = parseConfigJs(text)
-    if not base:
-        raise CliError(f"{BASE_ENV} not set and no window.API_BASE_URL found in {CONFIG_JS_URL}.", EXIT_ENV)
-    return _checkBase(base, CONFIG_JS_URL, restrictHost=True)
-
-
-def _fetchConfigJs(url):
-    status, body = request("GET", url, token=None)
-    if status != 200:
-        raise CliError(f"HTTP {status}", EXIT_ENV)
-    return body if isinstance(body, str) else json.dumps(body)
 
 
 # --- HTTP ---------------------------------------------------------------------
@@ -171,13 +152,11 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_TOKEN_OPENER = urllib.request.build_opener(_RefuseRedirect)
-_PLAIN_OPENER = urllib.request.build_opener()
+_OPENER = urllib.request.build_opener(_RefuseRedirect)
 
 
 def _openUrl(req, timeout):
-    opener = _TOKEN_OPENER if req.has_header("Authorization") else _PLAIN_OPENER
-    return opener.open(req, timeout=timeout)
+    return _OPENER.open(req, timeout=timeout)
 
 
 # Indirection so tests can swap the transport (no network in tests).
@@ -186,9 +165,14 @@ _sleep = time.sleep
 
 
 def _scrub(text, token):
+    """Mask the token, including the escaped forms a repr() of it (str or
+    bytes) would show, e.g. in http.client's "Invalid header value b'...'"."""
     text = str(text)
     if token:
-        text = text.replace(token, "***")
+        forms = {token, repr(token)[1:-1], repr(token.encode("utf-8", "backslashreplace"))[2:-1]}
+        for form in sorted(forms, key=len, reverse=True):
+            if form:
+                text = text.replace(form, "***")
     return text
 
 
@@ -330,21 +314,22 @@ def houseRules(pack, idea=None):
         warnings.append(f"hashtags: include the brand tag {BRAND_HASHTAG}.")
 
     lines = [ln.strip() for ln in caption.splitlines() if ln.strip()]
-    while lines and _AI_DISCLOSURE_RE.search(lines[-1]) and CTA_DOMAIN not in lines[-1].lower():
+    while lines and _AI_DISCLOSURE_RE.match(lines[-1]) and CTA_DOMAIN not in lines[-1].lower():
         lines.pop()  # a trailing "Visuals: AI-generated." line may follow the CTA
     if not lines or CTA_DOMAIN not in lines[-1].lower():
         errors.append(f"caption must end with a call to action mentioning {CTA_DOMAIN} "
                       "(only a 'Visuals: AI-generated' line may follow it).")
 
     if _usesAiMedia(pack, idea) and not _AI_DISCLOSURE_RE.search(caption):
-        errors.append("caption must disclose AI visuals (e.g. 'Visuals: AI-generated') because the pack has "
+        errors.append("caption must disclose AI visuals on a line of its own ('Visuals: AI-generated.') because "
+                      "the pack has "
                       "imagePrompts or a sonovidPrompt, or the idea has AI-generated images/videos attached "
                       "(the renderer uses them even when the pack doesn't name them).")
 
     if _INLINE_TAG_RE.search(caption):
         warnings.append("caption contains #hashtags; put them in `hashtags` (they are appended to the caption).")
     low = caption.lower()
-    bait = [p for p in _ENGAGEMENT_BAIT if p in low]
+    bait = [m.group(0) for m in (p.search(low) for p in _ENGAGEMENT_BAIT) if m]
     if bait:
         errors.append(f"caption looks like engagement bait ({', '.join(repr(b) for b in bait)}); rewrite it.")
 
@@ -392,12 +377,15 @@ def loadPack(path):
 
 
 def loadIdea(path):
-    """An idea JSON file: `get` output ({"idea": {...}}), or one `list` entry."""
+    """An idea JSON file: `get` output ({"idea": {...}}), or one `list` entry.
+    It must have an ideaId and a media list, so a wrong file (e.g. the whole
+    `list` output) can't silently skip the media checks."""
     data = loadPack(path)
     if isinstance(data, dict) and isinstance(data.get("idea"), dict):
         data = data["idea"]
-    if not isinstance(data, dict):
-        raise CliError(f"{path} is not an idea object (save the output of `get IDEA_ID`).", EXIT_INVALID)
+    if not (isinstance(data, dict) and isinstance(data.get("ideaId"), str) and isinstance(data.get("media"), list)):
+        raise CliError(f"{path} is not one idea (needs ideaId and a media list); save the output of "
+                       "`get IDEA_ID`.", EXIT_INVALID)
     return data
 
 
@@ -415,22 +403,22 @@ def _dump(obj, out):
     print(json.dumps(obj, indent=2, ensure_ascii=False), file=out)
 
 
-def _client(env, fetchText=None):
+def _client(env):
     token = getToken(env)  # first: a missing token fails before any network call
-    return Client(resolveBase(env, fetchText), token)
+    return Client(resolveBase(env), token)
 
 
-def cmdList(args, env, out, err, fetchText=None):
-    _dump(_client(env, fetchText).listIdeas(args.account_id), out)
+def cmdList(args, env, out, err):
+    _dump(_client(env).listIdeas(args.account_id), out)
     return EXIT_OK
 
 
-def cmdGet(args, env, out, err, fetchText=None):
-    _dump(_client(env, fetchText).getIdea(args.idea_id), out)
+def cmdGet(args, env, out, err):
+    _dump(_client(env).getIdea(args.idea_id), out)
     return EXIT_OK
 
 
-def cmdValidate(args, env, out, err, fetchText=None):
+def cmdValidate(args, env, out, err):
     idea = loadIdea(args.idea) if args.idea else None
     pack, errors, warnings = validatePack(loadPack(args.pack), idea)
     _report(errors, warnings, err)
@@ -445,7 +433,7 @@ def cmdValidate(args, env, out, err, fetchText=None):
     return EXIT_OK
 
 
-def cmdSubmit(args, env, out, err, fetchText=None):
+def cmdSubmit(args, env, out, err):
     raw = loadPack(args.pack)
     pack, errors, warnings = validatePack(raw)
     if errors:
@@ -457,7 +445,7 @@ def cmdSubmit(args, env, out, err, fetchText=None):
         print(f"DRY RUN: {args.pack} is valid (formats: {', '.join(formatsIn(pack))}); nothing sent.", file=out)
         return EXIT_OK
 
-    client = _client(env, fetchText)
+    client = _client(env)
     idea = (client.getIdea(args.idea_id) or {}).get("idea") or {}
     if idea.get("status") != "idea":
         print(f"NOT SUBMITTED: idea {args.idea_id} is {idea.get('status')!r}; packs are only accepted in 'idea'.",
@@ -489,11 +477,20 @@ def cmdSubmit(args, env, out, err, fetchText=None):
 COMMANDS = {"list": cmdList, "get": cmdGet, "validate": cmdValidate, "submit": cmdSubmit}
 
 
+class _Parser(argparse.ArgumentParser):
+    """Usage errors exit 1 (fix the command), not argparse's 2, which here
+    means a config/network problem that should stop the run."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_INVALID, f"{self.prog}: error: {message}\n")
+
+
 def buildParser():
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog="content_scriptwriter.py",
-        description="Content Studio scriptwriter helper (JIN-17). Token comes from "
-                    f"${TOKEN_ENV} only; API base from ${BASE_ENV} or funkedupshift.com/config.js.",
+        description="Content Studio scriptwriter helper (JIN-17). Token from "
+                    f"${TOKEN_ENV} only; API base from ${BASE_ENV} (required).",
     )
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("list", help="ideas awaiting a script (oldest first)")
@@ -510,7 +507,7 @@ def buildParser():
     return p
 
 
-def main(argv=None, env=None, out=None, err=None, fetchText=None):
+def main(argv=None, env=None, out=None, err=None):
     import os
     env = os.environ if env is None else env
     out = out or sys.stdout
@@ -518,7 +515,7 @@ def main(argv=None, env=None, out=None, err=None, fetchText=None):
     args = buildParser().parse_args(argv)
     token = (env.get(TOKEN_ENV) or "").strip()
     try:
-        return COMMANDS[args.command](args, env, out, err, fetchText)
+        return COMMANDS[args.command](args, env, out, err)
     except CliError as e:
         print(f"error: {_scrub(e, token)}", file=err)
         return e.code

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src" / "lambda"))
 
 EXAMPLE = ROOT / "docs" / "content" / "examples" / "script-pack-example.json"
-TOKEN = "fus_ct_SECRETsecretSECRETsecretSECRETsecret12345"
+TOKEN = "fus_ct_SECRETsecretSECRETsecretSECRETsecret1234567"
 BASE = "https://api.example.test"
 IDEA_ID = "11111111-2222-4333-8444-555555555555"
 MEDIA_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -50,9 +50,9 @@ def _write(tmp_path, pack, name="pack.json"):
     return str(p)
 
 
-def _run(argv, env=None, fetchText=None):
+def _run(argv, env=None):
     out, err = io.StringIO(), io.StringIO()
-    code = CS.main(argv, env=env if env is not None else {}, out=out, err=err, fetchText=fetchText)
+    code = CS.main(argv, env=env if env is not None else {}, out=out, err=err)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -256,6 +256,17 @@ def test_submit_refuses_unreferenced_ai_media_without_disclosure(monkeypatch, tm
     assert [c["method"] for c in srv.calls] == ["GET"]
 
 
+@pytest.mark.parametrize("content", [
+    {"ideas": [{"ideaId": IDEA_ID, "media": []}]},   # whole `list` output
+    {"ideaId": IDEA_ID},                               # no media list
+    {"idea": {"media": []}},                           # no ideaId
+    [1, 2],
+])
+def test_validate_idea_file_must_be_one_idea(tmp_path, content):
+    code, out, err = _run(["validate", str(EXAMPLE), "--idea", _write(tmp_path, content, "idea.json")])
+    assert code == 1 and "is not one idea" in err
+
+
 def test_validate_with_idea_file_runs_media_checks(tmp_path):
     pack = _pack()
     pack["imagePrompts"] = []
@@ -283,6 +294,46 @@ def test_engagement_bait_is_an_error():
     assert any("engagement bait" in e for e in errors)
 
 
+@pytest.mark.parametrize("line", [
+    "Tag your files automatically with one prompt.",
+    "Here's what it would look like if AI ran your inbox.",
+    "Share your results with your team.",
+    "Comment on any doc in seconds.",
+])
+def test_ordinary_captions_are_not_engagement_bait(line):
+    pack = _pack()
+    pack["caption"] = f"{line}\n\nMore at funkedupshift.com\nVisuals: AI-generated."
+    errors, _ = _rules(pack)
+    assert not any("engagement bait" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("line", [
+    "Tag someone who needs this.", "Like if you agree!", "Comment YES for the prompt.",
+    "Comment \"yes\" below", "Double tap if this helped", "Share this if you learned something",
+    "Tag your bestie.",
+])
+def test_engagement_bait_phrases(line):
+    pack = _pack()
+    pack["caption"] = f"{line}\n\nMore at funkedupshift.com\nVisuals: AI-generated."
+    errors, _ = _rules(pack)
+    assert any("engagement bait" in e for e in errors)
+
+
+@pytest.mark.parametrize("disclosure,ok", [
+    ("Visuals: AI-generated.", True),
+    ("Visual: AI generated", True),
+    ("visuals: partly AI-generated", True),
+    ("Visuals: not AI-generated.", False),
+    ("These visuals are not AI-generated.", False),
+    ("Not AI-generated, promise.", False),
+])
+def test_ai_disclosure_must_be_a_positive_visuals_line(disclosure, ok):
+    pack = _pack()  # has imagePrompts, so the disclosure is required
+    pack["caption"] = f"Body.\n\nMore at funkedupshift.com\n{disclosure}"
+    errors, _ = _rules(pack)
+    assert any("disclose AI visuals" in e for e in errors) is (not ok)
+
+
 def test_warnings_for_inline_hashtags_aspect_ratio_and_reel_mismatch():
     pack = _pack()
     pack["caption"] = "Body #ai\n\nMore at funkedupshift.com\nVisuals: AI-generated"
@@ -296,67 +347,23 @@ def test_warnings_for_inline_hashtags_aspect_ratio_and_reel_mismatch():
     assert "voiceover totals 3s" in text
 
 
-# --- config / base URL ----------------------------------------------------------------
+# --- base URL (env only) ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("text,expected", [
-    ('window.API_BASE_URL = "https://abc.execute-api.us-east-1.amazonaws.com/";', "https://abc.execute-api.us-east-1.amazonaws.com/"),
-    ("window.SOMETHING='x';\nwindow.API_BASE_URL='https://x.example/';\n", "https://x.example/"),
-    ("window.OTHER = 1;", None),
-    ("", None),
-])
-def test_parse_config_js(text, expected):
-    assert CS.parseConfigJs(text) == expected
+def test_resolve_base_from_env_strips_slash():
+    assert CS.resolveBase({CS.BASE_ENV: "https://api.example.test/"}) == BASE
 
 
-def test_resolve_base_prefers_env_and_strips_slash():
-    assert CS.resolveBase({CS.BASE_ENV: "https://api.example.test/"},
-                          fetchText=lambda u: pytest.fail("should not fetch")) == BASE
-
-
-def test_resolve_base_from_config_js():
-    seen = []
-
-    def fetch(url):
-        seen.append(url)
-        return 'window.API_BASE_URL = "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com/";'
-    assert CS.resolveBase({}, fetchText=fetch) == "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com"
-    assert seen == [CS.CONFIG_JS_URL]
-
-
-def test_resolve_base_fails_clearly():
+def test_resolve_base_is_required_no_fallback():
     with pytest.raises(CS.CliError) as e:
-        CS.resolveBase({}, fetchText=lambda u: "nothing here")
-    assert e.value.code == 2 and "API_BASE_URL" in str(e.value)
-
-    def down(url):
-        raise CS.CliError("network error", 2)
-    with pytest.raises(CS.CliError) as e:
-        CS.resolveBase({}, fetchText=down)
-    assert e.value.code == 2 and "could not be read" in str(e.value)
+        CS.resolveBase({})
+    assert e.value.code == 2 and "FUS_CONTENT_API_BASE not set" in str(e.value)
 
 
-@pytest.mark.parametrize("base,ok", [
-    ("https://abc123.execute-api.us-east-1.amazonaws.com/", True),
-    ("https://api.funkedupshift.com", True),
-    ("https://funkedupshift.com", True),
-    ("https://evil.example.com", False),
-    ("https://funkedupshift.com.evil.example", False),
-    ("https://notfunkedupshift.com", False),
-    ("https://abc.execute-api.us-east-1.amazonaws.com.evil.example", False),
-])
-def test_config_js_base_host_is_restricted(base, ok):
-    fetch = lambda u: f'window.API_BASE_URL = "{base}";'  # noqa: E731
-    if ok:
-        assert CS.resolveBase({}, fetchText=fetch) == base.rstrip("/")
-    else:
-        with pytest.raises(CS.CliError) as e:
-            CS.resolveBase({}, fetchText=fetch)
-        assert e.value.code == 2 and CS.BASE_ENV in str(e.value)
-
-
-def test_explicit_base_env_is_not_host_restricted():
-    assert CS.resolveBase({CS.BASE_ENV: "https://staging.example.test"}) == "https://staging.example.test"
+def test_list_without_base_exits_2_before_any_network():
+    code, out, err = _run(["list"], env={CS.TOKEN_ENV: TOKEN})
+    assert code == 2 and "FUS_CONTENT_API_BASE not set" in err
+    assert TOKEN not in out + err
 
 
 def test_resolve_base_requires_https():
@@ -365,20 +372,45 @@ def test_resolve_base_requires_https():
     assert e.value.code == 2
 
 
-def test_resolve_base_fetches_config_js_over_http_layer(monkeypatch):
-    srv = FakeServer((200, 'window.API_BASE_URL = "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com/";'))
-    monkeypatch.setattr(CS, "_urlopen", srv)
-    assert CS.resolveBase({}) == "https://gd6m8kct88.execute-api.us-east-1.amazonaws.com"
-    assert "Authorization" not in srv.calls[0]["headers"]
-
-
 # --- token hygiene ---------------------------------------------------------------------
 
 
 def test_missing_token_exits_2_before_any_network():
-    code, out, err = _run(["list"], env={}, fetchText=lambda u: pytest.fail("no fetch without a token"))
+    code, out, err = _run(["list"], env={CS.BASE_ENV: BASE})
     assert code == 2
     assert "FUS_CONTENT_API_TOKEN not set" in err
+
+
+def test_token_format_mirrors_the_server():
+    from content import tokens
+    assert CS._TOKEN_RE.pattern == tokens._TOKEN_RE.pattern
+    assert CS._TOKEN_RE.fullmatch(TOKEN)
+
+
+@pytest.mark.parametrize("bad", [
+    "fus_ct_SECRETabc\ndef",                      # control character: http.client would repr it in a ValueError
+    TOKEN + "\r\nX-Injected: 1",
+    "fus_ct_SECRETtooshort",
+    TOKEN[:-1] + "!",
+    "Bearer " + TOKEN,
+])
+def test_malformed_token_rejected_without_echo_or_network(bad):
+    code, out, err = _run(["list"], env={CS.TOKEN_ENV: bad, CS.BASE_ENV: BASE})
+    assert code == 2 and "is not a machine token" in err
+    assert "SECRET" not in out + err
+
+
+def test_scrub_masks_repr_forms_of_the_token():
+    tok = "fus_ct_SECRETabc\ndef"
+    msg = f"Invalid header value {('Bearer ' + tok).encode()!r} and {tok!r} and {tok}"
+    scrubbed = CS._scrub(msg, tok)
+    assert "SECRETabc" not in scrubbed and "def" not in scrubbed.replace("undef", "")
+
+
+def test_usage_errors_exit_1_not_2():
+    with pytest.raises(SystemExit) as e:
+        CS.main(["submit"], env={}, out=io.StringIO(), err=io.StringIO())
+    assert e.value.code == 1
 
 
 def test_token_is_not_a_cli_argument():
@@ -617,11 +649,13 @@ def test_redirect_exits_2_through_cli(monkeypatch):
     assert len(srv.calls) == 1 and TOKEN not in out + err
 
 
-def test_tokenless_requests_may_follow_redirects(monkeypatch, redirectServer):
+def test_redirect_refused_even_without_token(monkeypatch, redirectServer):
     base, hits = redirectServer
     monkeypatch.setattr(CS, "_urlopen", CS._openUrl)
-    assert CS.request("GET", base + "/content/x") == (200, {"ok": True})
-    assert [h[0] for h in hits] == ["/content/x", "/elsewhere"]
+    with pytest.raises(CS.ApiError) as e:
+        CS.request("GET", base + "/content/x")
+    assert e.value.code == 2
+    assert [h[0] for h in hits] == ["/content/x"]
 
 
 # --- contract: the CLI's requests through the real machine API router -------------

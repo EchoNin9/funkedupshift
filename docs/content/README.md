@@ -326,26 +326,26 @@ run lists ideas awaiting a script, writes a pack for up to 5 of them
   aspect ratio in image prompts, voiceover/shot timing = warnings). `submit`
   refuses on any error and re-checks that the idea is still `idea` with no
   pack. One retry on 5xx or network errors, never on 4xx. Exit codes: 0 ok,
-  1 validation / HTTP 4xx, 2 config / network / redirect / HTTP 5xx,
-  3 HTTP 401/403 (token missing, revoked or under-scoped: the routine stops).
-- The AI-visuals disclosure ("Visuals: AI-generated.") is required when the
+  1 validation / usage / HTTP 4xx, 2 config / network / redirect / HTTP 5xx,
+  3 HTTP 401/403 (token revoked or under-scoped: the routine stops).
+- The AI-visuals disclosure (a caption line "Visuals: AI-generated.") is required when the
   pack has `imagePrompts` or a `sonovidPrompt`, or the idea has **any**
   AI-generated image or video attached, referenced or not: the renderer
   fills slides and shots that name no `mediaId` with the idea's own images
   and videos. The idea-media part runs at `submit` (and in `validate` with
   `--idea`).
-- Config is environment-only: `FUS_CONTENT_API_TOKEN` (required, never a CLI
-  argument, never printed) and `FUS_CONTENT_API_BASE`. **The routine should
-  set `FUS_CONTENT_API_BASE` explicitly** (today
-  `https://gd6m8kct88.execute-api.us-east-1.amazonaws.com`). If it's unset
-  the CLI reads `window.API_BASE_URL` from `https://funkedupshift.com/config.js`
-  and accepts only an `*.execute-api.<region>.amazonaws.com` or
-  funkedupshift.com host. Requests that carry the token never follow HTTP
-  redirects, so the token is never re-sent to another host.
+- Config is environment-only, and both are required:
+  `FUS_CONTENT_API_TOKEN` (must be `fus_ct_` + 43 url-safe characters; never
+  a CLI argument, never printed) and `FUS_CONTENT_API_BASE` (https; today
+  `https://gd6m8kct88.execute-api.us-east-1.amazonaws.com`). There is no
+  fallback (e.g. reading `config.js`), so the token only goes where the
+  routine's own settings say. Requests never follow HTTP redirects, so the
+  token is never re-sent to another host.
 
 **Owner setup:** create a machine token in **Content → Settings** with scopes
 `ideas:read` + `scripts:write`, and store it as the Paperclip company secret
-`FUS_CONTENT_API_TOKEN` bound to the scriptwriter routine. Never paste it into
+`FUS_CONTENT_API_TOKEN` bound to the scriptwriter routine, and set
+`FUS_CONTENT_API_BASE` on the routine to the API base above. Never paste it into
 a task, comment, file or the repo. Revoke it in Content → Settings if it
 leaks; the routine then stops with a 401 until a new one is stored.
 
