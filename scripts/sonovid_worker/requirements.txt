@@ -1,0 +1,4 @@
+# sonovid worker (JIN-16) — runs on the owner's machine, not in Lambda.
+# After installing: `python -m playwright install chromium`
+playwright>=1.45
+cryptography>=42.0

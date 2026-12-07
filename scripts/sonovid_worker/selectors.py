@@ -1,0 +1,91 @@
+"""Every sonovid.ai URL and selector lives here and nowhere else.
+
+When sonovid.ai changes its UI, the worker exits 6 ("ui-changed") naming the
+constant that failed; fix it HERE only.
+
+Provenance (2026-12-07): only two PUBLIC pages were loaded, unauthenticated,
+once each: https://sonovid.ai/ and https://sonovid.ai/dashboard. Both are
+client-rendered (Next.js) behind Cloudflare, so the logged-in app could not
+be inspected. "verified" below means the link or UI string appears in that
+public HTML / i18n bundle; it does NOT mean the element was seen in the app.
+Everything marked `# UNVERIFIED` must be checked with the real login
+(`--headed`) before the first unattended run.
+
+Selectors use Playwright syntax; a comma-separated list matches any branch.
+"""
+
+HOST = "sonovid.ai"
+BASE_URL = "https://" + HOST
+HOME_URL = BASE_URL + "/"
+DASHBOARD_URL = BASE_URL + "/dashboard"   # verified: public nav link + CTA target
+CREATIONS_URL = BASE_URL + "/creations"   # verified: public nav link ("revisit previous generations")
+PRICING_URL = BASE_URL + "/pricing"       # verified: public nav link
+
+# --- login -----------------------------------------------------------------
+# The dashboard shows the sign-in UI when logged out. "Sign in" and
+# "Continue with Google" are verified UI strings; where they render is not.
+LOGIN_URL = DASHBOARD_URL  # UNVERIFIED: assumes /dashboard opens the sign-in form/modal when logged out
+LOGIN_OPEN_BUTTON = 'button:has-text("Sign in"), a:has-text("Sign in")'  # UNVERIFIED
+LOGIN_EMAIL_INPUT = 'input[type="email"], input[placeholder="you@example.com"]'  # UNVERIFIED (placeholder string verified)
+LOGIN_PASSWORD_INPUT = 'input[type="password"]'  # UNVERIFIED
+# Scoped to the password form: a page-level "Sign in" button (the opener) must never match.
+# If it doesn't match, the worker presses Enter in the password field instead.
+LOGIN_SUBMIT = 'form:has(input[type="password"]) button[type="submit"]'  # UNVERIFIED
+LOGIN_ERROR = '[role="alert"]'  # UNVERIFIED
+
+# Present only when logged in. The credit balance is shown in the app chrome.
+LOGGED_IN_MARKER = '[data-testid="credit-balance"], header :text-matches("[0-9][0-9,]* ?credits?", "i")'  # UNVERIFIED
+
+# --- credits ---------------------------------------------------------------
+CREDIT_BALANCE = LOGGED_IN_MARKER  # UNVERIFIED
+CREDIT_BALANCE_REGEX = r"([0-9][0-9,]*)\s*credits?"  # "{credits} credits" string verified in the bundle
+INSUFFICIENT_CREDITS = 'text="Insufficient credits"'  # UNVERIFIED (string verified)
+
+# --- generate --------------------------------------------------------------
+GENERATE_URL = DASHBOARD_URL  # UNVERIFIED: assumes the generator lives on the dashboard
+VIDEO_MODE_TAB = '[role="tab"]:has-text("Video"), button:has-text("Video")'  # UNVERIFIED; optional, clicked if present
+PROMPT_INPUT = 'textarea'  # UNVERIFIED (a promptPlaceholder string exists; max 2000 chars, min 3)
+GENERATE_BUTTON = 'button:has-text("Generate")'  # UNVERIFIED (string "Generate" verified)
+PROMPT_MAX_CHARS = 2000  # verified: "Prompt must not exceed 2000 characters"
+
+# --- render status ---------------------------------------------------------
+RENDER_IN_PROGRESS = ':text("Generating...")'  # UNVERIFIED (string verified)
+RENDER_FAILED = ':text-matches("generation failed|failed to generate", "i")'  # UNVERIFIED
+DOWNLOAD_BUTTON = 'a:has-text("Download Video"), button:has-text("Download Video"), a[download][href*=".mp4"]'  # UNVERIFIED (string verified)
+
+# Our creation. After Generate the worker saves the creation URL if the app
+# navigates to one; otherwise it finds the creation on /creations by the FULL
+# prompt (normalised whitespace/case), ignoring creations that already matched
+# before it clicked Generate. Zero matches = not found yet; more than one =
+# ambiguous -> exit 6 (never guess, never resubmit).
+CREATION_PATH_PREFIX = "/creations/"  # UNVERIFIED: assumes each creation has its own /creations/<id> page
+CREATION_ITEM = 'a[href^="/creations/"], [data-creation-id], [data-testid="creation-card"]'  # UNVERIFIED
+CREATION_ID_ATTR = "data-creation-id"  # UNVERIFIED
+CREATIONS_SCAN_LIMIT = 30  # newest cards checked on /creations
+# Status and download checks are scoped to this element on our creation's page,
+# so another creation shown on the same page can't be mistaken for ours.
+CREATION_DETAIL_ROOT = "main"  # UNVERIFIED
+
+# --- challenge / bot-check markers (pure detection, see challenge.py) ------
+CHALLENGE_IFRAME_SRC = (
+    "google.com/recaptcha", "recaptcha.net", "hcaptcha.com",
+    "challenges.cloudflare.com", "turnstile",
+)
+CHALLENGE_SELECTORS = (
+    'iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="challenges.cloudflare.com"]',
+    ".cf-turnstile", "#challenge-form", "#cf-challenge-running", ".g-recaptcha", ".h-captcha",
+)
+CHALLENGE_TEXT = (
+    "verify you are human", "verifying you are human", "are you a robot", "i'm not a robot",
+    "checking your browser", "checking if the site connection is secure", "unusual traffic",
+    "complete the security check", "press and hold", "attention required",
+)
+CHALLENGE_TITLES = ("just a moment", "attention required", "access denied")
+CHALLENGE_STATUS = (403, 429)
+
+# Elements healthcheck expects on GENERATE_URL when logged in.
+HEALTHCHECK_SELECTORS = {
+    "PROMPT_INPUT": PROMPT_INPUT,
+    "GENERATE_BUTTON": GENERATE_BUTTON,
+    "CREDIT_BALANCE": CREDIT_BALANCE,
+}
