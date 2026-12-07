@@ -59,6 +59,10 @@ def _pruneStalePending(sub, items):
     kept = []
     for m in items:
         if m.get("status") == "pending" and (m.get("createdAt") or "") < cutoff:
+            # Delete the object too: if /complete re-tagged it but then failed to
+            # save the record, the lifecycle rule would never expire it.
+            if m.get("s3Key"):
+                media.deleteObject(m["s3Key"])
             storage.deleteMedia(sub, m["mediaId"])
             continue
         kept.append(m)
@@ -219,7 +223,8 @@ def createUploadUrl(event, claims):
     storage.createMedia(sub, item)
     url = media.presignPut(key, ct)
     return jsonResponse({"mediaId": mediaId, "uploadUrl": url, "method": "PUT",
-                         "headers": {"Content-Type": ct, media.TAGGING_HEADER: media.PENDING_TAGGING},
+                         "headers": {"Content-Type": ct, media.TAGGING_HEADER: media.PENDING_TAGGING,
+                                     "If-None-Match": "*"},
                          "expiresIn": media.UPLOAD_URL_EXPIRES_IN}, 201)
 
 

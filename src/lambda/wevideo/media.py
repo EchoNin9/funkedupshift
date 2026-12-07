@@ -98,10 +98,13 @@ def renderKeys(sub, projectId, jobId):
 def presignPut(key, contentType, expiresIn=UPLOAD_URL_EXPIRES_IN):
     # ContentType is part of the signature, so the browser must send exactly
     # the type it declared -- the stored object can't silently become e.g. text/html.
+    # IfNoneMatch="*" makes the URL create-only (S3 conditional write): once the
+    # object exists the URL can't be reused to swap in a bigger file after
+    # /complete has checked the size.
     return _client().generate_presigned_url(
         "put_object",
         Params={"Bucket": WEVIDEO_MEDIA_BUCKET, "Key": key, "ContentType": contentType,
-                "Tagging": PENDING_TAGGING},
+                "Tagging": PENDING_TAGGING, "IfNoneMatch": "*"},
         ExpiresIn=expiresIn,
     )
 

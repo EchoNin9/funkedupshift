@@ -276,7 +276,8 @@ def test_upload_url_key_is_scoped_and_sanitized(table, s3):
     item = storage.getMedia("user-1", body["mediaId"])
     assert item["s3Key"] == f"media/user-1/{body['mediaId']}/passwd_.mp4"
     assert item["contentType"] == "video/mp4" and item["status"] == "pending"
-    assert body["headers"] == {"Content-Type": "video/mp4", "x-amz-tagging": "wevideo-state=pending"}
+    assert body["headers"] == {"Content-Type": "video/mp4", "x-amz-tagging": "wevideo-state=pending",
+                               "If-None-Match": "*"}
 
 
 def test_complete_requires_object_and_matching_type(table, s3):
@@ -737,6 +738,27 @@ def test_stale_pending_upload_is_pruned_and_frees_quota(table, s3, monkeypatch):
     routes.storage.putMedia("user-1", stale)
     assert _call("POST", "/wevideo/media/upload-url", {"filename": "b.mp4", "contentType": "video/mp4", "size": 1})[0] == 201
     assert routes.storage.getMedia("user-1", body["mediaId"]) is None
+
+
+def test_upload_url_is_create_only(table, s3):
+    code, body = _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 1})
+    assert code == 201
+    assert body["headers"]["If-None-Match"] == "*"
+
+
+def test_presign_put_signs_conditional_write_and_tag_headers(monkeypatch):
+    # Real botocore signer (offline, dummy creds) -- not the fake used above --
+    # so this pins what S3 will actually enforce on the browser's PUT.
+    import boto3
+    from botocore.config import Config
+    from urllib.parse import parse_qs, urlparse
+    real = boto3.client("s3", region_name="us-east-1", aws_access_key_id="AKIDEXAMPLE",
+                        aws_secret_access_key="secret", config=Config(signature_version="s3v4"))
+    monkeypatch.setattr(media, "_client", lambda: real)
+    monkeypatch.setattr(media, "WEVIDEO_MEDIA_BUCKET", "fus-wevideo-media-test")
+    url = media.presignPut("media/u/x/a.mp4", "video/mp4")
+    signed = parse_qs(urlparse(url).query)["X-Amz-SignedHeaders"][0].split(";")
+    assert {"content-type", "if-none-match", "x-amz-tagging"} <= set(signed)
 
 
 def test_default_caps():

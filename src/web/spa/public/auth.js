@@ -237,10 +237,14 @@
       // Hosted-UI (Google) sessions: local tokens are cleared above; also end
       // the Cognito hosted-UI session so the next "Sign in with Google" can't
       // silently reuse it. Password sessions never get here.
+      // Returns true when it is navigating away, so callers must not issue
+      // their own redirect afterwards (that would cancel the /logout hop).
       if (federated && isGoogleSsoEnabled()) {
         window.location.assign(cognitoDomain() + '/logout?client_id=' + encodeURIComponent(clientId) +
           '&logout_uri=' + encodeURIComponent(window.location.origin + '/auth'));
+        return true;
       }
+      return false;
     },
 
     getAccessToken: function (callback) {
