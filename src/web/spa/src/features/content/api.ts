@@ -40,7 +40,8 @@ export interface IGAccount {
   driveFolderId?: string;
   source: "manual" | "social-import";
   socialAccountRef?: string;
-  hasToken: boolean;
+  /** null = the server couldn't tell (SSM error/throttling); shown as "Unknown". */
+  hasToken: boolean | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -67,7 +68,7 @@ export const DEFAULT_SCHEDULE: ContentSchedule = {
 export interface ImportResult {
   created: string[];
   updated: string[];
-  skipped: { socialAccountRef: string; reason: string }[];
+  skipped: { socialAccountRef: string; accountId?: string; reason: string }[];
 }
 
 export class ApiError extends Error {

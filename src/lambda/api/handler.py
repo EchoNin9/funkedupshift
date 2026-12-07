@@ -33,6 +33,17 @@ MEDIA_BUCKET = os.environ.get("MEDIA_BUCKET", "")
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 
 ROLE_DISPLAY_MAP = {"admin": "SuperAdmin", "manager": "Manager", "user": "User"}
+# Custom groups whose membership is admin-controlled: they can't be joined
+# through the self-service POST /me/groups and are hidden from GET /groups.
+# Admins/managers still add members via POST /admin/users/{username}/groups.
+# `Content` gates the Content Studio module (src/lambda/content/access.py).
+# Compared case-insensitively.
+ADMIN_MANAGED_GROUPS = frozenset({"Content"})
+_ADMIN_MANAGED_GROUPS_LOWER = frozenset(g.lower() for g in ADMIN_MANAGED_GROUPS)
+
+
+def _isAdminManagedGroup(name):
+    return str(name or "").strip().lower() in _ADMIN_MANAGED_GROUPS_LOWER
 _DATE_QUERY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -3282,6 +3293,8 @@ def listGroupsForSelfJoin(event):
         for item in result.get("Items", []):
             g = _dynamoItemToDict(item)
             g["name"] = g.get("name") or g.get("PK", "").replace("GROUP#", "")
+            if _isAdminManagedGroup(g["name"]):
+                continue  # admin-controlled membership: not self-joinable
             groups.append(g)
         groups.sort(key=lambda x: (x.get("name") or "").lower())
         return jsonResponse({"groups": groups})
@@ -3307,6 +3320,10 @@ def joinGroupSelf(event):
             return jsonResponse({"error": "groupName is required"}, 400)
         if not re.match(r"^[a-zA-Z0-9_-]+$", group_name):
             return jsonResponse({"error": "groupName must be alphanumeric, underscore, or hyphen"}, 400)
+        if _isAdminManagedGroup(group_name):
+            return jsonResponse(
+                {"error": f"Group '{group_name}' can't be self-joined; ask an admin to add you"}, 403
+            )
         user_id = user.get("userId", "")
         dynamodb = boto3.client("dynamodb")
         group_check = dynamodb.get_item(

@@ -310,7 +310,13 @@ const TokenForm: React.FC<{ account: IGAccount; onSaved: () => void }> = ({ acco
           className={inputCls}
           value={value}
           onChange={(e) => setValue(e.target.value)}
-          placeholder={account.hasToken ? "Replace the stored token" : "Paste an Instagram access token"}
+          placeholder={
+            account.hasToken === null
+              ? "Token status unknown; paste a token to set or replace it"
+              : account.hasToken
+                ? "Replace the stored token"
+                : "Paste an Instagram access token"
+          }
         />
         <button type="submit" className={primaryBtn} disabled={saving || !value.trim()}>
           {saving ? "Saving…" : "Save token"}
@@ -521,7 +527,9 @@ const ContentAccountsPage: React.FC = () => {
                     {a.displayName && <span className="ml-2 font-normal text-text-secondary">{a.displayName}</span>}
                   </p>
                   <div className="mt-1 flex flex-wrap gap-2 text-xs">
-                    {a.hasToken ? (
+                    {a.hasToken === null ? (
+                      <span className="rounded bg-surface-3 px-2 py-0.5 text-text-tertiary">Token: Unknown</span>
+                    ) : a.hasToken ? (
                       <span className="rounded bg-surface-3 px-2 py-0.5 text-text-primary">Has token</span>
                     ) : a.source === "social-import" ? (
                       <span className="rounded bg-surface-3 px-2 py-0.5 text-text-secondary">Uses social module token</span>

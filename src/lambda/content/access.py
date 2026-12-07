@@ -5,7 +5,14 @@ main API's `Expenses` gate (api/handler.py _requireExpensesGroup).
 Allowed when EITHER
   - the JWT `cognito:groups` claim contains `admin`, OR
   - the MAIN table holds the membership item PK=USER#{sub},
-    SK=MEMBERSHIP#Content (written by the existing Groups admin UI).
+    SK=MEMBERSHIP#Content written by SOMEONE ELSE: its `addedBy` must be
+    present and differ from {sub}. The admin add-member endpoint
+    (POST /admin/users/{username}/groups, api/handler.py addUserToGroup)
+    sets addedBy to the acting admin/manager's sub; the self-service
+    POST /me/groups sets addedBy to the caller's own sub. `Content` is in
+    handler.py ADMIN_MANAGED_GROUPS so self-join is refused (403), and this
+    check additionally rejects any self-added row written before that fix
+    or by any other path.
 
 The membership check is ONE GetItem against the main table. This Lambda's
 IAM role may only call dynamodb:GetItem on that table, and only for keys
@@ -71,7 +78,8 @@ def isAdmin(claims):
 
 
 def isContentMember(sub):
-    """Single GetItem on the main table; False on ANY failure."""
+    """Single GetItem on the main table; False on ANY failure. A row the
+    member added themselves (addedBy missing or == sub) does not count."""
     if not sub or not MAIN_TABLE:
         return False
     try:
@@ -79,7 +87,14 @@ def isContentMember(sub):
             TableName=MAIN_TABLE,
             Key={"PK": {"S": f"USER#{sub}"}, "SK": {"S": f"MEMBERSHIP#{CONTENT_GROUP}"}},
         )
-        return bool(resp.get("Item"))
+        item = resp.get("Item") or {}
+        if not item:
+            return False
+        addedBy = str((item.get("addedBy") or {}).get("S") or "").strip()
+        if not addedBy or addedBy == sub:
+            logger.info("content membership row for a user is self-added or has no addedBy; denying")
+            return False
+        return True
     except Exception as e:  # fail closed
         logger.warning("content membership check failed (%s); denying", type(e).__name__)
         return False

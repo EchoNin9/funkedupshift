@@ -52,7 +52,13 @@ from content import access, models, secrets, storage
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# Matched with fullmatch(): `$` would also accept a trailing newline.
+_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_IG_USER_ID_RE = re.compile(r"\d{1,32}")
+
+# Per-owner cap on IGAccounts (manual + imported). Enforced on create and on
+# admin import (excess imports are skipped with a reason).
+MAX_ACCOUNTS_PER_OWNER = 25
 
 # Whitelist of IGAccount fields a response may contain. Anything else on the
 # item (PK/SK/entityType, or any future internal field) is dropped.
@@ -145,7 +151,7 @@ def _findOwned(event, ctx, sk):
 
 
 def _resolveAccount(event, ctx, accountId):
-    if not accountId or not _ID_RE.match(accountId):
+    if not accountId or not _ID_RE.fullmatch(accountId):
         return None
     item = _findOwned(event, ctx, storage.accountSk(accountId))
     if not item or item.get("entityType") != storage.ENTITY_ACCOUNT:
@@ -153,20 +159,36 @@ def _resolveAccount(event, ctx, accountId):
     return item
 
 
-def _publicAccount(item, hasToken=None):
+_LOOKUP = object()
+
+
+def _publicAccount(item, hasToken=_LOOKUP):
+    """Whitelisted account fields plus hasToken: True / False, or None
+    (JSON null) when the SSM existence check failed -- "unknown", never a
+    false "no token"."""
     out = {k: item[k] for k in ACCOUNT_PUBLIC_FIELDS if k in item}
-    if hasToken is None:
+    if hasToken is _LOOKUP:
         hasToken = secrets.hasAccessToken(item["ownerSub"], item["accountId"])
-    out["hasToken"] = bool(hasToken)
+    out["hasToken"] = None if hasToken is None else bool(hasToken)
     return out
+
+
+def _publicAccounts(items):
+    """_publicAccount for a list, with ONE batched token check
+    (GetParameters, 10 names per call) instead of one call per account."""
+    tokens = secrets.hasAccessTokens([(a["ownerSub"], a["accountId"]) for a in items])
+    return [_publicAccount(a, tokens.get((a["ownerSub"], a["accountId"]))) for a in items]
 
 
 def _publicItem(item):
     return {k: v for k, v in item.items() if k not in _INTERNAL_FIELDS}
 
 
-def _handleTaken(ownerSub, handle, exceptAccountId=None):
-    for acc in storage.queryOwner(ownerSub, "ACCOUNT#"):
+def _handleTaken(ownerSub, handle, exceptAccountId=None, accounts=None):
+    """`accounts`: the owner's already-loaded accounts, to skip the Query."""
+    if accounts is None:
+        accounts = storage.queryOwner(ownerSub, "ACCOUNT#")
+    for acc in accounts:
         if acc.get("handle") == handle and acc.get("accountId") != exceptAccountId:
             return True
     return False
@@ -188,7 +210,7 @@ def listAccounts(event, ctx):
     else:
         items = storage.queryOwner(_listOwner(event, ctx), "ACCOUNT#")
         items.sort(key=lambda a: a.get("createdAt", ""))
-    return jsonResponse({"accounts": [_publicAccount(a) for a in items]})
+    return jsonResponse({"accounts": _publicAccounts(items)})
 
 
 def createAccount(event, ctx):
@@ -200,7 +222,16 @@ def createAccount(event, ctx):
     except models.ValidationError as e:
         return _badRequest(e.errors)
 
-    if _handleTaken(ctx.sub, fields["handle"]):
+    owned = storage.queryOwner(ctx.sub, "ACCOUNT#")
+    if len(owned) >= MAX_ACCOUNTS_PER_OWNER:
+        return jsonResponse({
+            "error": (
+                f"you already have {len(owned)} accounts; the limit is {MAX_ACCOUNTS_PER_OWNER}. "
+                "Delete one before adding another."
+            ),
+            "limit": MAX_ACCOUNTS_PER_OWNER,
+        }, 409)
+    if _handleTaken(ctx.sub, fields["handle"], accounts=owned):
         return jsonResponse({"error": f"you already have an account for @{fields['handle']}"}, 409)
 
     now = _now()
@@ -329,13 +360,19 @@ def setAccountToken(event, ctx, accountId):
 def importSocial(event, ctx):
     """Upsert one IGAccount (owned by the calling admin) per social-module
     Instagram account, keyed on socialAccountRef so re-running never
-    duplicates. Only String params are read; tokens are never copied."""
+    duplicates. Only String params are read; tokens are never copied.
+
+    Skipped (reported in `skipped` with a reason, nothing written):
+      - no valid Instagram handle;
+      - the admin already has a different account (e.g. a manual one) with
+        the same handle -- never two accounts for one handle per owner;
+      - creating it would exceed MAX_ACCOUNTS_PER_OWNER.
+    Updates of an already-imported account are written with
+    attribute_exists(PK), so an account deleted concurrently stays deleted
+    (reported as skipped)."""
     social = secrets.listSocialInstagramAccounts()
-    existing = {
-        a.get("socialAccountRef"): a
-        for a in storage.queryOwner(ctx.sub, "ACCOUNT#")
-        if a.get("socialAccountRef")
-    }
+    owned = storage.queryOwner(ctx.sub, "ACCOUNT#")
+    existing = {a.get("socialAccountRef"): a for a in owned if a.get("socialAccountRef")}
     created, updated, skipped = [], [], []
     now = _now()
     for s in social:
@@ -345,12 +382,19 @@ def importSocial(event, ctx):
             skipped.append({"socialAccountRef": ref, "reason": "no valid Instagram handle"})
             continue
         igUserId = s.get("igUserId") or ""
-        igUserId = igUserId if re.match(r"^\d{1,32}$", igUserId) else None
+        igUserId = igUserId if _IG_USER_ID_RE.fullmatch(igUserId) else None
 
         item = existing.get(ref)
         if item:
             changed = False
             if item.get("handle") != handle:
+                if _handleTaken(ctx.sub, handle, exceptAccountId=item["accountId"], accounts=owned):
+                    skipped.append({
+                        "socialAccountRef": ref,
+                        "accountId": item["accountId"],
+                        "reason": f"you already have another account for @{handle}",
+                    })
+                    continue
                 item["handle"] = handle
                 changed = True
             if igUserId and item.get("igUserId") != igUserId:
@@ -358,8 +402,28 @@ def importSocial(event, ctx):
                 changed = True
             if changed:
                 item["updatedAt"] = now
-                storage.putItem(item)
+                try:
+                    storage.putItem(item, mustExist=True)
+                except ClientError as e:
+                    if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+                    skipped.append({
+                        "socialAccountRef": ref,
+                        "accountId": item["accountId"],
+                        "reason": "account was deleted while importing",
+                    })
+                    continue
                 updated.append(item["accountId"])
+            continue
+
+        if _handleTaken(ctx.sub, handle, accounts=owned):
+            skipped.append({"socialAccountRef": ref, "reason": f"you already have an account for @{handle}"})
+            continue
+        if len(owned) >= MAX_ACCOUNTS_PER_OWNER:
+            skipped.append({
+                "socialAccountRef": ref,
+                "reason": f"account limit reached ({MAX_ACCOUNTS_PER_OWNER} per owner)",
+            })
             continue
 
         accountId = _newId()
@@ -382,6 +446,7 @@ def importSocial(event, ctx):
             item["igUserId"] = igUserId
         storage.putItem(item, mustNotExist=True)
         existing[ref] = item
+        owned.append(item)
         created.append(accountId)
     return jsonResponse({"created": created, "updated": updated, "skipped": skipped})
 
@@ -400,7 +465,7 @@ def _listChildren(event, ctx, entityType, skPrefix, key):
 
 
 def _getChild(event, ctx, entityType, sk, itemId, key):
-    if not itemId or not _ID_RE.match(itemId):
+    if not itemId or not _ID_RE.fullmatch(itemId):
         return _notFound()
     item = _findOwned(event, ctx, sk)
     if not item or item.get("entityType") != entityType:

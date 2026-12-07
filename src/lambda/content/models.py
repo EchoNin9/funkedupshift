@@ -149,7 +149,7 @@ def validateSchedule(raw):
             errors.append(f"schedule.reels.windows allows at most {MAX_WINDOWS} entries.")
         else:
             for w in rawWindows:
-                m = _WINDOW_RE.match(w.strip()) if isinstance(w, str) else None
+                m = _WINDOW_RE.fullmatch(w.strip()) if isinstance(w, str) else None
                 if not m:
                     errors.append(f"schedule.reels.windows has an invalid window: {str(w)[:20]!r} (use HH:MM-HH:MM, 24h).")
                     continue
@@ -210,7 +210,7 @@ def normalizeHandle(raw):
     if h.startswith("@"):
         h = h[1:]
     h = h.lower()
-    return h if _HANDLE_RE.match(h) else None
+    return h if _HANDLE_RE.fullmatch(h) else None
 
 
 def _isHttpsUrl(u):
@@ -284,7 +284,7 @@ def validateAccountInput(body, partial):
         else:
             if _isInt(v) and v >= 0:
                 v = str(v)
-            if not isinstance(v, str) or not _IG_USER_ID_RE.match(v.strip()):
+            if not isinstance(v, str) or not _IG_USER_ID_RE.fullmatch(v.strip()):
                 errors.append("igUserId must be a string of digits.")
             else:
                 out["igUserId"] = v.strip()
@@ -321,7 +321,7 @@ def validateAccountInput(body, partial):
         v = body.get("driveFolderId")
         if v is None or v == "":
             out["driveFolderId"] = None
-        elif not isinstance(v, str) or not _DRIVE_FOLDER_RE.match(v.strip()):
+        elif not isinstance(v, str) or not _DRIVE_FOLDER_RE.fullmatch(v.strip()):
             errors.append("driveFolderId must be a Google Drive folder id (letters, digits, '-' or '_').")
         else:
             out["driveFolderId"] = v.strip()
@@ -331,7 +331,7 @@ def validateAccountInput(body, partial):
     return out
 
 
-MAX_TOKEN_LEN = 4096
+MAX_TOKEN_LEN = 4096  # bytes (UTF-8)
 
 
 def validateAccessToken(body):
@@ -343,6 +343,7 @@ def validateAccessToken(body):
     if not isinstance(tok, str) or not tok.strip():
         raise ValidationError(["accessToken is required."])
     tok = tok.strip()
-    if len(tok) > MAX_TOKEN_LEN or any(c.isspace() for c in tok):
-        raise ValidationError([f"accessToken must be a single line of at most {MAX_TOKEN_LEN} characters."])
+    # SSM's 4 KB standard-tier value limit is in BYTES, so measure UTF-8.
+    if len(tok.encode("utf-8")) > MAX_TOKEN_LEN or any(c.isspace() for c in tok):
+        raise ValidationError([f"accessToken must be a single line of at most {MAX_TOKEN_LEN} bytes."])
     return tok

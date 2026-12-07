@@ -19,6 +19,7 @@ locals {
     tools              = aws_lambda_function.tools.function_name
     feedsApi           = aws_lambda_function.feedsApi.function_name
     feedsFetcher       = aws_lambda_function.feedsFetcher.function_name
+    contentApi         = aws_lambda_function.contentApi.function_name
   }
 }
 

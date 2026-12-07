@@ -17,8 +17,22 @@ approval/publishing and analytics.
 A caller may use Content Studio if **either**
 
 - their JWT `cognito:groups` contains `admin`, **or**
-- they are a member of the custom group **`Content`** (main-table item
-  `PK=USER#{sub}`, `SK=MEMBERSHIP#Content`, same mechanism as `Expenses`).
+- an admin or manager has added them to the custom group **`Content`**
+  (main-table item `PK=USER#{sub}`, `SK=MEMBERSHIP#Content`).
+
+**`Content` can't be self-joined.** Unlike other custom groups (e.g.
+`Expenses`), `Content` is in `ADMIN_MANAGED_GROUPS` in `api/handler.py`:
+
+- `POST /me/groups` returns **403** for it (case-insensitive), and
+- `GET /groups` (Profile → Groups) doesn't list it, so there is no Join button.
+
+Membership is granted only through **Admin → Membership**
+(`POST /admin/users/{username}/groups`), which records the acting
+admin's/manager's sub as `addedBy`. As defence in depth, `content/access.py`
+only counts a membership row whose `addedBy` is present **and differs from
+the member's own sub**, so a self-added row (written before this rule existed,
+or by any other path) never grants access. That also means a manager who adds
+*themselves* to `Content` is not let in; another admin/manager must add them.
 
 **One-time setup (data, not Terraform):** an admin opens **Admin → Membership**,
 creates a custom group named exactly `Content`, and adds users to it.
@@ -64,7 +78,7 @@ All routes need a JWT plus the access gate above.
 |---|---|
 | `GET /content/me` | `{canAccess, isAdmin}` |
 | `GET /content/accounts` | own accounts; admin: `?all=true` or `?ownerSub=` |
-| `POST /content/accounts` | create (`handle` required) |
+| `POST /content/accounts` | create (`handle` required); max **25** accounts per owner (409 beyond that); one account per handle per owner (409) |
 | `GET/PUT/DELETE /content/accounts/{accountId}` | another user's account → 404 |
 | `PUT /content/accounts/{accountId}/token` | write-only, body `{accessToken}` → `{hasToken:true}` |
 | `POST /content/admin/import-social` | admin only |
@@ -93,9 +107,15 @@ Tokens live only in SSM Parameter Store as SecureStrings:
 ```
 
 They are never stored in DynamoDB and never returned by any API, not even
-masked. Account reads expose only `hasToken`, which comes from a
-`GetParameter` with `WithDecryption=false` whose value is discarded. The
-Lambda has no `kms:Decrypt` permission. Deleting an account deletes its
+masked. Account reads expose only `hasToken`, which comes from batched
+`GetParameters` calls (up to 10 names each) with `WithDecryption=false`
+whose values are discarded: `true` if the parameter exists, `false` if SSM
+reports it in `InvalidParameters`, and **`null` (shown as "Unknown")** if
+the check failed (throttling etc.), so an SSM error never reads as "no
+token". The Lambda role has an **explicit `kms:Decrypt` Deny** on the
+`aws/ssm` key. A Deny is required: the AWS-managed key's policy lets any
+principal in the account use it through SSM, so just not granting Decrypt
+wouldn't stop a `WithDecryption=true` read. Deleting an account deletes its
 parameter.
 
 **Set from the UI:** Accounts page → *Set access token* (write-only field).
@@ -128,6 +148,13 @@ Instagram account that the social module has configured:
 - It is idempotent, keyed on
   `socialAccountRef = /funkedupshift/social/instagram/{accountId}`.
   Re-running refreshes `handle`/`igUserId` and never duplicates.
+- It never creates a second account for a handle: if the admin already has
+  an account (e.g. a manual one) with that handle, the social account is
+  **skipped** and listed in the response's `skipped` with a reason. The same
+  applies to the 25-accounts-per-owner cap.
+- Updating an already-imported account is a conditional write
+  (`attribute_exists`), so an account deleted while the import runs stays
+  deleted (reported in `skipped`).
 - Imported accounts have `source = "social-import"` and keep using the social
   module's token. `hasToken` reflects only a Content Studio token at the path
   above, so the UI labels imported accounts as using the social module's token.

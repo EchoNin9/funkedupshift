@@ -102,6 +102,7 @@ class FakeSSM:
         self.params = {}
         self.calls = []
         self.failPut = None
+        self.failGet = None
 
     def put_parameter(self, **kwargs):
         self.calls.append(("put_parameter", {k: v for k, v in kwargs.items() if k != "Value"}))
@@ -118,6 +119,22 @@ class FakeSSM:
             raise _clientError("ParameterNotFound", "GetParameter")
         value = p["Value"] if (p["Type"] == "String" or WithDecryption) else "ENCRYPTED-BLOB"
         return {"Parameter": {"Name": Name, "Type": p["Type"], "Value": value}}
+
+    def get_parameters(self, Names, WithDecryption=False):
+        self.calls.append(("get_parameters", {"Names": list(Names), "WithDecryption": WithDecryption}))
+        if len(Names) > 10:  # real SSM rejects > 10 names
+            raise _clientError("ValidationException", "GetParameters")
+        if self.failGet:
+            raise self.failGet
+        found, invalid = [], []
+        for name in Names:
+            p = self.params.get(name)
+            if not p:
+                invalid.append(name)
+                continue
+            value = p["Value"] if (p["Type"] == "String" or WithDecryption) else "ENCRYPTED-BLOB"
+            found.append({"Name": name, "Type": p["Type"], "Value": value})
+        return {"Parameters": found, "InvalidParameters": invalid}
 
     def delete_parameter(self, Name):
         self.calls.append(("delete_parameter", {"Name": Name}))

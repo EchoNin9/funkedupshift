@@ -367,3 +367,85 @@ def test_deleteAdminUser_superadmin_deletes_user(mock_boto_client):
         UserPoolId="us-east-1_abc123",
         Username="test@example.com",
     )
+
+
+# --- admin-managed custom groups (Content) can't be self-joined (JIN-18 B1) ---
+
+
+@pytest.mark.parametrize("group_name", ["Content", "content", "CONTENT"])
+@patch("api.handler.TABLE_NAME", "test-table")
+@patch("boto3.client")
+def test_joinGroupSelf_admin_managed_group_returns_403(mock_boto_client, group_name):
+    """POST /me/groups refuses admin-managed groups (case-insensitive) and writes nothing."""
+    from api.handler import handler
+    mock_dynamo = MagicMock()
+    mock_dynamo.get_item.return_value = {"Item": {"PK": {"S": f"GROUP#{group_name}"}}}
+    mock_dynamo.query.return_value = {"Items": []}
+    mock_boto_client.return_value = mock_dynamo
+
+    result = handler(_user_event("/me/groups", "POST", {"groupName": group_name}), None)
+
+    assert result["statusCode"] == 403
+    mock_dynamo.put_item.assert_not_called()
+
+
+@patch("api.handler.TABLE_NAME", "test-table")
+@patch("boto3.client")
+def test_joinGroupSelf_regular_group_still_allowed(mock_boto_client):
+    """Other custom groups stay self-joinable (addedBy = caller)."""
+    from api.handler import handler
+    mock_dynamo = MagicMock()
+    mock_dynamo.get_item.return_value = {"Item": {"PK": {"S": "GROUP#media-editors"}}}
+    mock_dynamo.query.return_value = {"Items": []}
+    mock_boto_client.return_value = mock_dynamo
+
+    result = handler(_user_event("/me/groups", "POST", {"groupName": "media-editors"}), None)
+
+    assert result["statusCode"] == 200
+    item = mock_dynamo.put_item.call_args.kwargs["Item"]
+    assert item["SK"]["S"] == "MEMBERSHIP#media-editors"
+    assert item["addedBy"]["S"] == "user-123"
+
+
+@patch("api.handler.TABLE_NAME", "test-table")
+@patch("boto3.client")
+def test_listGroupsForSelfJoin_hides_admin_managed_groups(mock_boto_client):
+    """GET /groups leaves Content out; other groups are still listed."""
+    from api.handler import handler
+    mock_dynamo = MagicMock()
+    mock_dynamo.query.return_value = {
+        "Items": [
+            {"PK": {"S": "GROUP#Content"}, "SK": {"S": "METADATA"}, "name": {"S": "Content"},
+             "entityType": {"S": "GROUP"}},
+            {"PK": {"S": "GROUP#media-editors"}, "SK": {"S": "METADATA"}, "name": {"S": "media-editors"},
+             "entityType": {"S": "GROUP"}},
+        ],
+    }
+    mock_boto_client.return_value = mock_dynamo
+
+    result = handler(_user_event("/groups"), None)
+
+    assert result["statusCode"] == 200
+    names = [g["name"] for g in json.loads(result["body"])["groups"]]
+    assert names == ["media-editors"]
+
+
+@patch("api.handler.TABLE_NAME", "test-table")
+@patch("api.handler.COGNITO_USER_POOL_ID", "us-east-1_abc123")
+@patch("boto3.client")
+def test_addUserToGroup_admin_can_add_content_with_addedBy(mock_boto_client):
+    """The admin endpoint still adds Content members, recording the admin as addedBy."""
+    from api.handler import handler
+    mock = MagicMock()
+    mock.admin_get_user.return_value = {"UserAttributes": [{"Name": "sub", "Value": "target-sub"}]}
+    mock.get_item.return_value = {"Item": {"PK": {"S": "GROUP#Content"}}}
+    mock.query.return_value = {"Items": []}
+    mock_boto_client.return_value = mock
+
+    result = handler(_admin_event("/admin/users/target@example.com/groups", "POST", {"groupName": "Content"}), None)
+
+    assert result["statusCode"] == 200
+    item = mock.put_item.call_args.kwargs["Item"]
+    assert item["PK"]["S"] == "USER#target-sub"
+    assert item["SK"]["S"] == "MEMBERSHIP#Content"
+    assert item["addedBy"]["S"] == "admin-123"

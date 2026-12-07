@@ -7,8 +7,10 @@ Per-account Instagram access tokens live ONLY in SSM, never in DynamoDB:
 
 Rules enforced here (and asserted by tests/test_content_*.py):
   - a token value is written, never read back: there is no decrypting read
-    in this module at all. `hasToken` is derived from a GetParameter with
-    WithDecryption=False whose Value is discarded.
+    in this module at all (and the Lambda role has an explicit kms:Decrypt
+    Deny on the aws/ssm key, infra/content.tf). `hasToken` is derived from
+    batched GetParameters calls with WithDecryption=False whose Values are
+    discarded.
   - no token value is ever logged or returned -- only parameter NAMES appear
     in log lines.
   - the social import only reads String parameters (handle / ig-user-id)
@@ -58,19 +60,49 @@ def putAccessToken(ownerSub, accountId, token):
     logger.info("content token written: %s", name)
 
 
+# SSM GetParameters accepts at most 10 names per call.
+GET_PARAMETERS_BATCH = 10
+
+
+def hasAccessTokens(pairs):
+    """{(ownerSub, accountId): True | False | None} for each pair.
+
+    Batched GetParameters (<= 10 names per call) with WithDecryption=False;
+    the response values (ciphertext) are discarded -- only the returned
+    NAMES are looked at. A name in `Parameters` -> True, a name in
+    `InvalidParameters` (doesn't exist) -> False. Any error on a batch
+    (throttling, AccessDenied, ...) -> None for that batch, meaning
+    "unknown", so a transient failure never reads as "no token". Errors are
+    logged by type / AWS error code only.
+    """
+    out = {}
+    byName = {}
+    for ownerSub, accountId in pairs:
+        try:
+            byName[tokenParamName(ownerSub, accountId)] = (ownerSub, accountId)
+        except ValueError:
+            out[(ownerSub, accountId)] = False
+    names = list(byName)
+    for i in range(0, len(names), GET_PARAMETERS_BATCH):
+        chunk = names[i:i + GET_PARAMETERS_BATCH]
+        try:
+            resp = _client().get_parameters(Names=chunk, WithDecryption=False)
+        except Exception as e:
+            code = e.response.get("Error", {}).get("Code", "") if isinstance(e, ClientError) else ""
+            logger.warning("content hasToken check failed for %d name(s): %s %s", len(chunk), type(e).__name__, code)
+            for n in chunk:
+                out[byName[n]] = None
+            continue
+        found = {p.get("Name") for p in resp.get("Parameters", [])}
+        missing = set(resp.get("InvalidParameters", []))
+        for n in chunk:
+            out[byName[n]] = True if n in found else (False if n in missing else None)
+    return out
+
+
 def hasAccessToken(ownerSub, accountId):
-    """True when the token parameter exists. Uses WithDecryption=False and
-    discards the response entirely -- the (encrypted) value never leaves
-    this function. Any non-NotFound error -> False (logged by name only)."""
-    name = tokenParamName(ownerSub, accountId)
-    try:
-        _client().get_parameter(Name=name, WithDecryption=False)
-        return True
-    except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
-        if code != "ParameterNotFound":
-            logger.warning("content hasToken check for %s failed: %s", name, code)
-        return False
+    """True / False / None (unknown) for one account; see hasAccessTokens."""
+    return hasAccessTokens([(ownerSub, accountId)]).get((ownerSub, accountId))
 
 
 def deleteAccessToken(ownerSub, accountId):

@@ -12,7 +12,14 @@
 #     membership check (PK=USER#{sub}, SK=MEMBERSHIP#Content). No Query,
 #     Scan or any write on the main table.
 #   - ssm:GetParametersByPath on /funkedupshift/social/instagram (admin
-#     import; String params only, no kms:Decrypt).
+#     import; String params only).
+#
+# kms:Decrypt on the aws/ssm key is EXPLICITLY DENIED (see the Deny
+# statement in aws_iam_role_policy.lambdaContent). Merely not granting it is
+# not enough: the AWS-managed aws/ssm key policy lets any principal in the
+# account use the key via SSM, so without the Deny this role could still
+# read /funkedupshift/content/* or /funkedupshift/social/instagram/*
+# SecureStrings with WithDecryption=True.
 #
 # data.aws_caller_identity.current (main.tf) and data.aws_kms_alias.ssm
 # (social.tf) are declared once and reused here.
@@ -204,17 +211,17 @@ resource "aws_iam_role_policy" "lambdaContent" {
       },
       {
         # Per-account access tokens: write-only from the API (PutParameter),
-        # existence check without decryption (GetParameter
-        # WithDecryption=False), cleanup on account delete.
+        # batched existence check without decryption (GetParameters
+        # WithDecryption=False), cleanup on account delete. A decrypting
+        # read is impossible because of the kms:Decrypt Deny below.
         Effect   = "Allow"
-        Action   = ["ssm:PutParameter", "ssm:GetParameter", "ssm:DeleteParameter"]
+        Action   = ["ssm:PutParameter", "ssm:GetParameters", "ssm:DeleteParameter"]
         Resource = "arn:aws:ssm:${var.awsRegion}:${data.aws_caller_identity.current.account_id}:parameter/funkedupshift/content/*"
       },
       {
         # Writing a SecureString with the aws/ssm key. Standard-tier
         # parameters use kms:Encrypt, advanced-tier use kms:GenerateDataKey
-        # (envelope); both are granted, only via SSM. No kms:Decrypt: this
-        # Lambda never reads a token value back.
+        # (envelope); both are granted, only via SSM.
         Effect   = "Allow"
         Action   = ["kms:Encrypt", "kms:GenerateDataKey"]
         Resource = data.aws_kms_alias.ssm.target_key_arn
@@ -225,10 +232,22 @@ resource "aws_iam_role_policy" "lambdaContent" {
         }
       },
       {
+        # This Lambda never reads a token value back, so decryption with the
+        # aws/ssm key is DENIED outright. An explicit Deny is required: the
+        # AWS-managed aws/ssm key policy allows every in-account principal to
+        # use the key through SSM, so omitting kms:Decrypt from the Allows
+        # would NOT stop GetParameter(s) WithDecryption=True. Scoped to the
+        # aws/ssm key only (not "*") so it can't affect any other key, e.g.
+        # an S3 bucket key.
+        Effect   = "Deny"
+        Action   = ["kms:Decrypt"]
+        Resource = data.aws_kms_alias.ssm.target_key_arn
+      },
+      {
         # Admin import (POST /content/admin/import-social): list the social
         # module's Instagram String params (handle / ig-user-id). Read with
-        # WithDecryption=False and a Type=String filter; there is no
-        # kms:Decrypt grant, so SecureStrings could not be decrypted anyway.
+        # WithDecryption=False and a Type=String filter; the kms:Decrypt Deny
+        # above means SecureStrings here could not be decrypted anyway.
         Effect = "Allow"
         Action = ["ssm:GetParametersByPath"]
         Resource = [

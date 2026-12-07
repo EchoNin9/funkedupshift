@@ -22,7 +22,8 @@ class FakeMainTable:
     """Low-level client stand-in for the main table membership GetItem."""
 
     def __init__(self, members):
-        self.members = set(members)
+        # sub -> addedBy. A plain iterable of subs means "added by ADMIN".
+        self.members = dict(members) if isinstance(members, dict) else {m: ADMIN for m in members}
         self.calls = []
         self.error = None
 
@@ -32,7 +33,11 @@ class FakeMainTable:
             raise self.error
         sub = Key["PK"]["S"][len("USER#"):]
         if Key["SK"]["S"] == "MEMBERSHIP#Content" and sub in self.members:
-            return {"Item": {"PK": Key["PK"], "SK": Key["SK"], "groupName": {"S": "Content"}}}
+            item = {"PK": Key["PK"], "SK": Key["SK"], "groupName": {"S": "Content"}}
+            addedBy = self.members[sub]
+            if addedBy is not None:
+                item["addedBy"] = {"S": addedBy}
+            return {"Item": item}
         return {}
 
 
@@ -129,6 +134,25 @@ def test_membership_is_single_getitem_on_main_table(env):
         "TableName": "fus-main",
         "Key": {"PK": {"S": f"USER#{ALICE}"}, "SK": {"S": "MEMBERSHIP#Content"}},
     }]
+
+
+def test_admin_added_membership_is_allowed(env):
+    env.main.members[OUTSIDER] = ADMIN
+    status, _, _ = call("GET", "/content/accounts", sub=OUTSIDER)
+    assert status == 200
+    _, me, _ = call("GET", "/content/me", sub=OUTSIDER)
+    assert me == {"canAccess": True, "isAdmin": False}
+
+
+@pytest.mark.parametrize("addedBy", [OUTSIDER, None, ""])
+def test_self_added_or_unattributed_membership_is_403(env, addedBy):
+    # A MEMBERSHIP#Content row the user wrote themselves (POST /me/groups
+    # sets addedBy=own sub), or with no addedBy at all, never grants access.
+    env.main.members[OUTSIDER] = addedBy
+    status, _, _ = call("GET", "/content/accounts", sub=OUTSIDER)
+    assert status == 403
+    _, me, _ = call("GET", "/content/me", sub=OUTSIDER)
+    assert me == {"canAccess": False, "isAdmin": False}
 
 
 def test_admin_skips_membership_lookup(env):
@@ -363,7 +387,8 @@ def test_set_token_writes_securestring_and_never_leaks(env, caplog):
     assert body["accounts"][0]["hasToken"] is True and TOKEN not in resp["body"]
 
     # hasToken never decrypts; nothing ever logged the value or stored it in DDB
-    assert all(c[1].get("WithDecryption") is False for c in env.ssm.calls if c[0] == "get_parameter")
+    assert any(c[0] == "get_parameters" for c in env.ssm.calls)
+    assert all(c[1].get("WithDecryption") is False for c in env.ssm.calls if c[0].startswith("get_parameter"))
     assert TOKEN not in caplog.text
     assert TOKEN not in json.dumps([w for w in env.table.writes], default=str)
 
@@ -506,3 +531,160 @@ def test_internal_error_is_500_without_event_in_log(env, monkeypatch, caplog):
     status, body, _ = call("POST", "/content/accounts", body={"handle": "x", "note": TOKEN})
     assert status == 500 and body == {"error": "internal error"}
     assert TOKEN not in caplog.text
+
+
+# --- hasToken batching (JIN-18 m5) -----------------------------------------------
+
+
+def _tokenName(sub, accountId):
+    return f"/funkedupshift/content/{sub}/{accountId}/access-token"
+
+
+def test_list_batches_token_checks_ten_names_per_call(env):
+    accs = [_create(handle=f"acct{i}") for i in range(23)]
+    withToken = {a["accountId"] for a in accs[::3]}
+    for accId in withToken:
+        env.ssm.params[_tokenName(ALICE, accId)] = {"Type": "SecureString", "Value": TOKEN}
+    env.ssm.calls.clear()
+
+    status, body, resp = call("GET", "/content/accounts")
+    assert status == 200 and len(body["accounts"]) == 23
+    batches = [c[1] for c in env.ssm.calls if c[0] == "get_parameters"]
+    assert [len(b["Names"]) for b in batches] == [10, 10, 3]
+    assert all(b["WithDecryption"] is False for b in batches)
+    assert not any(c[0] == "get_parameter" for c in env.ssm.calls)
+    for a in body["accounts"]:
+        assert a["hasToken"] is (a["accountId"] in withToken)
+    assert TOKEN not in resp["body"] and "ENCRYPTED-BLOB" not in resp["body"]
+
+
+@pytest.mark.parametrize("code", ["ThrottlingException", "AccessDeniedException"])
+def test_token_check_error_reports_unknown_not_false(env, code):
+    from botocore.exceptions import ClientError
+    a = _create()
+    env.ssm.failGet = ClientError({"Error": {"Code": code, "Message": "x"}}, "GetParameters")
+    _, body, resp = call("GET", "/content/accounts")
+    assert body["accounts"][0]["hasToken"] is None and '"hasToken": null' in resp["body"]
+    _, body, _ = call("GET", f"/content/accounts/{a['accountId']}")
+    assert body["account"]["hasToken"] is None
+
+
+def test_token_check_non_client_error_reports_unknown(env):
+    a = _create()
+    env.ssm.failGet = RuntimeError("connection reset")
+    _, body, _ = call("GET", f"/content/accounts/{a['accountId']}")
+    assert body["account"]["hasToken"] is None
+
+
+def test_hasAccessTokens_invalid_parameters_mean_no_token(env):
+    env.ssm.params[_tokenName(ALICE, "acc-1")] = {"Type": "SecureString", "Value": TOKEN}
+    out = secrets.hasAccessTokens([(ALICE, "acc-1"), (ALICE, "acc-2"), (ALICE, "bad/id")])
+    assert out == {(ALICE, "acc-1"): True, (ALICE, "acc-2"): False, (ALICE, "bad/id"): False}
+
+
+def test_hasAccessTokens_empty_makes_no_call(env):
+    assert secrets.hasAccessTokens([]) == {}
+    assert env.ssm.calls == []
+
+
+# --- per-owner account cap (JIN-18 m1) --------------------------------------------
+
+
+def test_create_account_cap(env):
+    for i in range(routes.MAX_ACCOUNTS_PER_OWNER):
+        _create(handle=f"acct{i}")
+    status, body, _ = call("POST", "/content/accounts", body={"handle": "one.too.many"})
+    assert status == 409 and body["limit"] == routes.MAX_ACCOUNTS_PER_OWNER
+    assert "limit" in body["error"]
+    # the cap is per owner: Bob is unaffected
+    assert call("POST", "/content/accounts", sub=BOB, body={"handle": "bob.ig"})[0] == 201
+
+
+def test_import_respects_cap_and_reports_skips(env):
+    for i in range(routes.MAX_ACCOUNTS_PER_OWNER - 1):
+        call("POST", "/content/accounts", sub=ADMIN, groups="[admin]", body={"handle": f"acct{i}"})
+    _seedSocial(env)
+    status, body, _ = asAdmin("POST", "/content/admin/import-social")
+    assert status == 200 and len(body["created"]) == 1
+    assert len(body["skipped"]) == 1 and "limit" in body["skipped"][0]["reason"]
+    assert len([k for k in env.table.items if k[1].startswith("ACCOUNT#")]) == routes.MAX_ACCOUNTS_PER_OWNER
+
+
+# --- import duplicates / concurrent delete (JIN-18 m4) ----------------------------
+
+
+def test_import_skips_handle_the_admin_already_has_manually(env):
+    status, manual, _ = asAdmin("POST", "/content/accounts", body={"handle": "funkedupshift"})
+    assert status == 201
+    _seedSocial(env)
+    status, body, _ = asAdmin("POST", "/content/admin/import-social")
+    assert status == 200 and len(body["created"]) == 1
+    assert body["skipped"] == [{
+        "socialAccountRef": "/funkedupshift/social/instagram/funkedupshift",
+        "reason": "you already have an account for @funkedupshift",
+    }]
+    handles = [i["handle"] for i in env.table.items.values() if i["entityType"] == "ACCOUNT"]
+    assert sorted(handles) == ["funkedupshift", "second.brand"]
+
+
+def test_import_handle_rename_onto_existing_handle_is_skipped(env):
+    _seedSocial(env)
+    asAdmin("POST", "/content/admin/import-social")
+    asAdmin("POST", "/content/accounts", body={"handle": "renamed"})
+    env.ssm.params["/funkedupshift/social/instagram/second/handle"]["Value"] = "renamed"
+    _, body, _ = asAdmin("POST", "/content/admin/import-social")
+    assert body["updated"] == [] and len(body["skipped"]) == 1
+    assert "@renamed" in body["skipped"][0]["reason"]
+    handles = sorted(i["handle"] for i in env.table.items.values() if i["entityType"] == "ACCOUNT")
+    assert handles == ["funkedupshift", "renamed", "second.brand"]
+
+
+def test_import_update_does_not_resurrect_concurrently_deleted_account(env, monkeypatch):
+    _seedSocial(env)
+    asAdmin("POST", "/content/admin/import-social")
+    env.ssm.params["/funkedupshift/social/instagram/second/ig-user-id"]["Value"] = "17841400000000099"
+
+    # The account is deleted after the import has read the owner's accounts
+    # but before it writes the update.
+    realQuery = storage.queryOwner
+
+    def queryThenDelete(ownerSub, skPrefix, accountId=None):
+        items = realQuery(ownerSub, skPrefix, accountId=accountId)
+        for it in items:
+            if it.get("handle") == "second.brand":
+                env.table.items.pop((it["PK"], it["SK"]))
+        return items
+
+    monkeypatch.setattr(storage, "queryOwner", queryThenDelete)
+    _, body, _ = asAdmin("POST", "/content/admin/import-social")
+    assert body["updated"] == [] and len(body["skipped"]) == 1
+    assert "deleted" in body["skipped"][0]["reason"]
+    handles = [i["handle"] for i in env.table.items.values() if i["entityType"] == "ACCOUNT"]
+    assert handles == ["funkedupshift"]
+
+
+def test_import_rejects_ig_user_id_with_trailing_newline(env):
+    env.ssm.params["/funkedupshift/social/instagram/nl/ig-user-id"] = {"Type": "String", "Value": "123\n"}
+    _, body, _ = asAdmin("POST", "/content/admin/import-social")
+    assert len(body["created"]) == 1
+    item = next(i for i in env.table.items.values() if i["entityType"] == "ACCOUNT")
+    assert "igUserId" not in item
+
+
+# --- id regex / token byte length (JIN-18 nits) -----------------------------------
+
+
+def test_account_id_with_trailing_newline_is_404(env):
+    a = _create()
+    assert call("GET", f"/content/accounts/{a['accountId']}")[0] == 200
+    ev = _event("GET", f"/content/accounts/{a['accountId']}\n",
+                pathParams={"accountId": a["accountId"] + "\n"})
+    assert routes.handler(ev, None)["statusCode"] == 404
+
+
+def test_token_length_is_measured_in_utf8_bytes(env):
+    a = _create()
+    tooBig = "\u00e9" * 2049  # 2049 chars, 4098 bytes
+    assert call("PUT", f"/content/accounts/{a['accountId']}/token", body={"accessToken": tooBig})[0] == 400
+    fits = "\u00e9" * 2048  # 4096 bytes
+    assert call("PUT", f"/content/accounts/{a['accountId']}/token", body={"accessToken": fits})[0] == 200
