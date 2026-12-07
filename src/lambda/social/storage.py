@@ -158,6 +158,30 @@ def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, 
     return getPost(postId)
 
 
+def putCancelTombstone(postId, createdBy="", extra=None):
+    """Content Studio cancel of a post that doesn't exist (yet): write a
+    cancelled parent so a createContentPost still in flight for the same
+    postId fails its attribute_not_exists put (PostAlreadyExistsError) and
+    can never schedule a post its owner already cancelled. No statusKey /
+    monthKey, so it stays out of both GSIs (sweeps, calendar). Returns True
+    if written, False if a post with that id appeared meanwhile."""
+    now = _isoNowUtc()
+    item = {
+        "PK": f"POST#{postId}", "SK": "META", "entityType": "socialPost", "postId": postId,
+        "status": STATUS_CANCELLED, "tombstone": True, "createdAt": now, "updatedAt": now,
+        "createdBy": createdBy or "", "scheduleName": "",
+    }
+    for k, v in (extra or {}).items():
+        item.setdefault(k, v)
+    try:
+        _tbl().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
 def getPost(postId):
     """Returns {"parent": {...} | None, "targets": [...]}."""
     table = _tbl()
@@ -434,6 +458,62 @@ def findExpiredContainerTargets(olderThanHours):
             break
         kwargs["ExclusiveStartKey"] = lastKey
     return found
+
+
+def findStalePublishingTargets(olderThanMinutes):
+    """Target items stuck in status == publishing (claimed by a publisher
+    invocation that then died or timed out before recording the outcome)
+    whose updatedAt is older than the cutoff. Full-Scan, same rationale as
+    findStuckProcessingTargets."""
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(minutes=olderThanMinutes)
+    ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    table = _tbl()
+    found = []
+    kwargs = {
+        "FilterExpression": (
+            Attr("entityType").eq("socialTarget")
+            & Attr("status").eq(STATUS_PUBLISHING)
+            & Attr("updatedAt").lt(cutoff)
+        )
+    }
+    while True:
+        resp = table.scan(**kwargs)
+        found.extend(resp.get("Items", []))
+        lastKey = resp.get("LastEvaluatedKey")
+        if not lastKey:
+            break
+        kwargs["ExclusiveStartKey"] = lastKey
+    return found
+
+
+def resolveStalePublishingTarget(postId, platform, accountId, status, expectedUpdatedAt, **fields):
+    """Recovery write for a stuck 'publishing' target: set `status`
+    (published/failed) + fields ONLY while the target is still 'publishing'
+    with the updatedAt the sweep read -- so a publisher invocation that is
+    in fact still alive (and writes its own outcome) always wins. Returns
+    True if written."""
+    names = {"#s": "status"}
+    values = {":s": status, ":u": _isoNowUtc(), ":pub": STATUS_PUBLISHING, ":seen": expectedUpdatedAt}
+    sets = ["#s = :s", "updatedAt = :u"]
+    for k in ("lastError", "permalink", "platformPostId"):
+        if k in fields:
+            sets.append(f"{k} = :{k}")
+            values[f":{k}"] = fields[k] or ""
+    try:
+        _tbl().update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET " + ", ".join(sets),
+            ConditionExpression="#s = :pub AND updatedAt = :seen",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def incrementAttempt(postId, platform, accountId):

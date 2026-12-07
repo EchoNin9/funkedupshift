@@ -20,6 +20,10 @@ LEGAL = {
     ("scheduled", "failed"),
     ("scheduled", "rejected"),  # JIN-13: reject after scheduling (cancel first)
     ("failed", "idea"),
+    ("approved", "rejected"),  # JIN-30: way out of a draft stranded mid hand-off
+    ("approved", "published"),  # JIN-30: result for a post whose approve died after social stored it
+    ("approved", "failed"),
+    ("failed", "published"),  # JIN-30: admin retried the post in the social UI
 }
 
 

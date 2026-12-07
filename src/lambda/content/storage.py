@@ -85,13 +85,27 @@ def toDynamo(value):
     return value
 
 
-def putItem(item, mustNotExist=False, mustExist=False, expectedStatus=None):
+_NO_REV_CHECK = object()
+
+
+def putItem(item, mustNotExist=False, mustExist=False, expectedStatus=None, expectedRev=_NO_REV_CHECK):
     """`expectedStatus`: only write if the stored item's status is exactly
     this (optimistic lock for Draft status transitions); a mismatch -- or a
-    missing item -- raises ClientError ConditionalCheckFailedException."""
+    missing item -- raises ClientError ConditionalCheckFailedException.
+
+    `expectedRev` (with expectedStatus): ALSO require the stored item's `rev`
+    to equal this value (None = the item has no `rev` yet). Draft mutations
+    pass the rev they read and write rev+1 (see nextRev), so a write based on
+    a stale read -- e.g. an approve racing the PATCH that just edited the
+    caption -- fails instead of silently overwriting the newer item. A
+    counter rather than updatedAt: updatedAt has 1-second resolution, so two
+    writes in the same second would be indistinguishable."""
     kwargs = {"Item": toDynamo(item)}
     if expectedStatus is not None:
-        kwargs["ConditionExpression"] = Attr("status").eq(expectedStatus)
+        cond = Attr("status").eq(expectedStatus)
+        if expectedRev is not _NO_REV_CHECK:
+            cond = cond & (Attr("rev").not_exists() if expectedRev is None else Attr("rev").eq(expectedRev))
+        kwargs["ConditionExpression"] = cond
     elif mustNotExist:
         kwargs["ConditionExpression"] = "attribute_not_exists(PK)"
     elif mustExist:
@@ -140,15 +154,48 @@ def claimSlot(ownerSub, accountId, lane, atIso, draftId, fmt):
         raise
 
 
-def releaseSlot(ownerSub, accountId, lane, atIso):
-    if ownerSub and accountId and lane and atIso:
+def releaseSlot(ownerSub, accountId, lane, atIso, draftId=None):
+    """Delete a slot claim. With `draftId`, only if that draft still holds
+    it: a late release must never free a slot another draft has claimed
+    since. Returns True if deleted (or nothing to do), False if the claim
+    belongs to someone else."""
+    if not (ownerSub and accountId and lane and atIso):
+        return True
+    if not draftId:
         deleteItem(ownerSub, slotSk(accountId, lane, atIso))
+        return True
+    from botocore.exceptions import ClientError
+
+    try:
+        _tbl().delete_item(
+            Key={"PK": ownerPk(ownerSub), "SK": slotSk(accountId, lane, atIso)},
+            ConditionExpression=Attr("draftId").eq(draftId) | Attr("PK").not_exists(),
+        )
+        return True
+    except ClientError as e:
+        if isConditionFailed(e):
+            return False
+        raise
 
 
-def getItem(ownerSub, sk):
+def nextRev(item):
+    """(rev the stored item has now, rev to write next) for an optimistic-
+    locked update of `item` as read (see putItem expectedRev)."""
+    cur = item.get("rev")
+    cur = None if cur is None else int(cur)
+    return cur, (cur or 0) + 1
+
+
+def getItem(ownerSub, sk, consistent=False):
+    """`consistent=True` for reads that feed a conditional write (draft
+    mutations): an eventually-consistent read can return the item as it
+    was before a write that just succeeded."""
     if not ownerSub or not sk:
         return None
-    resp = _tbl().get_item(Key={"PK": ownerPk(ownerSub), "SK": sk})
+    kwargs = {"Key": {"PK": ownerPk(ownerSub), "SK": sk}}
+    if consistent:
+        kwargs["ConsistentRead"] = True
+    resp = _tbl().get_item(**kwargs)
     return resp.get("Item")
 
 

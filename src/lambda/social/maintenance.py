@@ -7,6 +7,10 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from social import alerts, content_bridge, publisher, storage
+from social.publishers import (
+    VERIFY_NOT_PUBLISHED, VERIFY_PUBLISHED, VERIFY_UNKNOWN, PublishRequest, UnknownPublisherError, VerifyResult,
+    getPublisher,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -20,6 +24,14 @@ STUCK_PROCESSING_GRACE_MINUTES = 30  # updatedAt this stale -> its check schedul
 # the platform container can no longer be published to, no matter how many
 # times we poll it.
 CONTAINER_VALIDITY_HOURS = 24
+
+# A target is 'publishing' only while one publisher invocation (max a few
+# minutes) holds its claim; one this stale was abandoned mid-publish.
+STALE_PUBLISHING_GRACE_MINUTES = 15
+# A stale 'publishing' target whose outcome can't be verified (platform API
+# down, or a platform without verifyPublished) is re-checked every sweep and
+# only given up on -- marked failed -- after this long.
+UNVERIFIED_PUBLISHING_GIVE_UP_HOURS = 24
 
 
 def _isoNowUtc():
@@ -95,7 +107,114 @@ def _recoverStrandedContainers():
     return {"resumed": resumed, "expired": expired}
 
 
+def _olderThanHours(iso, hours):
+    try:
+        when = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - when > timedelta(hours=hours)
+
+
+def _verify(target):
+    """Ask the target's publisher whether it actually went live. Read-only;
+    never raises (any error -> VERIFY_UNKNOWN via the publisher default)."""
+    try:
+        PublisherClass = getPublisher(target["platform"])
+        request = PublishRequest(
+            accountId=target["accountId"], text="", media=[], links=[],
+            overrides=target.get("overrides") or {},
+        )
+        return PublisherClass().verifyPublished(request, target.get("containerId") or "")
+    except UnknownPublisherError as e:
+        return VerifyResult(VERIFY_UNKNOWN, error=str(e))
+    except Exception as e:  # noqa: BLE001
+        logger.exception("verifyPublished crashed for postId=%s", target.get("postId"))
+        return VerifyResult(VERIFY_UNKNOWN, error=type(e).__name__)
+
+
+def _recoverStalePublishing():
+    """Targets stuck in 'publishing': a publisher invocation claimed them
+    (the initial publish, or checkContainer's processing -> publishing
+    claim right before media_publish) and then died or timed out before
+    recording the outcome. Neither the overdue-pending sweep (pending
+    parents only) nor the processing sweeps see them.
+
+    Each one is VERIFIED with the platform (read-only -- this never
+    publishes, so it can't double-post):
+      - published     -> mark published (+ permalink), notify Content Studio
+      - not published -> mark failed + alert + notify; EXCEPT while the
+                         parent is still 'pending' (the first publish attempt
+                         died): the overdue-pending sweep that runs next
+                         re-attempts it, now known to be safe
+      - unknown       -> leave it for the next sweep; if the parent is still
+                         'pending', the overdue-pending sweep keeps its
+                         pre-existing behaviour; otherwise mark failed + alert
+                         + notify after UNVERIFIED_PUBLISHING_GIVE_UP_HOURS.
+    Every write is conditional on the target still being 'publishing' with
+    the updatedAt read here, so a live invocation's own outcome wins."""
+    published, failed, left = [], [], []
+    for t in storage.findStalePublishingTargets(STALE_PUBLISHING_GRACE_MINUTES):
+        postId, platform, accountId = t["postId"], t["platform"], t["accountId"]
+        ref = {"postId": postId, "platform": platform, "accountId": accountId}
+        parent = storage.getPost(postId)["parent"]
+        if parent is None:
+            continue
+        parentPending = parent.get("status") == storage.STATUS_PENDING
+        verdict = _verify(t)
+
+        if verdict.state == VERIFY_PUBLISHED:
+            if storage.resolveStalePublishingTarget(
+                postId, platform, accountId, storage.STATUS_PUBLISHED, t.get("updatedAt"),
+                permalink=verdict.permalink, platformPostId=verdict.platformPostId, lastError="",
+            ):
+                storage.rollupParentStatus(postId)
+                content_bridge.notifyResult(
+                    parent, storage.STATUS_PUBLISHED, permalink=verdict.permalink,
+                    platformPostId=verdict.platformPostId,
+                )
+                published.append(ref)
+            continue
+
+        if parentPending:
+            left.append(ref)  # the overdue-pending sweep below handles it
+            continue
+        if verdict.state == VERIFY_NOT_PUBLISHED:
+            lastError = f"Publish was interrupted and nothing was published ({verdict.error})"
+        elif _olderThanHours(t.get("updatedAt"), UNVERIFIED_PUBLISHING_GIVE_UP_HOURS):
+            lastError = (f"Publish was interrupted and its outcome could not be verified for "
+                         f"{UNVERIFIED_PUBLISHING_GIVE_UP_HOURS}h ({verdict.error}); check the account by hand")
+        else:
+            logger.warning("stale publishing target %s/%s/%s unverified: %s",
+                           postId, platform, accountId, verdict.error)
+            left.append(ref)
+            continue
+        lastError = lastError[:1000]
+        if storage.resolveStalePublishingTarget(
+            postId, platform, accountId, storage.STATUS_FAILED, t.get("updatedAt"), lastError=lastError,
+        ):
+            storage.rollupParentStatus(postId)
+            _notifyContentFailed(postId, lastError, parent=parent)
+            failed.append(dict(ref, error=lastError))
+
+    if published or failed:
+        lines = []
+        if published:
+            names = [f"{r['postId']}/{r['platform']}/{r['accountId']}" for r in published]
+            lines.append(f"Recovered {len(published)} target(s) that had published: {', '.join(names)}")
+        for r in failed:
+            lines.append(f"Marked failed {r['postId']}/{r['platform']}/{r['accountId']}: {r['error']}")
+        alerts.sendAlert("Social reconcile: targets stuck in 'publishing' resolved", "\n".join(lines))
+    return {"published": published, "failed": failed, "left": left}
+
+
 def _reconcile(graceMinutes=DEFAULT_GRACE_MINUTES):
+    # First: targets abandoned mid-publish. Runs BEFORE the overdue-pending
+    # sweep so a first attempt that did go live is marked published (and so
+    # skipped) instead of being re-published by processPost.
+    stalePublishing = _recoverStalePublishing()
+
     nowIso = _isoNowUtc()
     overdueParents = storage.findOverduePending(nowIso, graceMinutes)
 
@@ -146,7 +265,8 @@ def _reconcile(graceMinutes=DEFAULT_GRACE_MINUTES):
     alerts.sendHeartbeat(
         "Social scheduler daily heartbeat",
         f"pending={counts['pending']} published_last_24h={counts['publishedLast24h']} "
-        f"failed={counts['failed']} stuck_processing={stuckProcessingCount}",
+        f"failed={counts['failed']} stuck_processing={stuckProcessingCount} "
+        f"stuck_publishing_unresolved={len(stalePublishing['left'])}",
     )
 
     return {
@@ -156,6 +276,7 @@ def _reconcile(graceMinutes=DEFAULT_GRACE_MINUTES):
         "cappedFailed": cappedTargets,
         "resumedProcessing": stranded["resumed"],
         "expiredContainers": stranded["expired"],
+        "stalePublishing": stalePublishing,
         "heartbeat": counts,
     }
 

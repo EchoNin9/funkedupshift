@@ -44,15 +44,22 @@ STATUSES = (
 #                                 back to the queue and can be approved again.
 #   scheduled -> rejected         reject after scheduling; routes.py cancels the
 #                                 social post + EventBridge schedule FIRST.
+#   approved -> rejected          same, for a draft stranded mid hand-off
+#                                 (cancel by its socialPostId first).
+#   approved -> published|failed  the publish result of a post whose approve
+#                                 invocation died after social stored it.
+#   failed -> published           an admin retried the post in the social UI.
 ALLOWED_TRANSITIONS = {
     STATUS_IDEA: frozenset({STATUS_GENERATING}),
     STATUS_GENERATING: frozenset({STATUS_PENDING_APPROVAL, STATUS_FAILED}),
     STATUS_PENDING_APPROVAL: frozenset({STATUS_APPROVED, STATUS_REJECTED}),
-    STATUS_APPROVED: frozenset({STATUS_SCHEDULED, STATUS_PENDING_APPROVAL}),
+    STATUS_APPROVED: frozenset({
+        STATUS_SCHEDULED, STATUS_PENDING_APPROVAL, STATUS_REJECTED, STATUS_PUBLISHED, STATUS_FAILED,
+    }),
     STATUS_REJECTED: frozenset({STATUS_IDEA}),
     STATUS_SCHEDULED: frozenset({STATUS_PUBLISHED, STATUS_FAILED, STATUS_REJECTED}),
     STATUS_PUBLISHED: frozenset(),
-    STATUS_FAILED: frozenset({STATUS_IDEA}),
+    STATUS_FAILED: frozenset({STATUS_IDEA, STATUS_PUBLISHED}),
 }
 
 # Statuses that block a plain (non-force) account delete -- work in flight.
@@ -372,7 +379,9 @@ MAX_REJECT_NOTE = 1000
 MIN_CAROUSEL_ITEMS = 2
 MAX_CAROUSEL_ITEMS = 10
 
-_HASHTAG_BODY_RE = re.compile(r"[^\s#@]{1,%d}" % MAX_HASHTAG_LEN)
+# Same rule as generation's scriptpack (letters, digits, '_'; Unicode \w):
+# "#foo-bar" would only link "#foo" on Instagram, so it is rejected.
+_HASHTAG_BODY_RE = re.compile(r"\w{1,%d}" % MAX_HASHTAG_LEN, re.UNICODE)
 _INLINE_HASHTAG_RE = re.compile(r"#[^\s#@]+")
 _VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 _IMAGE_EXTS = (".jpg", ".jpeg")
@@ -411,7 +420,7 @@ def normalizeHashtags(raw):
         if not body:
             continue
         if not _HASHTAG_BODY_RE.fullmatch(body):
-            errors.append(f"invalid hashtag: {h[:40]!r} (no spaces, '#' or '@'; max {MAX_HASHTAG_LEN} chars).")
+            errors.append(f"invalid hashtag: {h[:40]!r} (letters, digits, '_'; max {MAX_HASHTAG_LEN} chars).")
             continue
         if body.lower() not in seen:
             seen.add(body.lower())

@@ -13,6 +13,10 @@ from social.publishers.base import (  # noqa: F401
     PUBLISHERS,
     getPublisher,
     UnknownPublisherError,
+    VerifyResult,
+    VERIFY_NOT_PUBLISHED,
+    VERIFY_PUBLISHED,
+    VERIFY_UNKNOWN,
 )
 from social.publishers import bluesky  # noqa: F401  (import-time side effect: registers BlueskyPublisher)
 from social.publishers import instagram  # noqa: F401  (import-time side effect: registers InstagramPublisher)

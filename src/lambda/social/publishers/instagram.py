@@ -20,7 +20,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from social.publishers.base import PUBLISHERS, PublishResult, Publisher
+from social.publishers.base import (
+    PUBLISHERS, VERIFY_NOT_PUBLISHED, VERIFY_PUBLISHED, VERIFY_UNKNOWN, PublishResult, Publisher, VerifyResult,
+)
 from social.publishers.bluesky import countGraphemes
 from social.secrets import SecretNotFoundError, getInstagramCredentials
 
@@ -271,6 +273,45 @@ class InstagramPublisher(Publisher):
         except (ValueError, KeyError) as e:
             logger.warning("Unexpected Instagram API response shape during checkPending: %s", e)
             return PublishResult(ok=False, error=f"Unexpected Instagram API response: {e}")
+
+    def verifyPublished(self, request, containerId):
+        """Read-only: did a target stuck in 'publishing' actually go live?
+
+        Every go-live call (media_publish) is made on a container whose id
+        was recorded on the target first (onContainerCreated ->
+        setTargetContainer; checkContainer resumes the recorded id). So:
+          - no container recorded, or still the carousel-with-video JSON
+            state (the parent was never assembled) -> nothing was published;
+          - a bare container id -> its status_code says: PUBLISHED means it
+            went live; anything else (FINISHED/IN_PROGRESS/ERROR/EXPIRED)
+            means it did not.
+        Never publishes, never raises."""
+        if not containerId or not str(containerId).strip():
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error="no Instagram container was created")
+        parsed = self._parseContainerId(containerId)
+        if parsed is None:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"unparseable Instagram containerId: {str(containerId)[:80]!r}")
+        if parsed["kind"] == "carousel":
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error="the carousel parent was never assembled")
+        try:
+            igUserId, accessToken = _credentials(request)
+        except SecretNotFoundError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=str(e))
+        try:
+            statusCode, _status = self._getContainerStatus(igUserId, accessToken, parsed["id"])
+        except HTTPError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=self._graphErrorMessage(e))
+        except URLError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"Network error contacting Instagram: {e.reason}")
+        except (ValueError, KeyError) as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"Unexpected Instagram API response: {e}")
+        if statusCode == "PUBLISHED":
+            # Same best-effort permalink lookup as _checkPendingSingle.
+            permalink = self._fetchPermalinkSafe(igUserId, accessToken, parsed["id"])
+            return VerifyResult(VERIFY_PUBLISHED, permalink=permalink or "", platformPostId=parsed["id"])
+        if statusCode in ("FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED"):
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error=f"Instagram container status {statusCode}")
+        return VerifyResult(VERIFY_UNKNOWN, error=f"Unrecognised Instagram container status_code: {statusCode!r}")
 
     # --- containerId encoding --------------------------------------------------
 

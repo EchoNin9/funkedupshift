@@ -522,8 +522,8 @@ def test_regenerate_never_overwrites_an_idea_that_changed_meanwhile(env, monkeyp
     d = _draft(env, ALICE, acc["accountId"], ideaId=ideaId)
     realGet = storage.getItem
 
-    def staleRead(owner, sk):
-        item = realGet(owner, sk)
+    def staleRead(owner, sk, **kw):
+        item = realGet(owner, sk, **kw)
         if sk.startswith("IDEA#"):
             # A generation starts right after our read.
             env.table.items[key]["status"] = "generating"
@@ -533,6 +533,8 @@ def test_regenerate_never_overwrites_an_idea_that_changed_meanwhile(env, monkeyp
     status, body = call("POST", f"/content/drafts/{d}/regenerate")
     assert status == 409 and "not re-queued" in body["error"]
     assert env.table.items[key]["status"] == "generating"
+    # The idea is re-queued FIRST, so its failure leaves the draft untouched.
+    assert _stored(env, ALICE, d)["status"] == "pending_approval"
 
 
 # --- autoPublish -------------------------------------------------------------------------
@@ -794,3 +796,307 @@ def test_bridge_unconfigured(monkeypatch):
     monkeypatch.setattr(social_bridge, "SOCIAL_API_FUNCTION", "")
     with pytest.raises(social_bridge.BridgeError, match="not configured"):
         social_bridge.createContentPost({})
+
+
+# === JIN-30: PR #211 fresh-context review fixes =============================================
+
+
+# --- M1: approve never strands a draft / never lets an orphan post publish ------------------
+
+
+def test_approved_write_carries_post_id_and_slot_before_social_is_called(env, monkeypatch):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    seen = {}
+    realCreate = env.social.createContentPost
+
+    def create(payload):
+        seen.update(_stored(env, ALICE, d))
+        return realCreate(payload)
+
+    monkeypatch.setattr(social_bridge, "createContentPost", create)
+    status, body = call("POST", f"/content/drafts/{d}/approve")
+    assert status == 200, body
+    assert seen["status"] == "approved"
+    assert seen["socialPostId"] == env.social.created[0]["postId"]
+    assert seen["scheduledAt"] == env.social.created[0]["scheduledAt"] and seen["slotLane"]
+    [claim] = _slotClaims(env, ALICE)
+    assert claim["draftId"] == d
+
+
+def test_handoff_outcome_unknown_keeps_draft_approved_with_its_post_id(env):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    env.social.createError = social_bridge.BridgeError("could not reach the social publisher")
+    env.social.cancelError = social_bridge.BridgeError("could not reach the social publisher")
+    status, body = call("POST", f"/content/drafts/{d}/approve")
+    assert status == 502 and "kept as approved" in body["error"]
+    stored = _stored(env, ALICE, d)
+    assert stored["status"] == "approved"
+    assert stored["socialPostId"] == env.social.created[0]["postId"]
+    assert len(_slotClaims(env, ALICE)) == 1  # still holds its slot: the post may publish
+
+
+def _strandedApproved(env):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    env.social.createError = social_bridge.BridgeError("timeout")
+    env.social.cancelError = social_bridge.BridgeError("timeout")
+    call("POST", f"/content/drafts/{d}/approve")
+    env.social.createError = env.social.cancelError = None
+    env.social.cancelled.clear()
+    return acc, d, _stored(env, ALICE, d)["socialPostId"]
+
+
+def test_a_stranded_approved_draft_can_be_rejected_by_post_id(env):
+    acc, d, postId = _strandedApproved(env)
+    env.social.cancelResponse = {"ok": True, "postId": postId, "notFound": True}
+    status, body = call("POST", f"/content/drafts/{d}/reject", body={"note": "stuck"})
+    assert status == 200, body
+    assert env.social.cancelled == [(postId, {"ownerSub": ALICE, "accountId": acc["accountId"], "draftId": d})]
+    assert _stored(env, ALICE, d)["status"] == "rejected"
+    assert _slotClaims(env, ALICE) == []
+
+
+def test_reject_of_approved_draft_too_late_keeps_it(env):
+    acc, d, postId = _strandedApproved(env)
+    env.social.cancelResponse = {"ok": False, "state": "publishing"}
+    status, body = call("POST", f"/content/drafts/{d}/reject", body={})
+    assert status == 409 and "too late" in body["error"]
+    assert _stored(env, ALICE, d)["status"] == "approved"
+
+
+def test_publish_result_lands_on_a_stranded_approved_draft(env):
+    acc, d, postId = _strandedApproved(env)
+    out = routes.handler(_result(postId, acc, d), None)
+    assert out == {"ok": True, "status": "published"}
+    assert _stored(env, ALICE, d)["status"] == "published"
+
+
+def test_reject_racing_an_inflight_approve_ends_rejected_with_nothing_scheduled(env, monkeypatch):
+    """The owner rejects while the approve's create invoke is in flight:
+    reject cancels by postId; the approve then can't record `scheduled`,
+    cancels again and gives up -- the draft stays rejected."""
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    realCreate = env.social.createContentPost
+    rejected = {}
+
+    def create(payload):
+        out = realCreate(payload)
+        rejected["status"], _ = call("POST", f"/content/drafts/{d}/reject", body={"note": "changed my mind"})
+        return out
+
+    monkeypatch.setattr(social_bridge, "createContentPost", create)
+    status, body = call("POST", f"/content/drafts/{d}/approve")
+    assert rejected["status"] == 200
+    assert status == 409 and "nothing was scheduled" in body["error"]
+    postId = env.social.created[0]["postId"]
+    assert [c[0] for c in env.social.cancelled] == [postId, postId]
+    assert _stored(env, ALICE, d)["status"] == "rejected"
+    assert _slotClaims(env, ALICE) == []
+
+
+def test_reject_lands_even_if_the_inflight_approve_just_recorded_scheduled(env, monkeypatch):
+    """Reject read `approved`; by its write the approve had moved it to
+    `scheduled` (same socialPostId, already cancelled) -> still rejected."""
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    call("POST", f"/content/drafts/{d}/approve")
+    stale = dict(_stored(env, ALICE, d), status="approved", rev=1)
+    realGet = storage.getItem
+    reads = {"n": 0}
+
+    def getItem(owner, sk, **kw):
+        if sk == f"DRAFT#{d}" and reads["n"] == 0:
+            reads["n"] += 1
+            return dict(stale)
+        return realGet(owner, sk, **kw)
+
+    monkeypatch.setattr(storage, "getItem", getItem)
+    status, body = call("POST", f"/content/drafts/{d}/reject", body={})
+    assert status == 200, body
+    assert _stored(env, ALICE, d)["status"] == "rejected"
+    assert _slotClaims(env, ALICE) == []
+
+
+def test_bridge_timeouts_fit_create_plus_cleanup_in_the_lambda_budget(monkeypatch):
+    import boto3
+    captured = {}
+    monkeypatch.setattr(social_bridge, "_lambda", None)
+    monkeypatch.setattr(boto3, "client", lambda svc, config=None: captured.setdefault("config", config) or object())
+    social_bridge._client()
+    cfg = captured["config"]
+    assert 2 * (cfg.connect_timeout + cfg.read_timeout) <= 20  # two invokes, 30s Lambda / API GW limit
+    assert cfg.retries == {"total_max_attempts": 1}
+    monkeypatch.setattr(social_bridge, "_lambda", None)
+
+
+# --- M2: stale reads never overwrite a newer edit -------------------------------------------
+
+
+def test_mutations_use_consistent_reads(env):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    env.table.gets.clear()
+    call("PATCH", f"/content/drafts/{d}", body={"caption": "New caption"})
+    call("POST", f"/content/drafts/{d}/approve")
+    draftGets = [g for g in env.table.gets if g["Key"]["SK"] == f"DRAFT#{d}"]
+    accountGets = [g for g in env.table.gets if g["Key"]["SK"].startswith("ACCOUNT#")]
+    assert draftGets and all(g["ConsistentRead"] for g in draftGets)
+    assert accountGets and all(g["ConsistentRead"] for g in accountGets)
+
+
+def test_save_then_approve_on_a_stale_read_never_publishes_the_old_caption(env, monkeypatch):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    before = dict(_stored(env, ALICE, d))
+    status, _ = call("PATCH", f"/content/drafts/{d}", body={"caption": "New caption"})
+    assert status == 200 and _stored(env, ALICE, d)["rev"] == 1
+    realGet = storage.getItem
+    monkeypatch.setattr(storage, "getItem",
+                        lambda owner, sk, **kw: dict(before) if sk == f"DRAFT#{d}" else realGet(owner, sk, **kw))
+    status, body = call("POST", f"/content/drafts/{d}/approve")
+    assert status == 409 and "changed meanwhile" in body["error"]
+    assert env.social.created == []
+    stored = _stored(env, ALICE, d)
+    assert stored["caption"] == "New caption" and stored["status"] == "pending_approval"
+    assert _slotClaims(env, ALICE) == []  # the reserved slot was given back
+
+
+def test_stale_patch_never_overwrites_a_newer_edit(env, monkeypatch):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    before = dict(_stored(env, ALICE, d))
+    call("PATCH", f"/content/drafts/{d}", body={"caption": "First edit"})
+    realGet = storage.getItem
+    monkeypatch.setattr(storage, "getItem",
+                        lambda owner, sk, **kw: dict(before) if sk == f"DRAFT#{d}" else realGet(owner, sk, **kw))
+    status, _ = call("PATCH", f"/content/drafts/{d}", body={"hashtags": ["other"]})
+    assert status == 409
+    assert _stored(env, ALICE, d)["caption"] == "First edit"
+
+
+def test_stale_reject_never_overwrites_a_newer_edit(env, monkeypatch):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    before = dict(_stored(env, ALICE, d))
+    call("PATCH", f"/content/drafts/{d}", body={"caption": "Edited"})
+    realGet = storage.getItem
+    monkeypatch.setattr(storage, "getItem",
+                        lambda owner, sk, **kw: dict(before) if sk == f"DRAFT#{d}" else realGet(owner, sk, **kw))
+    status, _ = call("POST", f"/content/drafts/{d}/reject", body={})
+    assert status == 409
+    assert _stored(env, ALICE, d)["status"] == "pending_approval"
+
+
+def test_social_callback_on_a_stale_read_is_ignored(env, monkeypatch):
+    acc, d, postId = _scheduled(env)
+    stale = dict(_stored(env, ALICE, d))
+    _stored(env, ALICE, d)["rev"] = 99  # someone wrote the draft since that read
+    realGet = storage.getItem
+    monkeypatch.setattr(storage, "getItem",
+                        lambda owner, sk, **kw: dict(stale) if sk == f"DRAFT#{d}" else realGet(owner, sk, **kw))
+    out = routes.handler(_result(postId, acc, d), None)
+    assert out["ok"] is False and _stored(env, ALICE, d)["status"] == "scheduled"
+
+
+# --- m1: failed drafts give their slot back; old claims are pruned --------------------------
+
+
+def test_failed_callback_releases_the_slot_and_a_later_publish_reclaims_it(env):
+    acc, d, postId = _scheduled(env)
+    assert len(_slotClaims(env, ALICE)) == 1
+    routes.handler(_result(postId, acc, d, status="failed", permalink="", error="boom"), None)
+    assert _stored(env, ALICE, d)["status"] == "failed"
+    assert _slotClaims(env, ALICE) == []
+    # m4: an admin retry in the social UI published it after all.
+    out = routes.handler(_result(postId, acc, d), None)
+    assert out == {"ok": True, "status": "published"}
+    assert _stored(env, ALICE, d)["status"] == "published"
+    assert [c["draftId"] for c in _slotClaims(env, ALICE)] == [d]
+
+
+def test_release_never_frees_a_slot_another_draft_claimed(env):
+    acc, d, postId = _scheduled(env)
+    [claim] = _slotClaims(env, ALICE)
+    claim["draftId"] = str(uuid.uuid4())  # slot re-used by another draft meanwhile
+    routes.handler(_result(postId, acc, d, status="failed", permalink="", error="boom"), None)
+    assert len(_slotClaims(env, ALICE)) == 1
+
+
+def test_slot_claims_older_than_a_week_are_ignored_and_pruned(env):
+    acc = _account(env)
+    old = "2026-11-20T19:00:00Z"
+    sk = f"SLOT#{acc['accountId']}#feed#{old}"
+    env.table.items[(f"OWNER#{ALICE}", sk)] = {
+        "PK": f"OWNER#{ALICE}", "SK": sk, "ownerSub": ALICE, "accountId": acc["accountId"],
+        "draftId": str(uuid.uuid4()), "format": "REELS", "at": old,
+    }
+    d = _draft(env, ALICE, acc["accountId"])
+    status, _ = call("POST", f"/content/drafts/{d}/approve")
+    assert status == 200
+    assert (f"OWNER#{ALICE}", sk) not in env.table.items
+    assert [c["draftId"] for c in _slotClaims(env, ALICE)] == [d]
+
+
+# --- m5: account force-delete cancels approved drafts too -----------------------------------
+
+
+def test_force_delete_cancels_approved_drafts_by_post_id(env):
+    acc, d, postId = _strandedApproved(env)
+    status, _ = call("DELETE", f"/content/accounts/{acc['accountId']}", qs={"force": "true"})
+    assert status == 200
+    assert [c[0] for c in env.social.cancelled] == [postId]
+
+
+def test_force_delete_aborts_when_an_approved_draft_cannot_be_cancelled(env):
+    acc, d, postId = _strandedApproved(env)
+    env.social.cancelError = social_bridge.BridgeError("timeout")
+    status, _ = call("DELETE", f"/content/accounts/{acc['accountId']}", qs={"force": "true"})
+    assert status == 502
+    assert _stored(env, ALICE, d)["status"] == "approved"
+
+
+# --- m6: regenerate never half-applies ------------------------------------------------------
+
+
+def test_regenerate_draft_write_failure_restores_the_idea(env, monkeypatch):
+    acc = _account(env)
+    ideaId = _idea(env, ALICE, acc["accountId"], status="pending_approval")
+    ideaKey = (f"OWNER#{ALICE}", f"IDEA#{ideaId}")
+    ideaBefore = dict(env.table.items[ideaKey])
+    d = _draft(env, ALICE, acc["accountId"], ideaId=ideaId)
+    stale = dict(_stored(env, ALICE, d))
+    _stored(env, ALICE, d)["rev"] = 5  # the draft changed after our read
+    realGet = storage.getItem
+    monkeypatch.setattr(storage, "getItem",
+                        lambda owner, sk, **kw: dict(stale) if sk == f"DRAFT#{d}" else realGet(owner, sk, **kw))
+    status, body = call("POST", f"/content/drafts/{d}/regenerate")
+    assert status == 409 and "draft changed" in body["error"]
+    assert env.table.items[ideaKey] == ideaBefore
+    assert _stored(env, ALICE, d)["status"] == "pending_approval"
+
+
+def test_regenerate_refuses_an_approved_draft(env):
+    acc, d, _ = _strandedApproved(env)
+    status, body = call("POST", f"/content/drafts/{d}/regenerate")
+    assert status == 409 and "reject the approved draft" in body["error"]
+
+
+# --- nit: PATCH hashtags follow generation's rule -------------------------------------------
+
+
+@pytest.mark.parametrize("tag", ["foo-bar", "a.b", "café!"])
+def test_patch_rejects_hashtags_generation_would_reject(env, tag):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    status, body = call("PATCH", f"/content/drafts/{d}", body={"hashtags": [tag]})
+    assert status == 400 and "letters, digits" in body["errors"][0]
+
+
+def test_patch_accepts_unicode_word_hashtags(env):
+    acc = _account(env)
+    d = _draft(env, ALICE, acc["accountId"])
+    status, body = call("PATCH", f"/content/drafts/{d}", body={"hashtags": ["café_2026", "#funk"]})
+    assert status == 200, body

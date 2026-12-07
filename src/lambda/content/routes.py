@@ -329,8 +329,9 @@ def deleteAccount(event, ctx, accountId):
             "pendingDrafts": pendingDrafts,
         }, 409)
 
-    # A scheduled post must not outlive its account: cancel every one with
-    # the social publisher FIRST; any failure aborts the delete (retryable).
+    # A scheduled (or approved: hand-off maybe in flight / stranded) post must
+    # not outlive its account: cancel every one with the social publisher
+    # FIRST, by socialPostId; any failure aborts the delete (retryable).
     for d in drafts:
         try:
             publishing.cancelForAccountDelete(d)
@@ -525,7 +526,9 @@ def _getChild(event, ctx, entityType, sk, itemId, key):
 def _ownDraft(ctx, draftId):
     if not draftId or not _ID_RE.fullmatch(draftId):
         return None
-    item = storage.getItem(ctx.sub, storage.draftSk(draftId))
+    # Consistent: every caller mutates the draft based on this read (e.g.
+    # "Save & approve" sends the PATCH and the approve back to back).
+    item = storage.getItem(ctx.sub, storage.draftSk(draftId), consistent=True)
     if not item or item.get("entityType") != storage.ENTITY_DRAFT:
         return None
     return item
@@ -563,8 +566,9 @@ def updateDraft(event, ctx, draftId):
     merged["hashtags"] = [f"#{t}" for t in tags]
     merged["captionFull"] = models.composeCaption(merged.get("caption"), tags)
     merged["updatedAt"] = _now()
+    expectedRev, merged["rev"] = storage.nextRev(draft)
     try:
-        storage.putItem(merged, expectedStatus=models.STATUS_PENDING_APPROVAL)
+        storage.putItem(merged, expectedStatus=models.STATUS_PENDING_APPROVAL, expectedRev=expectedRev)
     except ClientError as e:
         if storage.isConditionFailed(e):
             return jsonResponse({"error": "the draft changed meanwhile; reload and try again"}, 409)
@@ -576,7 +580,7 @@ def approveDraft(event, ctx, draftId):
     draft = _ownDraft(ctx, draftId)
     if not draft:
         return _notFound()
-    account = storage.getItem(ctx.sub, storage.accountSk(draft.get("accountId") or ""))
+    account = storage.getItem(ctx.sub, storage.accountSk(draft.get("accountId") or ""), consistent=True)
     if not account or account.get("entityType") != storage.ENTITY_ACCOUNT:
         return jsonResponse({"error": "the draft's account no longer exists"}, 409)
     try:

@@ -104,6 +104,27 @@ class Publisher(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not support checkPending")
 
 
+    def verifyPublished(self, request: PublishRequest, containerId: str) -> "VerifyResult":
+        """Read-only check used by the maintenance sweep for a target stuck
+        in 'publishing' (its publisher invocation died after claiming it):
+        did the platform actually publish it? MUST NOT publish anything.
+        Default: the platform can't tell (VERIFY_UNKNOWN)."""
+        return VerifyResult(VERIFY_UNKNOWN, error="publisher cannot verify a publish after the fact")
+
+
+VERIFY_PUBLISHED = "published"          # live on the platform (permalink / platformPostId when known)
+VERIFY_NOT_PUBLISHED = "not_published"  # definitely not live
+VERIFY_UNKNOWN = "unknown"              # couldn't tell (API error, unsupported)
+
+
+@dataclass
+class VerifyResult:
+    state: str
+    permalink: str = ""
+    platformPostId: str = ""
+    error: str = ""
+
+
 class UnknownPublisherError(Exception):
     """Raised when getPublisher() is asked for a platform with no registered publisher."""
 

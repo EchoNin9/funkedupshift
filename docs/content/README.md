@@ -75,7 +75,11 @@ is ignored. Ids are server-generated uuid4.
 `approved → pending_approval` (the hand-off to the social publisher failed, so
 nothing is scheduled and the draft returns to the queue) and
 `scheduled → rejected` (reject after scheduling; the social post and its
-EventBridge schedule are cancelled first). The transition table and
+EventBridge schedule are cancelled first). JIN-30 adds `approved → rejected`
+(a draft left in `approved` by a hand-off whose outcome is unknown; its post
+is cancelled by `socialPostId` first), `approved → published | failed` (the
+publish result of such a draft) and `failed → published` (an admin retried
+the post in the social UI). The transition table and
 `canTransition(from, to)` live in `content/models.py`.
 
 ### Draft fields publishing relies on
@@ -102,7 +106,8 @@ Approval/publishing adds `scheduledAt` (UTC, `...Z`), `scheduledAtLocal` (ISO
 with the account timezone's offset), `scheduleTimezone`, `slotLane`,
 `socialPostId`, `scheduleName`, `publishTarget` (`content`/`social`),
 `approvedAt`, `approvedBy` (`user`/`auto`), `rejectedAt`, `rejectNote`,
-`publishedAt`, `permalink`, `igMediaId`, `error`, `failedAt`.
+`publishedAt`, `permalink`, `igMediaId`, `error`, `failedAt`, and `rev` (an
+integer bumped by every draft write; see the optimistic lock below).
 
 ## API
 
@@ -120,8 +125,8 @@ All routes need a JWT plus the access gate above.
 | `GET /content/ideas/{ideaId}`, `GET /content/drafts/{draftId}` | |
 | `PATCH /content/drafts/{draftId}` | `{caption?, hashtags?}` while `pending_approval` (409 otherwise) |
 | `POST /content/drafts/{draftId}/approve` | schedule the next free slot and hand off to social; 409 (status / no token / no slot), 502 (hand-off failed: draft back in the queue with `error`) |
-| `POST /content/drafts/{draftId}/reject` | `{note?}` (≤ 1000 chars) from `pending_approval` or `scheduled` (cancels first; 409 if already publishing/published) |
-| `POST /content/drafts/{draftId}/regenerate` | reject (if pending) and send the draft's Idea back to `idea` **awaiting a new script** (`scriptPack` cleared, kept as `previousScriptPack`), so the scriptwriter writes a fresh pack and generation re-runs; 409 if scheduled (reject first), no idea, or the idea is `generating` / changed meanwhile. Other drafts of the same idea are left as they are |
+| `POST /content/drafts/{draftId}/reject` | `{note?}` (≤ 1000 chars) from `pending_approval`, `approved` or `scheduled` (the last two cancel the social post by `socialPostId` first; 409 if already publishing/published) |
+| `POST /content/drafts/{draftId}/regenerate` | reject (if pending) and send the draft's Idea back to `idea` **awaiting a new script** (`scriptPack` cleared, kept as `previousScriptPack`), so the scriptwriter writes a fresh pack and generation re-runs; 409 if scheduled (reject first), no idea, or the idea is `generating` / changed meanwhile (the idea is re-queued first; if the draft write then fails the idea is put back). Other drafts of the same idea are left as they are |
 
 Non-admins who pass `all=true` or `ownerSub` get only their own data. Another
 owner's item answers **404** (not 403), so ids can't be probed.
@@ -136,7 +141,7 @@ when a non-owner (an admin editing someone else's account) tries to change
 
 ### Deleting an account
 
-- `?force=true` first cancels every `scheduled` draft's social post and
+- `?force=true` first cancels every `approved` or `scheduled` draft's social post (by `socialPostId`) and
   EventBridge schedule. If one can't be cancelled (already publishing, or social
   unreachable), the delete is aborted with 409/502 and nothing is removed. Slot
   claims are deleted with the account.
@@ -213,12 +218,35 @@ Instagram account that the social module has configured:
 
 ```
 pending_approval --approve--> approved --hand-off ok--> scheduled --callback--> published | failed
-                                  \--hand-off failed--> pending_approval (error set)
-pending_approval | scheduled --reject--> rejected      (scheduled: social post cancelled first)
+                                  \--hand-off failed, cancel confirmed--> pending_approval (error set)
+                                  \--hand-off outcome unknown--> stays approved
+pending_approval --reject--> rejected
+approved | scheduled --reject--> rejected      (social post cancelled by socialPostId first)
+approved --callback--> published | failed      (approve died after social stored the post)
+failed --callback "published"--> published     (admin retry in the social UI)
 ```
 
-Every status change is an optimistic-locked write (`status` must still be the
-expected value), so two concurrent approve/reject calls can't both win.
+- **The `approved` write already carries `socialPostId` and the slot**
+  (`scheduledAt`, `slotLane`, ...), written before social is invoked. So a
+  draft whose approve died mid hand-off (Lambda/API Gateway 30 s limit) can
+  always be rejected (cancel by `socialPostId`) and still receives its
+  publish result. The UI offers "Cancel (reject)" for `approved` drafts.
+- **Invoke budget:** each content → social invoke has a 2 s connect + 8 s
+  read timeout and no retries, so create + cleanup cancel (≤ 20 s) fit
+  inside the 30 s limits.
+- **On a failed/timed-out create** content cancels by `postId`. Only when
+  social confirms it (cancelled, or "not found") does the draft go back to
+  the queue and release its slot; otherwise it stays `approved` (502 says
+  so).
+- **No late create:** social stores the post *before* creating its schedule,
+  with `attribute_not_exists`, and a cancel for a postId it doesn't have
+  leaves a cancelled **tombstone** under that postId. A create still in
+  flight when the cleanup cancel ran therefore fails and schedules nothing.
+- **Optimistic lock:** every draft write is conditional on the `status`
+  **and the `rev`** read, and the read is `ConsistentRead`. A write based on
+  a stale read (e.g. "Save & approve" racing its own PATCH) gets 409 instead
+  of publishing the old caption. A counter, not `updatedAt`, because
+  `updatedAt` has 1-second resolution.
 
 ### Who publishes, with which token
 
@@ -270,12 +298,27 @@ Social can't touch the content table, so on a terminal outcome the publisher
 permalink, igMediaId, publishedAt, error}`. `content/routes.py` handles that
 event **only when it has no `requestContext`** (API Gateway always sets one,
 so only an IAM principal allowed to invoke the function, the social role,
-can deliver it). It applies only to a `scheduled` draft whose `socialPostId`
-matches, and is idempotent. Failures (expired/invalid token, the 24 h
+can deliver it). It applies only to a draft whose `socialPostId` matches and
+whose status allows it (`scheduled`/`approved` → `published`/`failed`,
+`failed` → `published`), and is idempotent. A `failed` draft releases its
+slot claim (it no longer counts towards the weekly cap). Failures (expired/invalid token, the 24 h
 publishing quota, container errors) go through social's normal retry ladder
 (3 attempts, 5 min apart). The final failure alerts via SNS (`social/alerts.py`)
 exactly like other social failures, and the draft becomes `failed` with the
 error. A callback that can't be delivered also alerts.
+
+**Stuck `publishing` targets (any social post, not just content):** a
+publisher invocation that dies after claiming a target (`→ publishing`) used
+to leave it there for good. The maintenance sweep (`social/maintenance.py`,
+before the overdue-pending sweep) now finds targets in `publishing` for
+> 15 min and **verifies them read-only** with the platform (Instagram:
+the recorded container's `status_code`); it never publishes, so it can't
+double-post. Published → marked `published` (+ permalink) and content is
+notified; not published → `failed` + alert + content notified (unless the
+parent is still `pending`: the overdue sweep re-attempts that first try);
+can't tell → re-checked every sweep, failed + alerted after 24 h. Each
+write is conditional on the target still being `publishing` with the
+`updatedAt` read, so a live invocation's own result wins.
 
 ### Slot assignment (`content/slots.py`)
 
@@ -302,8 +345,10 @@ On approve the draft gets the account's **next free slot**:
   uses the *first* occurrence. Slots are de-duplicated by UTC instant.
 - Taken slots are the account's `SLOT#` claim items, written with
   `attribute_not_exists`, so two concurrent approvals never share a slot (the
-  loser moves to the next one). Rejecting a scheduled draft or a failed
-  hand-off releases the claim.
+  loser moves to the next one). Rejecting an approved/scheduled draft, a
+  failed hand-off or a failed publish releases the claim (only if the draft
+  still holds it). Claims older than 8 days are ignored and pruned on the
+  next approve.
 
 **tzdata note:** offsets come from the runtime's IANA tzdata. **tzdata 2026f
 moves `America/Vancouver` to permanent UTC-7 from 2026-11-01**, so with current

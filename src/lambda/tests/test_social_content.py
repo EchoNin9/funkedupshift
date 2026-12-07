@@ -49,13 +49,18 @@ def _createEvent(**kw):
 
 
 def test_create_content_post_schedules_and_stores_with_content_ref():
-    with patch.object(scheduling, "createOneShot", return_value={"immediate": False, "scheduleName": "social-post-x"}) as cs, \
-         patch.object(storage, "createPost") as cp:
+    calls = []
+    name = scheduling.scheduleNameFor(POST_ID)
+    with patch.object(scheduling, "createOneShot", side_effect=lambda *a: calls.append("schedule") or
+                      {"immediate": False, "scheduleName": name}) as cs, \
+         patch.object(storage, "createPost", side_effect=lambda **kw: calls.append("store")) as cp:
         out = handler.handler(_createEvent(), None)
-    assert out["ok"] is True and out["postId"] == POST_ID and out["scheduleName"] == "social-post-x"
+    assert out["ok"] is True and out["postId"] == POST_ID and out["scheduleName"] == name
     cs.assert_called_once()
+    # JIN-30 M1: the post is stored BEFORE its schedule exists.
+    assert calls == ["store", "schedule"]
     kw = cp.call_args.kwargs
-    assert kw["postId"] == POST_ID and kw["scheduleName"] == "social-post-x"
+    assert kw["postId"] == POST_ID and kw["scheduleName"] == name
     assert kw["targets"] == [{
         "platform": "instagram", "accountId": CONTENT_KEY,
         "overrides": {"igMediaType": "REELS", "isAiGenerated": True, "igUserId": "17841400000000001"},
@@ -100,13 +105,35 @@ def test_create_content_post_runs_instagram_validation():
     cs.assert_not_called()
 
 
-def test_create_content_post_cleans_up_schedule_if_store_fails():
-    with patch.object(scheduling, "createOneShot", return_value={"immediate": False, "scheduleName": "sched-1"}), \
+def test_create_content_post_store_failure_schedules_nothing():
+    with patch.object(scheduling, "createOneShot") as cs, \
          patch.object(storage, "createPost", side_effect=RuntimeError("ddb down")), \
-         patch.object(scheduling, "cancelOneShot") as cancel:
+         patch.object(storage, "cancelPost") as cancelPost:
         out = handler.handler(_createEvent(), None)
-    assert out["ok"] is False
-    cancel.assert_called_once_with("sched-1")
+    assert out["ok"] is False and "store" in out["error"]
+    cs.assert_not_called()
+    cancelPost.assert_called_once_with(POST_ID)  # a partial write must never publish
+
+
+def test_create_content_post_schedule_failure_cancels_the_stored_post():
+    with patch.object(storage, "createPost"), \
+         patch.object(scheduling, "createOneShot", side_effect=RuntimeError("scheduler down")), \
+         patch.object(scheduling, "cancelOneShot") as cancelSched, \
+         patch.object(storage, "cancelPost") as cancelPost:
+        out = handler.handler(_createEvent(), None)
+    assert out["ok"] is False and "schedule" in out["error"]
+    cancelSched.assert_called_once_with(scheduling.scheduleNameFor(POST_ID))
+    cancelPost.assert_called_once_with(POST_ID)
+
+
+def test_create_content_post_refuses_a_postid_that_was_already_cancelled():
+    """JIN-30 M1: content's cleanup cancel landed first (tombstone) -> the
+    late create fails its conditional put and schedules nothing."""
+    with patch.object(storage, "createPost", side_effect=storage.PostAlreadyExistsError("x")), \
+         patch.object(scheduling, "createOneShot") as cs:
+        out = handler.handler(_createEvent(), None)
+    assert out["ok"] is False and "cancelled" in out["error"]
+    cs.assert_not_called()
 
 
 # --- cancelContentPost -----------------------------------------------------------------
@@ -151,10 +178,37 @@ def test_cancel_content_post_tolerates_already_fired_schedule():
     sched.delete_schedule.assert_called_once()
 
 
-def test_cancel_content_post_missing_post_is_ok():
-    with patch.object(storage, "getPost", return_value={"parent": None, "targets": []}):
+def test_cancel_content_post_missing_post_is_ok_and_leaves_a_tombstone():
+    with patch.object(storage, "getPost", return_value={"parent": None, "targets": []}), \
+         patch.object(storage, "putCancelTombstone", return_value=True) as tomb:
         out = handler.handler(_cancelEvent(), None)
     assert out["ok"] is True and out["notFound"] is True
+    tomb.assert_called_once()
+    assert tomb.call_args.args == (POST_ID,) and tomb.call_args.kwargs["extra"] == {"contentRef": REF}
+
+
+def test_cancel_content_post_create_landing_during_cancel_is_cancelled():
+    """No post on the first read, but the tombstone put loses to a create
+    that just landed: the cancel re-reads and cancels the real post."""
+    reads = iter([{"parent": None, "targets": []}, _post()])
+    with patch.object(storage, "getPost", side_effect=lambda pid: next(reads)), \
+         patch.object(storage, "putCancelTombstone", return_value=False), \
+         patch.object(scheduling, "cancelOneShot"), \
+         patch.object(storage, "cancelTargetIfStatusIn", return_value=True) as ct, \
+         patch.object(storage, "updateParentStatus"):
+        out = handler.handler(_cancelEvent(), None)
+    assert out == {"ok": True, "postId": POST_ID, "cancelled": True}
+    ct.assert_called_once()
+
+
+def test_cancel_content_post_repeat_cancel_of_tombstone_is_ok():
+    post = {"parent": {"postId": POST_ID, "contentRef": dict(REF), "tombstone": True, "status": "cancelled"},
+            "targets": []}
+    with patch.object(storage, "getPost", return_value=post), \
+         patch.object(scheduling, "cancelOneShot") as cancel:
+        out = handler.handler(_cancelEvent(), None)
+    assert out["ok"] is True and out["notFound"] is True
+    cancel.assert_not_called()
 
 
 @pytest.mark.parametrize("state", ["published", "publishing"])

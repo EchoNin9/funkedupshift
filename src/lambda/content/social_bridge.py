@@ -22,6 +22,10 @@ logger.setLevel(logging.INFO)
 
 SOCIAL_API_FUNCTION = os.environ.get("SOCIAL_API_FUNCTION", "")
 
+# See _client(): sized so create + cleanup cancel fit well under 30s.
+CONNECT_TIMEOUT_SEC = 2
+READ_TIMEOUT_SEC = 8
+
 _lambda = None
 
 
@@ -37,12 +41,17 @@ def _client():
         import boto3
         from botocore.config import Config
 
-        # Well inside this Lambda's 30s timeout, and no automatic retries:
-        # a hung or retried invoke must surface as a BridgeError we can clean
-        # up after, not a timeout that strands the draft in `approved`.
+        # An approve may make TWO back-to-back invokes (create, then a
+        # cleanup cancel when the create failed or timed out), and both plus
+        # the DynamoDB work must finish inside this Lambda's 30s timeout and
+        # API Gateway's ~30s limit: 2 x (CONNECT + READ) = 20s worst case.
+        # No automatic retries: a hung or retried invoke must surface as a
+        # BridgeError we can clean up after. (social's create/cancel are a
+        # few DynamoDB + Scheduler calls -- well under READ_TIMEOUT_SEC.)
         _lambda = boto3.client(
             "lambda",
-            config=Config(connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 1}),
+            config=Config(connect_timeout=CONNECT_TIMEOUT_SEC, read_timeout=READ_TIMEOUT_SEC,
+                          retries={"total_max_attempts": 1}),
         )
     return _lambda
 

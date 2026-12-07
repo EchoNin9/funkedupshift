@@ -17,7 +17,11 @@ interface ScheduledListProps {
   onChanged: (notice: string) => void;
 }
 
-/** Approved / scheduled / published / failed drafts, with "Cancel (reject)" for scheduled ones. */
+/**
+ * Approved / scheduled / published / failed drafts, with "Cancel (reject)" for
+ * scheduled ones -- and approved ones, which are normally only approved for a
+ * moment but can be left there when the hand-off to the publisher timed out.
+ */
 const ScheduledList: React.FC<ScheduledListProps> = ({ drafts, accountLabel, canAct, onChanged }) => {
   const [cancelling, setCancelling] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
@@ -69,7 +73,7 @@ const ScheduledList: React.FC<ScheduledListProps> = ({ drafts, accountLabel, can
                     View post
                   </a>
                 )}
-                {d.status === "scheduled" && canAct(d) && (
+                {(d.status === "scheduled" || d.status === "approved") && canAct(d) && (
                   <button
                     type="button"
                     className={dangerBtn}

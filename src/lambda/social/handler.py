@@ -311,15 +311,13 @@ def _actionCreateContentPost(event):
     if errors:
         return {"ok": False, "errors": errors}
 
-    try:
-        outcome = scheduling.createOneShot(postId, scheduledAt)
-    except Exception as e:
-        logger.exception("createOneShot failed for content postId=%s", postId)
-        return {"ok": False, "error": f"Could not create schedule: {type(e).__name__}"}
-    if outcome.get("immediate"):  # lead shrank between the check and here
-        return {"ok": False, "error": "scheduledAt is too close to now; pick a later slot"}
-
-    scheduleName = outcome.get("scheduleName") or ""
+    # The post is written BEFORE its schedule, with attribute_not_exists:
+    # a cancelContentPost that ran first (e.g. content's invoke timed out
+    # and its cleanup cancel landed in another container) left a cancelled
+    # tombstone under this postId, so this create fails and nothing is
+    # scheduled. A cancel landing after this put finds the post and cancels
+    # it; a schedule created afterwards then fires on cancelled targets.
+    scheduleName = scheduling.scheduleNameFor(postId)
     try:
         storage.createPost(
             postId=postId,
@@ -332,15 +330,38 @@ def _actionCreateContentPost(event):
             scheduleName=scheduleName,
             extra={"contentRef": ref, "mediaSource": media.MEDIA_SOURCE_CONTENT},
         )
+    except storage.PostAlreadyExistsError:
+        return {"ok": False, "error": "this post already exists or was cancelled"}
     except Exception as e:
-        # Don't leave a schedule pointing at a post that doesn't exist.
         logger.exception("createPost failed for content postId=%s", postId)
+        _cancelStoredContentPost(postId)  # a partial write must never publish
+        return {"ok": False, "error": f"Could not store the post: {type(e).__name__}"}
+
+    try:
+        outcome = scheduling.createOneShot(postId, scheduledAt)
+    except Exception as e:
+        logger.exception("createOneShot failed for content postId=%s", postId)
         try:
-            scheduling.cancelOneShot(scheduleName)
+            scheduling.cancelOneShot(scheduleName)  # in case it exists after all
         except Exception:  # noqa: BLE001
             logger.exception("cleanup cancelOneShot failed for content postId=%s", postId)
-        return {"ok": False, "error": f"Could not store the post: {type(e).__name__}"}
+        _cancelStoredContentPost(postId)
+        return {"ok": False, "error": f"Could not create schedule: {type(e).__name__}"}
+    if outcome.get("immediate"):  # lead shrank between the check and here
+        _cancelStoredContentPost(postId)
+        return {"ok": False, "error": "scheduledAt is too close to now; pick a later slot"}
     return {"ok": True, "postId": postId, "scheduleName": scheduleName, "scheduledAt": scheduledAt}
+
+
+def _cancelStoredContentPost(postId):
+    """Cleanup after a failed createContentPost: the stored post (if any)
+    is cancelled so neither a stray schedule nor the overdue sweep can
+    publish it -- the content side treats an ok:false create as 'nothing
+    scheduled'. Never raises."""
+    try:
+        storage.cancelPost(postId)
+    except Exception:  # noqa: BLE001
+        logger.exception("cleanup cancelPost failed for content postId=%s", postId)
 
 
 _CANCELLABLE = (storage.STATUS_PENDING, storage.STATUS_PROCESSING)
@@ -359,10 +380,19 @@ def _actionCancelContentPost(event):
     post = storage.getPost(postId)
     parent = post["parent"]
     if parent is None:
-        return {"ok": True, "postId": postId, "notFound": True}
+        # Nothing stored (yet): leave a cancelled tombstone so a create for
+        # this postId that is still in flight can never write it later.
+        if storage.putCancelTombstone(postId, createdBy=f"content:{ref['ownerSub']}", extra={"contentRef": ref}):
+            return {"ok": True, "postId": postId, "notFound": True}
+        post = storage.getPost(postId)  # the create landed just now
+        parent = post["parent"]
+        if parent is None:
+            return {"ok": False, "postId": postId, "error": "post state unknown; retry"}
     pref = parent.get("contentRef") or {}
     if pref.get("ownerSub") != ref["ownerSub"] or pref.get("draftId") != ref["draftId"]:
         return {"ok": False, "error": "not a Content Studio post for this draft"}
+    if parent.get("tombstone"):
+        return {"ok": True, "postId": postId, "notFound": True}
 
     def tooLate(targets):
         for state in (storage.STATUS_PUBLISHED, storage.STATUS_PUBLISHING):
