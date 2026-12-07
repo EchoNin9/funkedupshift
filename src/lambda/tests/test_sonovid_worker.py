@@ -22,7 +22,8 @@ from content import machine as server_machine  # noqa: E402  (the real server co
 from content import media as server_media  # noqa: E402
 from scripts.sonovid_worker import challenge, cli, config, ledger as L, video  # noqa: E402
 from scripts.sonovid_worker.api import ContentApi  # noqa: E402
-from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, parse_credits  # noqa: E402
+from scripts.sonovid_worker.browser import (  # noqa: E402
+    NOT_FOUND, READY, RENDERING, parse_credit_allowance, parse_credits, session_expired_message)
 from scripts.sonovid_worker.errors import (  # noqa: E402
     ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, RenderFailed, SelectorError,
     StateDecryptError)
@@ -254,9 +255,10 @@ class FakeApi:
 class FakeSite:
     """Same methods as browser.SonovidSite. `renders`: wait_for_render outcomes (tuples or exceptions)."""
 
-    def __init__(self, credits=500, crash_after_click=False, renders=(), session_error=None, missing=(),
-                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False):
+    def __init__(self, credits=5000, crash_after_click=False, renders=(), session_error=None, missing=(),
+                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False, allowance=None):
         self.credits = credits
+        self.allowance = allowance
         self.crash_after_click = crash_after_click
         self.renders = list(renders)
         self.session_error = session_error
@@ -283,6 +285,10 @@ class FakeSite:
         if isinstance(self.credits, Exception):
             raise self.credits
         return self.credits
+
+    def read_credit_allowance(self):
+        self.calls.append(("allowance",))
+        return self.allowance
 
     def matching_creations(self, prompt):
         self.calls.append(("matching", prompt))
@@ -599,6 +605,138 @@ def test_parse_credits_needs_the_credits_shape(text, value):
     assert parse_credits(text) == value
 
 
+@pytest.mark.parametrize("text,balance,allowance", [
+    ("750 / 7,500 credits", 750, 7500), ("750/7500 credits", 750, 7500), ("1,200 of 18,000 credits", 1200, 18000),
+    ("1,250 credits", 1250, None), ("0 / 0 credits", 0, None), ("Credits: 40", None, None)])
+def test_parse_credit_allowance_reads_the_total_not_as_the_balance(text, balance, allowance):
+    assert parse_credits(text) == balance  # "N / M credits" must not read M as the balance
+    assert parse_credit_allowance(text) == allowance
+
+
+# --- 20% credit reserve (owner decision 2026-12-07) -----------------------------------
+def _reserve_cfg(**kw):
+    return config.Config(**kw)
+
+
+def test_reserve_defaults_to_20_pct_of_the_public_plus_allowance():
+    f = config.resolve_credit_floor(_reserve_cfg())
+    assert (f.floor, f.allowance, f.pct) == (1500, 7500, 20)
+    assert f.describe().startswith("floor 1500 = 20% of 7500") and "pricing" in f.describe()
+
+
+def test_reserve_allowance_from_ui_beats_env_beats_default():
+    cfg = _reserve_cfg(credit_allowance=1000)
+    ui = config.resolve_credit_floor(cfg, ui_allowance=18000)
+    assert (ui.floor, ui.allowance) == (3600, 18000) and "balance" in ui.source
+    env = config.resolve_credit_floor(cfg, ui_allowance=None)
+    assert (env.floor, env.allowance, env.source) == (200, 1000, "SONOVID_CREDIT_ALLOWANCE")
+
+
+def test_reserve_rounds_up_and_is_exact():
+    assert config.resolve_credit_floor(_reserve_cfg(credit_allowance=999)).floor == 200      # 199.8 -> 200
+    assert config.resolve_credit_floor(_reserve_cfg(credit_allowance=7500, credit_reserve_pct=20.0)).floor == 1500
+    assert config.resolve_credit_floor(_reserve_cfg(credit_allowance=100, credit_reserve_pct=33.3)).floor == 34
+    assert config.resolve_credit_floor(_reserve_cfg(credit_allowance=100, credit_reserve_pct=0)).floor == 0
+    assert config.resolve_credit_floor(_reserve_cfg(credit_allowance=100, credit_reserve_pct=100)).floor == 100
+    assert "33.3% of 100" in config.resolve_credit_floor(_reserve_cfg(credit_allowance=100,
+                                                                      credit_reserve_pct=33.3)).describe()
+
+
+def test_reserve_explicit_absolute_floor_overrides_everything():
+    f = config.resolve_credit_floor(_reserve_cfg(credit_floor=42, credit_allowance=1000), ui_allowance=18000)
+    assert (f.floor, f.allowance) == (42, None) and "SONOVID_CREDIT_FLOOR" in f.describe()
+
+
+def test_reserve_missing_allowance_is_a_config_error(monkeypatch):
+    monkeypatch.setattr(config, "PLUS_PLAN_CREDIT_ALLOWANCE", None)
+    with pytest.raises(ConfigError) as e:
+        config.resolve_credit_floor(_reserve_cfg())
+    assert e.value.exit_code == 2 and "SONOVID_CREDIT_ALLOWANCE" in str(e.value)
+
+
+def test_floor_with_per_render_cost():
+    check_credit_floor(1600, 1500, cost=100)           # 1600 - 100 = 1500: still at the floor
+    with pytest.raises(LowCreditsError) as e:
+        check_credit_floor(1599, 1500, cost=100)        # would leave 1499
+    assert "minus one render (100)" in str(e.value)
+    check_credit_floor(1500, 1500)                      # no cost known: balance itself vs floor
+    with pytest.raises(LowCreditsError):
+        check_credit_floor(1499, 1500)
+
+
+def test_worker_keeps_the_20_pct_reserve(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="sonovid_worker")
+    site = FakeSite(credits=1499)                       # Plus default: floor 1500
+    with pytest.raises(LowCreditsError) as e:
+        _worker(tmp_path, FakeApi(), site, credit_floor=None).run()
+    assert "submit" not in site.names() and _job(tmp_path) is None
+    assert "floor 1500 = 20% of 7500" in str(e.value)
+    assert "credit balance 1499 (floor 1500 = 20% of 7500" in caplog.text
+
+
+def test_worker_uses_ui_allowance_and_per_render_cost(tmp_path):
+    # UI says 1000 total -> floor 200; one render costs 50: 260 - 50 = 210 >= 200 -> submits
+    site = FakeSite(credits=260, allowance=1000)
+    assert _worker(tmp_path, FakeApi(), site, credit_floor=None, credits_per_render=50).run() == 0
+    assert "submit" in site.names()
+    # 240 - 50 = 190 < 200 -> skipped although 240 >= 200
+    site2 = FakeSite(credits=240, allowance=1000)
+    with pytest.raises(LowCreditsError):
+        _worker(tmp_path / "b", FakeApi(), site2, credit_floor=None, credits_per_render=50).run()
+    assert "submit" not in site2.names()
+
+
+def test_worker_absolute_floor_does_not_read_allowance(tmp_path):
+    site = FakeSite(credits=150, allowance=1000)
+    assert _worker(tmp_path, FakeApi(), site, credit_floor=100).run() == 0
+    assert "allowance" not in site.names()
+
+
+def test_worker_missing_allowance_exit_2_before_submit(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PLUS_PLAN_CREDIT_ALLOWANCE", None)
+    site = FakeSite(credits=10**6)
+    with pytest.raises(ConfigError):
+        _worker(tmp_path, FakeApi(), site, credit_floor=None).run()
+    assert "submit" not in site.names() and _job(tmp_path) is None
+
+
+def test_worker_in_flight_job_needs_no_allowance(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PLUS_PLAN_CREDIT_ALLOWANCE", None)
+    L.Ledger(tmp_path).update(IDEA1, L.SUBMITTED, attempts=1, prompt="p")
+    assert _worker(tmp_path, FakeApi(), FakeSite(credits=0), credit_floor=None).run() == 0
+
+
+def test_dry_run_checks_the_reserve(tmp_path):
+    with pytest.raises(LowCreditsError):
+        _worker(tmp_path, FakeApi(), FakeSite(credits=10), credit_floor=None).run(dry_run=True)
+
+
+@pytest.mark.parametrize("extra,attr,value", [
+    ({}, "credit_reserve_pct", 20), ({}, "credit_allowance", None), ({}, "credit_floor", None),
+    ({}, "credits_per_render", None),
+    ({"SONOVID_CREDIT_RESERVE_PCT": "12.5"}, "credit_reserve_pct", 12.5),
+    ({"SONOVID_CREDIT_RESERVE_PCT": " 0 "}, "credit_reserve_pct", 0),
+    ({"SONOVID_CREDIT_RESERVE_PCT": "100"}, "credit_reserve_pct", 100),
+    ({"SONOVID_CREDIT_ALLOWANCE": "90000"}, "credit_allowance", 90000),
+    ({"SONOVID_CREDIT_FLOOR": "0"}, "credit_floor", 0),
+    ({"SONOVID_CREDITS_PER_RENDER": "120"}, "credits_per_render", 120),
+])
+def test_config_credit_env(extra, attr, value):
+    assert getattr(config.load(extra), attr) == value
+
+
+@pytest.mark.parametrize("extra", [
+    {"SONOVID_CREDIT_RESERVE_PCT": "-1"}, {"SONOVID_CREDIT_RESERVE_PCT": "100.5"},
+    {"SONOVID_CREDIT_RESERVE_PCT": "twenty"}, {"SONOVID_CREDIT_RESERVE_PCT": "nan"},
+    {"SONOVID_CREDIT_RESERVE_PCT": "inf"}, {"SONOVID_CREDIT_ALLOWANCE": "0"},
+    {"SONOVID_CREDIT_ALLOWANCE": "7.5k"}, {"SONOVID_CREDIT_ALLOWANCE": "7500.5"},
+    {"SONOVID_CREDITS_PER_RENDER": "0"}, {"SONOVID_CREDIT_FLOOR": "-5"},
+])
+def test_config_credit_env_invalid(extra):
+    with pytest.raises(ConfigError):
+        config.load(extra)
+
+
 # --- challenge detection -------------------------------------------------------------
 NORMAL = """<html><head><title>Sonovid AI</title><script>var t={"captchaHint":"verify you are human"}</script></head>
 <body><a href="/dashboard">Dashboard</a><a href="/cdn-cgi/l/email-protection#abc">email</a>
@@ -768,6 +906,9 @@ def test_cli_run_ok(env, fast):
     (None, {"SONOVID_CREDIT_FLOOR": "lots"}, ["run"]),
     (None, {}, ["run", "--max-jobs", "5"]),
     (None, {"SONOVID_LOGIN": "{not json " + PASSWORD}, ["run"]),
+    (None, {"SONOVID_CREDIT_RESERVE_PCT": "120"}, ["run"]),
+    (None, {"SONOVID_CREDIT_ALLOWANCE": "lots"}, ["healthcheck"]),
+    (None, {"SONOVID_CREDITS_PER_RENDER": "-1"}, ["run"]),
 ])
 def test_cli_config_errors_exit_2(env, drop, extra, argv):
     env = {k: v for k, v in env.items() if k != drop}
@@ -816,6 +957,38 @@ def test_cli_healthcheck(env):
     assert code == 0 and ("session", False) in site.calls and "submit" not in site.names()
     assert _run(["healthcheck"], env, site=FakeSite(missing=["PROMPT_INPUT"]))[0] == 6
     assert _run(["healthcheck"], env, site=FakeSite(credits=3))[0] == 5
+
+
+@pytest.mark.parametrize("argv", [["run"], ["healthcheck"]])
+def test_cli_expired_sso_session_exit_3_names_the_interactive_login(env, fast, tmp_path, argv):
+    # No SONOVID_LOGIN (SSO): the driver raises this when the saved session is gone or expired.
+    site = FakeSite(session_error=AuthError(session_expired_message(tmp_path)))
+    rc, out = _run(argv, env, site=site)
+    errors = [line for line in out.splitlines() if "ERROR" in line]
+    assert rc == 3 and len(errors) == 1, out
+    assert "python -m scripts.sonovid_worker login --interactive" in errors[0]
+    assert str(tmp_path) in errors[0] and "SONOVID_STATE_DIR" in errors[0] and "[exit 3 auth]" in errors[0]
+    assert env["SONOVID_STATE_KEY"] not in out
+
+
+def test_cli_healthcheck_logs_state_dir_and_reserve(env, tmp_path):
+    code, out = _run(["healthcheck"], env, site=FakeSite(credits=1600))
+    assert code == 0, out
+    assert f"state dir {tmp_path}" in out and env["SONOVID_STATE_KEY"] not in out
+    assert "credit balance 1600 (floor 1500 = 20% of 7500" in out
+    assert _run(["healthcheck"], env, site=FakeSite(credits=1499))[0] == 5
+    # UI total wins; an explicit absolute floor wins over everything
+    assert "floor 200 = 20% of 1000" in _run(["healthcheck"], env, site=FakeSite(credits=300, allowance=1000))[1]
+    code, out = _run(["healthcheck"], {**env, "SONOVID_CREDIT_FLOOR": "10"}, site=FakeSite(credits=11))
+    assert code == 0 and "floor 10 = SONOVID_CREDIT_FLOOR" in out
+
+
+def test_cli_healthcheck_unknown_allowance_exit_2(env, monkeypatch):
+    monkeypatch.setattr(config, "PLUS_PLAN_CREDIT_ALLOWANCE", None)
+    code, out = _run(["healthcheck"], env, site=FakeSite())
+    assert code == 2 and out.count("ERROR") == 1 and "SONOVID_CREDIT_ALLOWANCE" in out
+    code, out = _run(["healthcheck"], {**env, "SONOVID_CREDIT_ALLOWANCE": "1000"}, site=FakeSite(credits=200))
+    assert code == 0 and "floor 200 = 20% of 1000, allowance from SONOVID_CREDIT_ALLOWANCE" in out
 
 
 @pytest.mark.parametrize("argv", [["run"], ["healthcheck"]])
