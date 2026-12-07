@@ -130,7 +130,7 @@ export const PUBLIC_MODULES: PublicModule[] = [
   { id: "textshare", label: "Text Share", path: "/textshare", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Note, description: "Share text snippets with an expiring link." },
   { id: "converters", label: "Converters", path: "/converters", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: ArrowsLeftRight, description: "Convert units, temperatures, and more." },
   { id: "lipsync", label: "Lipsync Studio", path: "/lipsync", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: VideoCamera, description: "Generate AI talking-head clips from a photo or video plus audio." },
-  { id: "wevideo", label: "WeVideo Studio", path: "/wevideo", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: FilmSlate, description: "Assemble clips, render MP4s and open the WeVideo editor." },
+  { id: "wevideo", label: "WeVideo Studio", path: "/wevideo", section: "tools", minRole: "user", group: "tools", icon: FilmSlate, description: "Assemble clips, render MP4s and open the WeVideo editor." },
   { id: "feeds", label: "Feeds", path: "/feeds", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Rss, description: "Personal RSS reader and daily summary archive." },
   { id: "highlights", label: "Highlights", path: "/recommended/highlights", section: "recommended", minRole: "guest", group: "discover", icon: Sparkle, description: "Hand-picked properties worth a look." },
   { id: "highest-rated", label: "Highest Rated", path: "/recommended/highest-rated", section: "recommended", minRole: "guest", group: "discover", icon: Star, description: "The top of the index, by rating." },

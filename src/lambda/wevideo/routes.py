@@ -2,9 +2,12 @@
 API Gateway HTTP API (payload 2.0) dispatch for the WeVideo module.
 Lambda entrypoint: wevideo.routes.handler (infra/wevideo.tf).
 
-Any signed-in user may use the module. Every record is stored in the
-caller's own DynamoDB partition (USER#<sub>, see storage.py), so another
-user's project/media/render id simply 404s.
+Every route except GET /wevideo/status requires membership in one of the
+Cognito groups user/manager/admin (read from the JWT `cognito:groups` claim;
+a signed-in account with none of them -- the frontend's "guest" role -- gets
+403). Every record is stored in the caller's own DynamoDB partition
+(USER#<sub>, see storage.py), so another user's project/media/render id
+simply 404s.
 
 NOTE: every literal `method == ... and path == ...` dispatch below must have a
 matching aws_apigatewayv2_route in infra/wevideo.tf (tests/test_route_coverage.py).
@@ -37,6 +40,29 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 NOT_CONFIGURED = {"error": "WeVideo is not configured"}
+MEMBER_GROUPS = {"user", "manager", "admin"}
+
+# Per-user upload caps, enforced when an upload URL is issued. Pending
+# (not yet completed) uploads count at their declared size.
+MAX_MEDIA_ITEMS_PER_USER = 200
+MAX_MEDIA_BYTES_PER_USER = 20 * 1024 ** 3  # 20 GiB
+# Matches the S3 lifecycle rule in infra/wevideo.tf that expires objects still
+# tagged wevideo-state=pending after 2 days; such records no longer have bytes.
+STALE_PENDING_AFTER = timedelta(days=2)
+
+
+def _pruneStalePending(sub, items):
+    """Drop (and delete) pending media records whose upload was abandoned long
+    enough ago that S3 has expired the object, so they stop counting against
+    the caller's quota."""
+    cutoff = (datetime.now(timezone.utc) - STALE_PENDING_AFTER).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    kept = []
+    for m in items:
+        if m.get("status") == "pending" and (m.get("createdAt") or "") < cutoff:
+            storage.deleteMedia(sub, m["mediaId"])
+            continue
+        kept.append(m)
+    return kept
 
 MAX_TITLE_LEN = 200
 MAX_CLIPS = 200
@@ -87,6 +113,10 @@ def _parseGroups(rawGroups):
         return []
     parts = stripped.split(",") if "," in stripped else stripped.split()
     return [p.strip().strip("\"'") for p in parts if p.strip().strip("\"'")]
+
+
+def _isMember(claims):
+    return bool(MEMBER_GROUPS.intersection(_parseGroups((claims or {}).get("cognito:groups"))))
 
 
 def _jsonBody(event):
@@ -172,6 +202,13 @@ def createUploadUrl(event, claims):
         return _bad(f"File too large (max {media.MAX_UPLOAD_BYTES // (1024 ** 3)} GiB)")
 
     sub = claims["sub"]
+    existing = _pruneStalePending(sub, storage.listMedia(sub))
+    if len(existing) >= MAX_MEDIA_ITEMS_PER_USER:
+        return _bad(f"Media library is full ({MAX_MEDIA_ITEMS_PER_USER} items); delete something first", 409)
+    usedBytes = sum(int(m.get("size") or 0) for m in existing)
+    if usedBytes + size > MAX_MEDIA_BYTES_PER_USER:
+        return _bad(f"Storage quota exceeded ({MAX_MEDIA_BYTES_PER_USER // 1024 ** 3} GiB per user); delete something first", 409)
+
     mediaId = uuid.uuid4().hex
     key = media.uploadKey(sub, mediaId, filename)
     item = {
@@ -182,7 +219,8 @@ def createUploadUrl(event, claims):
     storage.createMedia(sub, item)
     url = media.presignPut(key, ct)
     return jsonResponse({"mediaId": mediaId, "uploadUrl": url, "method": "PUT",
-                         "headers": {"Content-Type": ct}, "expiresIn": media.UPLOAD_URL_EXPIRES_IN}, 201)
+                         "headers": {"Content-Type": ct, media.TAGGING_HEADER: media.PENDING_TAGGING},
+                         "expiresIn": media.UPLOAD_URL_EXPIRES_IN}, 201)
 
 
 def completeUpload(event, claims, mediaId):
@@ -195,15 +233,20 @@ def completeUpload(event, claims, mediaId):
     head = media.headObject(m["s3Key"])
     if head is None:
         return _bad("Upload not found -- PUT the file to uploadUrl first", 409)
-    if head["size"] > media.MAX_UPLOAD_BYTES or head["size"] <= 0:
+    declared = int(m.get("size") or 0)
+    if head["size"] <= 0 or head["size"] > declared or head["size"] > media.MAX_UPLOAD_BYTES:
+        # Presigned PUTs can't enforce a size, so this is where an upload
+        # larger than what was declared (and counted against the quota) dies.
         media.deleteObject(m["s3Key"])
         storage.deleteMedia(sub, mediaId)
-        return _bad("Uploaded file is empty or too large")
+        return _bad("Uploaded file is empty or larger than the declared size")
     if head["contentType"] != m["contentType"]:
         # The presigned PUT pins Content-Type, so a mismatch means tampering.
         media.deleteObject(m["s3Key"])
         storage.deleteMedia(sub, mediaId)
         return _bad("Uploaded content type does not match the declared type")
+    # Drop the pending tag so the 2-day lifecycle expiry no longer applies.
+    media.markComplete(m["s3Key"])
     m = {**m, "status": "ready", "size": head["size"], "completedAt": storage.nowIso()}
     storage.putMedia(sub, m)
     return jsonResponse(_publicMedia(m))
@@ -567,6 +610,17 @@ def _isFederated(claims):
     return bool(claims.get("identities"))
 
 
+def _emailVerified(claims):
+    return str(claims.get("email_verified")).lower() == "true"
+
+
+DUPLICATE_ACCOUNT = {"error": "A WeVideo account with this email already exists; contact an admin"}
+
+
+class _AdoptionRefused(Exception):
+    pass
+
+
 def createEmbedSession(event, claims):
     sub = claims["sub"]
     email = (claims.get("email") or "").strip()
@@ -592,13 +646,21 @@ def createEmbedSession(event, claims):
             except wclient.WeVideoError as e:
                 if e.status != 400:
                     raise
-                # 400 covers "duplicate email" -- adopt the existing WeVideo
-                # user with exactly this (verified) email if there is one.
-                wevUserId = cli.findUserIdByEmail(email)
-                if not wevUserId:
+                # 400 covers "duplicate email". Adopting the existing WeVideo
+                # user hands this caller an SSO session into that account, so
+                # only do it for a NATIVE Cognito user whose email Cognito has
+                # verified. A federated (Google) identity is never trusted to
+                # take over a pre-existing WeVideo account.
+                existingId = cli.findUserIdByEmail(email)
+                if not existingId:
                     raise
+                if _isFederated(claims) or not _emailVerified(claims):
+                    raise _AdoptionRefused()
+                wevUserId = existingId
             wevUserId = storage.putWeVideoUserIdIfAbsent(sub, wevUserId, email)
         token = cli.createLoginToken(wevUserId)
+    except _AdoptionRefused:
+        return jsonResponse(DUPLICATE_ACCOUNT, 409)
     except wclient.WeVideoError as e:
         return _wevideoError(e)
 
@@ -618,6 +680,10 @@ def route(event):
 
     if method == "GET" and path == "/wevideo/status":
         return getStatus(event, claims)
+
+    if not _isMember(claims):
+        return jsonResponse({"error": "WeVideo Studio requires a member account"}, 403)
+
     if method == "GET" and path == "/wevideo/projects":
         return listProjects(event, claims)
     if method == "POST" and path == "/wevideo/projects":

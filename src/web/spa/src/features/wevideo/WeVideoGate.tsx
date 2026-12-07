@@ -2,9 +2,14 @@ import React, { useEffect } from "react";
 import { Link, Outlet, useNavigate } from "react-router-dom";
 import { LockSimple } from "@phosphor-icons/react";
 import { buttonClasses } from "../../components/buttonClasses";
-import { useAuth } from "../../shell/AuthContext";
+import { hasRole, useAuth } from "../../shell/AuthContext";
 
-/** Auth-only gate for /wevideo: any signed-in user; guests go to /auth (same as LipsyncGate). */
+/**
+ * Gate for /wevideo. Signed-out visitors go to /auth; signed-in accounts
+ * without a member role (no Cognito user/manager/admin group, i.e. frontend
+ * role "guest") see an "ask an admin" notice -- the API returns 403 for them
+ * too (src/lambda/wevideo/routes.py::_isMember).
+ */
 export function WeVideoGate() {
   const { user, isLoading } = useAuth();
   const navigate = useNavigate();
@@ -32,6 +37,18 @@ export function WeVideoGate() {
         <Link to="/auth?returnTo=%2Fwevideo" className={buttonClasses("primary", "md")}>
           Sign in
         </Link>
+      </div>
+    );
+  }
+
+  if (!hasRole(user, "user")) {
+    return (
+      <div className="flex flex-wrap items-center gap-4 rounded-ds-lg border border-[color:var(--color-divider)] bg-surface-2 p-6">
+        <LockSimple size={26} aria-hidden="true" className="text-accent-text" />
+        <div className="min-w-[220px] flex-1">
+          <div className="font-bold text-text-primary">WeVideo Studio requires a member account</div>
+          <div className="text-sm text-text-secondary">Ask an admin for access.</div>
+        </div>
       </div>
     );
   }

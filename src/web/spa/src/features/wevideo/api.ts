@@ -99,7 +99,15 @@ export const wevideoApi = {
   embedSession: () => call<{ loginUrl: string; editorUrl: string }>("/wevideo/embed/session", { method: "POST" }),
 };
 
-/** PUT a file to a presigned S3 URL with progress (fetch has no upload progress). */
+/** Signed into every upload URL; S3 rejects the PUT (403) unless it is sent verbatim. */
+export const PENDING_TAGGING_HEADER = "x-amz-tagging";
+export const PENDING_TAGGING_VALUE = "wevideo-state=pending";
+
+/**
+ * PUT a file to a presigned S3 URL with progress (fetch has no upload progress).
+ * Sends every header the API returned (Content-Type + x-amz-tagging), and always
+ * the pending tag, which lets the bucket expire uploads that never complete.
+ */
 export function putWithProgress(
   url: string,
   file: File,
@@ -109,7 +117,8 @@ export function putWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
-    Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+    const all: Record<string, string> = { [PENDING_TAGGING_HEADER]: PENDING_TAGGING_VALUE, ...headers };
+    Object.entries(all).forEach(([k, v]) => xhr.setRequestHeader(k, v));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     };

@@ -75,6 +75,19 @@
     return JSON.parse(new TextDecoder().decode(bytes));
   }
 
+  // True when the cached ID token came from a federated IdP (has `identities`).
+  function isFederatedSession(user) {
+    try {
+      var key = 'CognitoIdentityServiceProvider.' + clientId + '.' + user.getUsername() + '.idToken';
+      var idToken = user.storage && user.storage.getItem(key);
+      if (!idToken) return false;
+      var claims = decodeJwtPayload(idToken);
+      return !!(claims && claims.identities);
+    } catch (e) {
+      return false;
+    }
+  }
+
   function isGoogleSsoEnabled() {
     return !!(window.GOOGLE_SSO_ENABLED && cognitoDomain());
   }
@@ -215,11 +228,19 @@
 
     signOut: function () {
       var user = getCurrentUser();
+      var federated = user ? isFederatedSession(user) : false;
       if (user) {
         user.signOut();
       }
       currentUser = null;
       currentSession = null;
+      // Hosted-UI (Google) sessions: local tokens are cleared above; also end
+      // the Cognito hosted-UI session so the next "Sign in with Google" can't
+      // silently reuse it. Password sessions never get here.
+      if (federated && isGoogleSsoEnabled()) {
+        window.location.assign(cognitoDomain() + '/logout?client_id=' + encodeURIComponent(clientId) +
+          '&logout_uri=' + encodeURIComponent(window.location.origin + '/auth'));
+      }
     },
 
     getAccessToken: function (callback) {

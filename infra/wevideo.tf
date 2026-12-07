@@ -94,6 +94,25 @@ resource "aws_s3_bucket_lifecycle_configuration" "wevideoMedia" {
       days_after_initiation = 7
     }
   }
+
+  # Uploads are PUT with the tag wevideo-state=pending (signed into the
+  # presigned URL) and re-tagged complete by POST /wevideo/media/{id}/complete.
+  # Anything never completed expires here (src/lambda/wevideo/media.py).
+  rule {
+    id     = "expire-pending-uploads"
+    status = "Enabled"
+
+    filter {
+      tag {
+        key   = "wevideo-state"
+        value = "pending"
+      }
+    }
+
+    expiration {
+      days = 2
+    }
+  }
 }
 
 # ------------------------------------------------------------------------------
@@ -157,7 +176,7 @@ resource "aws_iam_role_policy" "lambdaWevideo" {
       },
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:PutObjectTagging", "s3:GetObjectTagging"]
         Resource = "${aws_s3_bucket.wevideoMedia.arn}/*"
       },
       {

@@ -54,7 +54,14 @@ Everything lives in the caller's own partition, so another user's id is simply n
 | `USER#<sub>` | `MEDIA#<id>` | `s3Key`, `filename`, `contentType`, `kind`, `size`, `status` (`pending` / `ready`) |
 | `USER#<sub>` | `RENDER#<projectId>#<jobId>` | `status`, `outputKey`, `thumbnailKey`, `error`, `copyStartedAt` (copy claim) |
 
-### API (all routes need the Cognito JWT; any signed-in user)
+### API (all routes need the Cognito JWT **and** membership)
+
+Every route except `GET /wevideo/status` needs the caller to be in at least one
+of the Cognito groups `user`, `manager` or `admin` (from the JWT `cognito:groups`
+claim, as a list or a string). A signed-in account with none of them (frontend
+role `guest`) gets **403 `{"error":"WeVideo Studio requires a member account"}`**,
+and the SPA shows an "ask an admin for access" notice. To grant access, an admin
+adds the account to the `user` group (Admin → Membership).
 
 | Route | Notes |
 |---|---|
@@ -62,8 +69,8 @@ Everything lives in the caller's own partition, so another user's id is simply n
 | `GET/POST /wevideo/projects`, `GET/PUT/DELETE /wevideo/projects/{id}` | Clips must reference the caller's own media. |
 | `POST /wevideo/projects/{id}/render` | `{resolution?, fps?}` builds the timeline, then `POST /public/videos`, then stores the job. |
 | `GET /wevideo/projects/{id}/renders/{jobId}` | Polls WeVideo. On `COMPLETED` it streams the MP4 and thumbnail into our bucket once (a conditional "copy claim" stops a second poll from copying again) and returns a presigned download URL. `FAILED`/`NOT_FOUND` are stored. Once a render is terminal, WeVideo is not called again. |
-| `GET /wevideo/media`, `POST /wevideo/media/upload-url`, `POST /wevideo/media/{id}/complete`, `DELETE /wevideo/media/{id}` | Presigned PUT (video/\*, image/\*, audio/\*, but not SVG; 2 GiB max). The `Content-Type` is signed into the URL and checked again on `complete`. |
-| `POST /wevideo/embed/session` | Finds or creates the caller's WeVideo user from the JWT email, then mints a login token. Returns `{loginUrl, editorUrl}`. |
+| `GET /wevideo/media`, `POST /wevideo/media/upload-url`, `POST /wevideo/media/{id}/complete`, `DELETE /wevideo/media/{id}` | Presigned PUT (video/\*, image/\*, audio/\*, but not SVG; 2 GiB per file). Per-user caps (`MAX_MEDIA_ITEMS_PER_USER` = 200 items, `MAX_MEDIA_BYTES_PER_USER` = 20 GiB, with pending uploads counted at their declared size) are checked when the URL is issued and return 409. `Content-Type` and `x-amz-tagging: wevideo-state=pending` are signed into the URL, so the browser must send both. `complete` checks that the object exists, that its type matches, and that its size is no more than the declared size and 2 GiB (otherwise it deletes the object and the record and returns 400), then re-tags the object `wevideo-state=complete`. A bucket lifecycle rule expires objects still tagged `pending` after 2 days. |
+| `POST /wevideo/embed/session` | Finds or creates the caller's WeVideo user from the JWT email, then mints a login token. Returns `{loginUrl, editorUrl}`. If WeVideo already has a user with that email, it is adopted **only** for a native Cognito user whose `email_verified` claim is true. Federated (Google) callers, and native callers without a verified email, get **409 `{"error":"A WeVideo account with this email already exists; contact an admin"}`**. |
 
 Routes that need WeVideo return **503 `{"error":"WeVideo is not configured"}`** while the
 secret is missing. Project and media CRUD work without it. WeVideo failures map to
@@ -129,8 +136,8 @@ existing client.
 There's no post-confirmation trigger. A brand-new password sign-up has no Cognito group
 (frontend role `guest` until an admin adds them to `user`/`manager`/`admin`). A
 first-time Google user is a new Cognito user in exactly the same state, so no extra
-handling was added. WeVideo Studio is `authOnly`, so any signed-in user can use it
-whatever their role.
+handling was added. Either way, the account can't use WeVideo Studio until an admin
+adds it to the `user` group.
 
 ---
 
@@ -153,7 +160,7 @@ specs embedded in the API-reference pages:
 - **What gets HMAC-signed.** The docs call it "FullRequestPath", but every official code sample (Java/Python/PHP/C#) signs the **full absolute URL**. We sign the exact URL we request, query string included. If WeVideo turns out to sign only the path, change `client.authHeaders` / `WeVideoClient.request`.
 - **Login-token endpoint auth.** It's assumed to accept the same partner auth as `/public/*`. The path is the module constant `LOGIN_TOKEN_CREATE_PATH`, and the client also accepts `loginToken` / `data.token` in the response.
 - `GET /public/users` pagination params are sent as `page`/`size` (Spring `Pageable`), and an email match is found through the free-text `query`.
-- **Adopting existing WeVideo accounts.** On a 400 from user creation we search by the (verified) email and adopt that WeVideo user. Anyone who can sign in to our app with that email gets WeVideo SSO into that account.
+- **Adopting existing WeVideo accounts.** On a 400 from user creation we search by email. A match is adopted only for native Cognito users with `email_verified = true`, and is refused with 409 otherwise (Google included). An admin can link such accounts by hand by writing the `WEVIDEO_USER` item.
 - **Hosts for signed render URLs.** These are assumed to be `*.amazonaws.com`, `*.cloudfront.net` or `*.wevideo.com`. Other hosts are refused (`media.ALLOWED_RENDER_HOST_SUFFIXES`).
 - `POST /public/videos` is retried once on a 5xx (but not on a timeout). If WeVideo already queued the first attempt, the render can be duplicated.
 
@@ -164,10 +171,14 @@ specs embedded in the API-reference pages:
 - **No account linking.** Signing in with Google using the same email as an existing
   password account creates a **separate** Cognito user (`Google_<sub>`) with its own
   data and groups. Linking (`AdminLinkProviderForUser` in a pre-sign-up trigger) is
-  deliberately out of scope.
+  deliberately out of scope. That separate Google user also can't take over a
+  WeVideo account created by the password user (see the 409 rule above).
 - Federated users can't change their password or use "forgot password" (Google owns
-  the credential). Signing out clears the local session but doesn't sign the user out
-  of Google.
+  the credential). Signing out of a federated session (ID token has `identities`)
+  clears the local tokens, then redirects to
+  `${COGNITO_DOMAIN}/logout?client_id=…&logout_uri=<origin>/auth` to end the
+  hosted-UI session. That doesn't sign the user out of Google itself. Password
+  sign-out is unchanged.
 - Hosted-UI tokens don't carry the `aws.cognito.signin.user.admin` scope, so
   `GetUser` fails for Google users. `auth.getCurrentUserEmail` falls back to the ID
   token's email.
@@ -177,6 +188,15 @@ specs embedded in the API-reference pages:
   cookie in a third-party context. Safari, Firefox's strict mode and Chrome with
   third-party cookies blocked will show WeVideo's login inside the frame. The page
   always offers "Open WeVideo in new tab", which mints a fresh single-use token.
+- **Render copy and redirects.** The MP4/thumbnail fetch is https-only, and the host
+  allow-list applies to the first URL **and every redirect hop**
+  (`netguard.safe_open(allow_url=...)`). Every hop must also resolve to a public IP.
+- **Deleting a project during a render copy.** If a project is deleted while a render
+  poll is still copying the MP4 into S3, the copy finishes afterwards and writes the
+  render object (`renders/<sub>/<projectId>/<jobId>.mp4`) and its `RENDER#` record
+  after the delete has run. Both are orphaned: unreachable from the UI and never
+  cleaned up automatically. This is rare (the copy window is short) and harmless
+  except for storage, but cleanup has to be manual for now.
 - **Copy timing.** The render copy runs inside the status poll. API Gateway times out
   after 30s, but the Lambda (300s) finishes the copy. A large MP4 may take a poll or
   two to show as completed.
@@ -185,7 +205,10 @@ specs embedded in the API-reference pages:
   `connect-src https://*.amazoncognito.com https://www.wevideo.com` and
   `frame-src https://www.wevideo.com`.
 - Media uploads aren't content-sniffed. The declared `Content-Type` is signed into the
-  presigned PUT and re-checked by `complete`, but the bytes aren't inspected. Uploads
-  that are started but never completed stay as `pending` records until deleted.
+  presigned PUT and re-checked by `complete`, but the bytes aren't inspected. For
+  uploads that are started but never completed, the S3 object expires after 2 days
+  (the pending-tag lifecycle rule). The `pending` DynamoDB record is pruned the next
+  time that user requests an upload URL once it is older than 2 days, so it stops
+  counting against the quota.
 - The Capacitor mobile build can't do the Google redirect (its origin isn't an
   allowed callback URL).

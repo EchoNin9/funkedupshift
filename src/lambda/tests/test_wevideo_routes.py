@@ -79,7 +79,7 @@ def table():
 @pytest.fixture
 def s3():
     """Stub out every S3 touch point in media.py."""
-    state = {"objects": {}, "copies": []}
+    state = {"objects": {}, "copies": [], "tagged": []}
 
     def presignPut(key, ct, expiresIn=0):
         return f"https://bucket.s3.amazonaws.com/{key}?put&ct={ct}"
@@ -102,7 +102,8 @@ def s3():
             patch.object(media, "presignGet", side_effect=presignGet), \
             patch.object(media, "headObject", side_effect=head), \
             patch.object(media, "deleteObject", side_effect=delete), \
-            patch.object(media, "copyUrlToS3", side_effect=copy_):
+            patch.object(media, "copyUrlToS3", side_effect=copy_), \
+            patch.object(media, "markComplete", side_effect=lambda key: state["tagged"].append(key)):
         yield state
 
 
@@ -115,7 +116,7 @@ def creds():
 def _event(method, path, body=None, sub="user-1", email="a@example.com", claims=None, withClaims=True,
            pathParameters=None):
     if claims is None:
-        claims = {"sub": sub, "email": email, "cognito:groups": "[user]"}
+        claims = {"sub": sub, "email": email, "email_verified": "true", "cognito:groups": "[user]"}
         if email is None:
             claims.pop("email")
     return {
@@ -186,9 +187,28 @@ def test_parse_groups_shapes(raw, expected):
     assert routes._parseGroups(raw) == expected
 
 
-def test_any_authenticated_user_allowed_regardless_of_groups(table):
-    code, _ = _call("GET", "/wevideo/projects", claims={"sub": "u9"})
+MEMBER_ONLY_ROUTES = [r for r in ALL_ROUTES if r != ("GET", "/wevideo/status")]
+
+
+@pytest.mark.parametrize("method,path", MEMBER_ONLY_ROUTES)
+@pytest.mark.parametrize("groups", [None, "", "[]", ["Squash"], '["Content"]'])
+def test_non_members_get_403(table, method, path, groups):
+    claims = {"sub": "u9", "email": "g@x.com"}
+    if groups is not None:
+        claims["cognito:groups"] = groups
+    code, body = _call(method, path, claims=claims)
+    assert (code, body) == (403, {"error": "WeVideo Studio requires a member account"})
+
+
+@pytest.mark.parametrize("groups", [["user"], "[manager]", '["admin"]', "[Squash admin]"])
+def test_member_groups_allowed_list_or_string(table, groups):
+    code, _ = _call("GET", "/wevideo/projects", claims={"sub": "u9", "cognito:groups": groups})
     assert code == 200
+
+
+def test_status_open_to_non_members(table):
+    with patch.object(secrets, "getCredentials", return_value=("s", None)):
+        assert _call("GET", "/wevideo/status", claims={"sub": "u9"})[0] == 200
 
 
 # --- status ---------------------------------------------------------------------------
@@ -256,7 +276,7 @@ def test_upload_url_key_is_scoped_and_sanitized(table, s3):
     item = storage.getMedia("user-1", body["mediaId"])
     assert item["s3Key"] == f"media/user-1/{body['mediaId']}/passwd_.mp4"
     assert item["contentType"] == "video/mp4" and item["status"] == "pending"
-    assert body["headers"] == {"Content-Type": "video/mp4"}
+    assert body["headers"] == {"Content-Type": "video/mp4", "x-amz-tagging": "wevideo-state=pending"}
 
 
 def test_complete_requires_object_and_matching_type(table, s3):
@@ -501,7 +521,8 @@ def test_embed_creates_user_once_then_reuses_mapping(table, creds):
     fake = MagicMock()
     fake.createUser.return_value = "12345"
     fake.createLoginToken.side_effect = ["tok/1", "tok2"]
-    claims = {"sub": "u1", "email": "jane.doe@example.com", "given_name": "Jane", "family_name": "Doe"}
+    claims = {"sub": "u1", "email": "jane.doe@example.com", "given_name": "Jane", "family_name": "Doe",
+              "cognito:groups": ["user"]}
     with patch.object(wc, "WeVideoClient", return_value=fake):
         code, body = _call("POST", "/wevideo/embed/session", claims=claims)
         assert code == 200, body
@@ -519,7 +540,7 @@ def test_embed_names_fall_back_to_email(table, creds):
     fake.createUser.return_value = "1"
     fake.createLoginToken.return_value = "t"
     with patch.object(wc, "WeVideoClient", return_value=fake):
-        _call("POST", "/wevideo/embed/session", claims={"sub": "u1", "email": "j.smith@x.io"})
+        _call("POST", "/wevideo/embed/session", claims={"sub": "u1", "email": "j.smith@x.io", "cognito:groups": ["user"]})
     fake.createUser.assert_called_once_with("j.smith@x.io", "j smith", "User", externalUserId="u1")
 
 
@@ -531,6 +552,41 @@ def test_embed_duplicate_email_adopts_existing_user(table, creds):
     with patch.object(wc, "WeVideoClient", return_value=fake):
         code, _ = _call("POST", "/wevideo/embed/session")
     assert code == 200 and storage.getWeVideoUserId("user-1") == "777"
+
+
+def _dupFake():
+    fake = MagicMock()
+    fake.createUser.side_effect = wc.WeVideoError(400, "duplicate email")
+    fake.findUserIdByEmail.return_value = "777"
+    fake.createLoginToken.return_value = "t"
+    return fake
+
+
+def test_embed_federated_duplicate_email_never_adopts(table, creds):
+    fake = _dupFake()
+    claims = {"sub": "g1", "email": "victim@example.com", "email_verified": "true",
+              "identities": '[{"providerName":"Google","userId":"1"}]', "cognito:groups": ["user"]}
+    with patch.object(wc, "WeVideoClient", return_value=fake):
+        code, body = _call("POST", "/wevideo/embed/session", claims=claims)
+    assert (code, body) == (409, {"error": "A WeVideo account with this email already exists; contact an admin"})
+    fake.createLoginToken.assert_not_called()
+    assert storage.getWeVideoUserId("g1") is None
+
+
+@pytest.mark.parametrize("verified", [None, "false", False])
+def test_embed_native_unverified_duplicate_email_409(table, creds, verified):
+    fake = _dupFake()
+    claims = {"sub": "n1", "email": "a@example.com", "cognito:groups": ["user"]}
+    if verified is not None:
+        claims["email_verified"] = verified
+    with patch.object(wc, "WeVideoClient", return_value=fake):
+        code, _ = _call("POST", "/wevideo/embed/session", claims=claims)
+    if verified in ("false", False):
+        assert code == 403  # rejected before WeVideo is even called
+    else:
+        assert code == 409
+    fake.createLoginToken.assert_not_called()
+    assert storage.getWeVideoUserId("n1") is None
 
 
 def test_embed_race_uses_mapping_stored_first(table, creds):
@@ -556,7 +612,7 @@ def test_embed_missing_email_400(table, creds):
 
 def test_embed_unverified_native_email_403(table, creds):
     code, _ = _call("POST", "/wevideo/embed/session",
-                    claims={"sub": "u", "email": "a@b.c", "email_verified": "false"})
+                    claims={"sub": "u", "email": "a@b.c", "email_verified": "false", "cognito:groups": ["user"]})
     assert code == 403
 
 
@@ -649,3 +705,105 @@ def test_raw_xml_lowercase_doctype_rejected():
     with pytest.raises(timeline.TimelineError):
         timeline.validateRawTimelineXml('<?xml version="1.0"?><!doctype timeline><timeline/>')
     assert timeline.validateRawTimelineXml('<?xml version="1.0"?>\n<timeline version="1"/>').startswith("<?xml")
+
+
+# --- upload caps / size / tagging ------------------------------------------------
+
+
+def test_upload_item_cap(table, s3, monkeypatch):
+    monkeypatch.setattr(routes, "MAX_MEDIA_ITEMS_PER_USER", 2)
+    for _ in range(2):
+        assert _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 1})[0] == 201
+    code, body = _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 1})
+    assert code == 409 and "full" in body["error"]
+    # Another user is unaffected.
+    assert _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 1},
+                 sub="user-2")[0] == 201
+
+
+def test_upload_byte_cap_counts_pending_declared_size(table, s3, monkeypatch):
+    monkeypatch.setattr(routes, "MAX_MEDIA_BYTES_PER_USER", 1000)
+    assert _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 600})[0] == 201
+    code, body = _call("POST", "/wevideo/media/upload-url", {"filename": "b.mp4", "contentType": "video/mp4", "size": 401})
+    assert code == 409 and "quota" in body["error"]
+    assert _call("POST", "/wevideo/media/upload-url", {"filename": "b.mp4", "contentType": "video/mp4", "size": 400})[0] == 201
+
+
+def test_stale_pending_upload_is_pruned_and_frees_quota(table, s3, monkeypatch):
+    monkeypatch.setattr(routes, "MAX_MEDIA_ITEMS_PER_USER", 1)
+    _, body = _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 1})
+    stale = routes.storage.getMedia("user-1", body["mediaId"])
+    stale["createdAt"] = "2000-01-01T00:00:00.000Z"
+    routes.storage.putMedia("user-1", stale)
+    assert _call("POST", "/wevideo/media/upload-url", {"filename": "b.mp4", "contentType": "video/mp4", "size": 1})[0] == 201
+    assert routes.storage.getMedia("user-1", body["mediaId"]) is None
+
+
+def test_default_caps():
+    assert routes.MAX_MEDIA_ITEMS_PER_USER == 200
+    assert routes.MAX_MEDIA_BYTES_PER_USER == 20 * 1024 ** 3
+
+
+def test_complete_rejects_object_larger_than_declared(table, s3):
+    _, body = _call("POST", "/wevideo/media/upload-url", {"filename": "a.mp4", "contentType": "video/mp4", "size": 100})
+    mid = body["mediaId"]
+    key = f"media/user-1/{mid}/a.mp4"
+    s3["objects"][key] = {"size": 101, "contentType": "video/mp4"}
+    code, resp = _call("POST", f"/wevideo/media/{mid}/complete")
+    assert code == 400 and "declared size" in resp["error"]
+    assert key not in s3["objects"] and storage.getMedia("user-1", mid) is None
+    assert s3["tagged"] == []
+
+
+def test_complete_retags_object(table, s3):
+    mid = _readyMedia(s3)
+    assert s3["tagged"] == [f"media/user-1/{mid}/clip.mp4"]
+
+
+def test_presign_put_signs_pending_tag():
+    s3c = MagicMock()
+    with patch.object(media, "_client", return_value=s3c):
+        media.presignPut("k", "video/mp4")
+        media.markComplete("k")
+    params = s3c.generate_presigned_url.call_args.kwargs["Params"]
+    assert params["Tagging"] == "wevideo-state=pending" and params["ContentType"] == "video/mp4"
+    assert s3c.put_object_tagging.call_args.kwargs["Tagging"] == {"TagSet": [{"Key": "wevideo-state", "Value": "complete"}]}
+
+
+def test_infra_expires_pending_uploads_and_grants_tagging():
+    tf = (Path(__file__).resolve().parents[3] / "infra" / "wevideo.tf").read_text()
+    assert re.search(r'key\s*=\s*"wevideo-state"\s*\n\s*value\s*=\s*"pending"', tf)
+    assert "s3:PutObjectTagging" in tf
+
+
+# --- redirect allow-list ---------------------------------------------------------
+
+
+def test_safe_open_applies_allow_url_to_redirect_hops():
+    import urllib.request
+    from common import netguard
+
+    h = netguard._GuardedRedirect(lambda u: u.startswith("https://") and media.isAllowedRenderUrl(u))
+    req = urllib.request.Request("https://x.s3.amazonaws.com/o.mp4")
+    for bad in ["https://evil.example.com/x", "http://y.s3.amazonaws.com/o.mp4", "https://169.254.169.254/latest"]:
+        with pytest.raises(ValueError):
+            h.redirect_request(req, None, 302, "Found", {}, bad)
+    ok = h.redirect_request(req, None, 302, "Found", {}, "https://y.s3.amazonaws.com/o.mp4")
+    assert ok.full_url == "https://y.s3.amazonaws.com/o.mp4"
+    # Default (safe_fetch) behaviour unchanged: no extra policy.
+    assert netguard._GuardedRedirect().redirect_request(req, None, 302, "Found", {}, "https://anything.example/x")
+
+
+def test_safe_open_rejects_disallowed_first_url_before_connecting():
+    from common import netguard
+    with patch.object(netguard, "_opener") as op:
+        with pytest.raises(ValueError):
+            netguard.safe_open("https://evil.example.com/x", timeout=1, allow_url=media.isAllowedRenderUrl)
+    op.assert_not_called()
+
+
+def test_render_copy_passes_allow_list_to_safe_open():
+    from common import netguard
+    with patch.object(netguard, "safe_open") as so:
+        media._openRemote("https://x.s3.amazonaws.com/o.mp4")
+    assert so.call_args.kwargs["allow_url"] is media.isAllowedRenderUrl

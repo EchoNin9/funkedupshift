@@ -62,31 +62,52 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = 5
 
+    def __init__(self, allow_url=None):
+        super().__init__()
+        # Optional extra policy applied to every redirect target (absolute URL).
+        self.allow_url = allow_url
+
     def http_error_302(self, req, fp, code, msg, headers):
         # urllib itself only rejects schemes other than http/https/ftp; refuse everything but http(s) here.
         if urllib.parse.urlparse(headers.get("location") or headers.get("uri") or "").scheme not in ("http", "https", ""):
             raise ValueError("Only http and https URLs are allowed")
         return super().http_error_302(req, fp, code, msg, headers)
 
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # newurl is already resolved against the request URL here.
+        if self.allow_url is not None and not self.allow_url(newurl):
+            raise ValueError("Redirect target not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _opener():
+def _opener(allow_url=None):
     # Minimal opener: no proxy, ftp, file or data handlers, so no other scheme or env proxy is reachable.
     o = urllib.request.OpenerDirector()
-    for h in (_PinnedHTTPHandler(), _PinnedHTTPSHandler(), _GuardedRedirect(),
+    for h in (_PinnedHTTPHandler(), _PinnedHTTPSHandler(), _GuardedRedirect(allow_url),
               urllib.request.HTTPErrorProcessor(), urllib.request.HTTPDefaultErrorHandler()):
         o.add_handler(h)
     return o
 
 
-def safe_open(url, timeout, user_agent=PAGE_UA):
-    """Like safe_fetch, but returns the open response for streaming (caller closes it). https only."""
-    p = urllib.parse.urlparse((url or "").strip())
-    if p.scheme != "https" or not p.hostname:
-        raise ValueError("Only https URLs are allowed")
-    req = urllib.request.Request(url.strip(), headers={"User-Agent": user_agent}, method="GET")
-    return _opener().open(req, timeout=timeout)
+def safe_open(url, timeout, user_agent=PAGE_UA, allow_url=None):
+    """Like safe_fetch, but returns the open response for streaming (caller closes it).
+
+    https only -- on the first URL and on every redirect hop. `allow_url(url) -> bool`, if given,
+    is an extra policy (e.g. a host allow-list) applied to the first URL and every redirect target.
+    """
+    def _https_and_allowed(u):
+        p = urllib.parse.urlparse((u or "").strip())
+        if p.scheme != "https" or not p.hostname:
+            return False
+        return allow_url is None or bool(allow_url(u))
+
+    url = (url or "").strip()
+    if not _https_and_allowed(url):
+        raise ValueError("URL not allowed (https only)")
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent}, method="GET")
+    return _opener(_https_and_allowed).open(req, timeout=timeout)
 
 
 def safe_fetch(url, max_bytes, timeout, user_agent=PAGE_UA):

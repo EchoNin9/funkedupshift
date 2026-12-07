@@ -20,6 +20,14 @@ DOWNLOAD_URL_EXPIRES_IN = 3600
 RENDER_SRC_EXPIRES_IN = 24 * 3600  # WeVideo fetches sources asynchronously
 FETCH_TIMEOUT_SEC = 60
 
+# Uploads are tagged pending at PUT time (the tag is signed into the presigned
+# URL, so the browser must send it) and re-tagged complete by /complete. A
+# bucket lifecycle rule (infra/wevideo.tf) expires objects still tagged
+# pending after 2 days, so abandoned uploads don't linger.
+TAG_KEY = "wevideo-state"
+TAGGING_HEADER = "x-amz-tagging"
+PENDING_TAGGING = f"{TAG_KEY}=pending"
+
 ALLOWED_TYPE_PREFIXES = ("video/", "image/", "audio/")
 # Scriptable/odd types that start with an allowed prefix but are not real
 # timeline media (SVG can carry script when opened via the presigned URL).
@@ -92,8 +100,16 @@ def presignPut(key, contentType, expiresIn=UPLOAD_URL_EXPIRES_IN):
     # the type it declared -- the stored object can't silently become e.g. text/html.
     return _client().generate_presigned_url(
         "put_object",
-        Params={"Bucket": WEVIDEO_MEDIA_BUCKET, "Key": key, "ContentType": contentType},
+        Params={"Bucket": WEVIDEO_MEDIA_BUCKET, "Key": key, "ContentType": contentType,
+                "Tagging": PENDING_TAGGING},
         ExpiresIn=expiresIn,
+    )
+
+
+def markComplete(key):
+    _client().put_object_tagging(
+        Bucket=WEVIDEO_MEDIA_BUCKET, Key=key,
+        Tagging={"TagSet": [{"Key": TAG_KEY, "Value": "complete"}]},
     )
 
 
@@ -152,7 +168,8 @@ class _LimitedReader:
 def _openRemote(url):
     """Seam for tests: SSRF-guarded streaming GET."""
     from common.netguard import safe_open
-    return safe_open(url, timeout=FETCH_TIMEOUT_SEC)
+    # allow_url is re-checked on every redirect hop, not just the first URL.
+    return safe_open(url, timeout=FETCH_TIMEOUT_SEC, allow_url=isAllowedRenderUrl)
 
 
 def copyUrlToS3(url, key, contentType, maxBytes=MAX_RENDER_BYTES):
