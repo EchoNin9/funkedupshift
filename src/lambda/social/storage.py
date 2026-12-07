@@ -252,13 +252,27 @@ def rollupParentStatus(postId):
     return derived
 
 
+def _statusNotIn(statuses):
+    """Condition: target status is none of `statuses` (a str or iterable)."""
+    if isinstance(statuses, str):
+        statuses = (statuses,)
+    elif isinstance(statuses, (set, frozenset)):
+        statuses = sorted(statuses)  # deterministic expression
+    cond = None
+    for st in statuses:
+        part = Attr("status").ne(st)
+        cond = part if cond is None else cond & part
+    return cond
+
+
 def updateTargetStatus(postId, platform, accountId, status, expectedNotStatus=None, **fields):
     """Set a target's status (+ any of lastError/permalink/platformPostId).
-    When `expectedNotStatus` is given, the write is conditional on the
-    target's current status NOT equal to it (idempotency guard against a
-    double-publish race between a live schedule and the reconciliation
-    sweep) -- returns False (no exception) if that condition fails, True on
-    success.
+    When `expectedNotStatus` is given (one status, or a tuple/list/set of
+    them), the write is conditional on the target's current status NOT being
+    any of them (idempotency guard against a double-publish race between a
+    live schedule and the reconciliation sweep, and against reviving a
+    target a concurrent cancel already marked cancelled) -- returns False
+    (no exception) if that condition fails, True on success.
     """
     table = _tbl()
     now = _isoNowUtc()
@@ -279,7 +293,7 @@ def updateTargetStatus(postId, platform, accountId, status, expectedNotStatus=No
         "ExpressionAttributeValues": values,
     }
     if expectedNotStatus is not None:
-        kwargs["ConditionExpression"] = Attr("status").ne(expectedNotStatus)
+        kwargs["ConditionExpression"] = _statusNotIn(expectedNotStatus)
 
     try:
         table.update_item(**kwargs)
@@ -310,19 +324,56 @@ def markTargetProcessing(postId, platform, accountId, containerId, checkCount):
     containerCheckCount. Does NOT set statusKey -- the sparse byStatusTime
     GSI is STATUS#pending only, and a processing target must never appear
     there (the maintenance sweep would otherwise republish a post whose
-    media is still mid-processing, duplicating it)."""
+    media is still mid-processing, duplicating it).
+
+    Conditional on the target NOT already being terminal, so a container
+    check that was polling while a cancel (or the expired-container sweep)
+    resolved the target can't flip it back to processing and keep the
+    check loop alive. Returns True if written, False if the target had
+    already reached a terminal status."""
     table = _tbl()
     now = _isoNowUtc()
-    table.update_item(
-        Key=_targetKey(postId, platform, accountId),
-        UpdateExpression=(
-            "SET #s = :s, containerId = :c, containerCheckCount = :cnt, updatedAt = :u"
-        ),
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={
-            ":s": STATUS_PROCESSING, ":c": containerId, ":cnt": checkCount, ":u": now,
-        },
-    )
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression=(
+                "SET #s = :s, containerId = :c, containerCheckCount = :cnt, updatedAt = :u"
+            ),
+            ConditionExpression=_statusNotIn(TARGET_TERMINAL_STATUSES),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":s": STATUS_PROCESSING, ":c": containerId, ":cnt": checkCount, ":u": now,
+            },
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def claimProcessingTarget(postId, platform, accountId):
+    """Atomically move a target processing -> publishing. checkContainer
+    takes this claim immediately before the call that makes an async-
+    container post live, so it serialises against the Content Studio cancel
+    (cancelTargetIfStatusIn only cancels pending/processing targets): either
+    the cancel lands first and this returns False (nothing is published), or
+    the claim lands first and the cancel reports 'too late (publishing)'.
+    Returns True if claimed, False if the target was no longer processing."""
+    table = _tbl()
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET #s = :s, updatedAt = :u",
+            ConditionExpression=Attr("status").eq(STATUS_PROCESSING),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": STATUS_PUBLISHING, ":u": _isoNowUtc()},
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def findStuckProcessingTargets(olderThanMinutes):

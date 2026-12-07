@@ -30,6 +30,13 @@ class PublishRequest:
     # BEFORE the platform publish call completes -- so a crash mid-publish
     # is recoverable. Defaulted so every existing caller/test is unaffected.
     onContainerCreated: object = None
+    # Optional callable() -> bool, set by checkContainer only. A publisher
+    # resuming a pending container calls it immediately BEFORE the call that
+    # makes the post live (carousel-parent assembly / media_publish); False
+    # means the target was cancelled (or otherwise resolved) while the
+    # container was being polled, so the publisher must stop and return
+    # PublishResult(ok=False, aborted=True) without publishing.
+    beforePublish: object = None
 
 
 @dataclass
@@ -49,6 +56,10 @@ class PublishResult:
     containerId: str = ""
     # How long (seconds) to wait before the next checkPending call.
     checkAfterSec: int = 0
+    # True when PublishRequest.beforePublish refused (the target was
+    # cancelled/resolved mid-poll). Nothing was published; the caller must
+    # not write any status or run the failure ladder.
+    aborted: bool = False
 
 
 class Publisher(ABC):

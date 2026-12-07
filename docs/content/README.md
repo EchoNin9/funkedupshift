@@ -229,6 +229,15 @@ social publisher + EventBridge Scheduler path does the rest:
   already-fired/missing one is fine), cancels the target (including one that
   is mid-`processing`, so its container check stops), or answers
   `{ok:false, state: published|publishing}` when it is too late.
+  Cancel and publish are serialised by conditional writes on the target's
+  status: the scheduled publish claims `pending → publishing` (refused if
+  `cancelled`), and a container check claims `processing → publishing`
+  immediately before the go-live call (carousel-parent assembly /
+  `media_publish`). Whichever write lands first wins: a cancel that beats
+  the claim means nothing is published; a claim that beats the cancel makes
+  the cancel answer `publishing`. Later status writes from an in-flight
+  check (re-mark `processing`, the retry ladder's `pending`/`failed`) never
+  overwrite `cancelled`.
 
 `target` is chosen per account:
 

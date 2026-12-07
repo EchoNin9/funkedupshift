@@ -509,3 +509,219 @@ def test_maintenance_expired_container_reports_failure_to_content(lam):
         maintenance._recoverStrandedContainers()
     ev = json.loads(lam.invocations[0]["Payload"])
     assert ev["status"] == "failed" and "Container expired" in ev["error"]
+
+
+# --- cancel vs in-flight publisher/container-check races (Codex P2 on #211) ---------------
+#
+# These run the REAL storage conditional writes against a tiny in-memory
+# table that evaluates boto3 condition objects, so the interleavings below
+# exercise the actual DynamoDB condition logic, not mocks of it.
+
+from boto3.dynamodb.conditions import And, Equals, In, NotEquals  # noqa: E402
+
+
+class _CondTable:
+    """Minimal DynamoDB Table stand-in: query by PK, update_item with SET
+    (REMOVE ignored) and ConditionExpression (Equals/NotEquals/In/And)."""
+
+    def __init__(self, items):
+        self.items = {(i["PK"], i["SK"]): dict(i) for i in items}
+
+    def _ok(self, cond, item):
+        if cond is None:
+            return True
+        if isinstance(cond, And):
+            return all(self._ok(c, item) for c in cond._values)
+        attr, val = cond._values
+        cur = item.get(attr.name)
+        if isinstance(cond, Equals):
+            return cur == val
+        if isinstance(cond, NotEquals):
+            return cur != val
+        if isinstance(cond, In):
+            return cur in val
+        raise AssertionError(f"unsupported condition {cond!r}")
+
+    def query(self, KeyConditionExpression):
+        pk = KeyConditionExpression._values[1]
+        return {"Items": [dict(v) for (p, _), v in self.items.items() if p == pk]}
+
+    def update_item(self, Key, UpdateExpression, ExpressionAttributeValues=None,
+                    ExpressionAttributeNames=None, ConditionExpression=None, **_):
+        item = self.items.setdefault((Key["PK"], Key["SK"]), dict(Key))
+        if not self._ok(ConditionExpression, item):
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        names = ExpressionAttributeNames or {}
+        setPart = UpdateExpression.split(" REMOVE ")[0]
+        assert setPart.startswith("SET ")
+        for assign in setPart[4:].split(","):
+            lhs, rhs = (s.strip() for s in assign.split("="))
+            item[names.get(lhs, lhs)] = ExpressionAttributeValues[rhs]
+        return {}
+
+    def status(self):
+        return self.items[(f"POST#{POST_ID}", f"TARGET#instagram#{CONTENT_KEY}")]["status"]
+
+
+def _raceTable(targetStatus):
+    parent = {
+        "PK": f"POST#{POST_ID}", "SK": "META", "postId": POST_ID, "text": "cap", "mediaKeys": [],
+        "links": [], "scheduledAt": "2026-12-08T19:00:00Z", "scheduleName": "social-post-x",
+        "contentRef": dict(REF), "mediaSource": "content", "status": "pending",
+    }
+    target = {
+        "PK": f"POST#{POST_ID}", "SK": f"TARGET#instagram#{CONTENT_KEY}", "platform": "instagram",
+        "accountId": CONTENT_KEY, "status": targetStatus, "attemptCount": 0, "containerId": "c-1",
+        "overrides": {"igMediaType": "REELS", "isAiGenerated": False, "igUserId": "17841400000000001"},
+    }
+    return _CondTable([parent, target])
+
+
+def _cancelNow():
+    with patch.object(scheduling, "cancelOneShot"):
+        return handler._actionCancelContentPost(_cancelEvent())
+
+
+def test_cancel_during_container_poll_wins_and_nothing_is_published():
+    """Codex P2: checkContainer read 'processing', the user rejects while the
+    container is being polled, then the poll comes back FINISHED. The cancel
+    must stand and media_publish must never be called."""
+    table = _raceTable("processing")
+    cancelResults = []
+
+    def pollThenCancel(*_a, **_k):
+        cancelResults.append(_cancelNow())
+        return "FINISHED", "Finished"
+
+    with patch.object(storage, "_tbl", return_value=table), \
+         patch("social.publishers.instagram._credentials", return_value=("17841400000000001", TOKEN)), \
+         patch.object(InstagramPublisher, "_getContainerStatus", side_effect=pollThenCancel), \
+         patch.object(InstagramPublisher, "_publishAndFetchPermalink") as goLive, \
+         patch.object(scheduling, "createContainerCheck") as recheck, \
+         patch.object(content_bridge, "notifyResult") as notify, \
+         patch.object(alerts, "sendAlert") as alert:
+        out = publisher.checkContainer(POST_ID, "instagram", CONTENT_KEY, 2)
+
+    assert cancelResults == [{"ok": True, "postId": POST_ID, "cancelled": True}]
+    goLive.assert_not_called()
+    recheck.assert_not_called()
+    notify.assert_not_called()
+    alert.assert_not_called()
+    assert out["skipped"] is True and out.get("aborted") is True
+    assert table.status() == "cancelled"
+
+
+def test_claim_before_cancel_makes_cancel_report_too_late():
+    """The other interleaving: the publisher claims first, so the cancel
+    arriving mid-publish must refuse (content keeps the draft scheduled)."""
+    table = _raceTable("processing")
+    cancelResults = []
+
+    def publishWhileCancelArrives(*_a, **_k):
+        cancelResults.append(_cancelNow())
+        return PublishResult(ok=True, permalink="https://instagram.com/p/x", platformPostId="m1")
+
+    with patch.object(storage, "_tbl", return_value=table), \
+         patch("social.publishers.instagram._credentials", return_value=("17841400000000001", TOKEN)), \
+         patch.object(InstagramPublisher, "_getContainerStatus", return_value=("FINISHED", "Finished")), \
+         patch.object(InstagramPublisher, "_publishAndFetchPermalink", side_effect=publishWhileCancelArrives), \
+         patch.object(content_bridge, "notifyResult"):
+        out = publisher.checkContainer(POST_ID, "instagram", CONTENT_KEY, 2)
+
+    assert cancelResults[0]["ok"] is False and cancelResults[0]["state"] == "publishing"
+    assert out["status"] == "published"
+    assert table.status() == "published"
+
+
+def test_cancel_during_in_progress_poll_stops_the_check_loop():
+    """Poll comes back IN_PROGRESS after a cancel: the target must not be
+    flipped back to processing and no further check may be scheduled."""
+    table = _raceTable("processing")
+
+    def pollThenCancel(*_a, **_k):
+        _cancelNow()
+        return "IN_PROGRESS", "In progress"
+
+    with patch.object(storage, "_tbl", return_value=table), \
+         patch("social.publishers.instagram._credentials", return_value=("17841400000000001", TOKEN)), \
+         patch.object(InstagramPublisher, "_getContainerStatus", side_effect=pollThenCancel), \
+         patch.object(scheduling, "createContainerCheck") as recheck:
+        out = publisher.checkContainer(POST_ID, "instagram", CONTENT_KEY, 2)
+
+    recheck.assert_not_called()
+    assert out["skipped"] is True
+    assert table.status() == "cancelled"
+
+
+def test_cancel_during_failed_poll_is_not_revived_by_the_retry_ladder():
+    """Poll fails (e.g. container ERROR) after a cancel: the failure ladder
+    must not flip the target back to pending and reschedule the post."""
+    table = _raceTable("processing")
+
+    def pollThenCancel(*_a, **_k):
+        _cancelNow()
+        return "ERROR", "boom"
+
+    with patch.object(storage, "_tbl", return_value=table), \
+         patch.object(storage, "incrementAttempt", return_value=1), \
+         patch("social.publishers.instagram._credentials", return_value=("17841400000000001", TOKEN)), \
+         patch.object(InstagramPublisher, "_getContainerStatus", side_effect=pollThenCancel), \
+         patch.object(scheduling, "rescheduleOneShot") as resched, \
+         patch.object(content_bridge, "notifyResult") as notify, \
+         patch.object(alerts, "sendAlert") as alert:
+        publisher.checkContainer(POST_ID, "instagram", CONTENT_KEY, 2)
+
+    resched.assert_not_called()
+    notify.assert_not_called()
+    alert.assert_not_called()
+    assert table.status() == "cancelled"
+
+
+def test_final_attempt_failure_does_not_overwrite_cancelled_or_notify():
+    table = _raceTable("cancelled")
+    parent = table.items[(f"POST#{POST_ID}", "META")]
+    with patch.object(storage, "_tbl", return_value=table), \
+         patch.object(storage, "incrementAttempt", return_value=publisher.MAX_ATTEMPTS), \
+         patch.object(content_bridge, "notifyResult") as notify:
+        out = publisher._handleFailure(parent, "instagram", CONTENT_KEY, "boom")
+    notify.assert_not_called()
+    assert out["skipped"] is True and table.status() == "cancelled"
+
+
+def test_scheduled_publish_claim_refuses_a_target_cancelled_after_the_read():
+    """_processTarget read 'pending', then the cancel landed before its
+    claim: the claim must fail and the platform must never be called."""
+    table = _raceTable("pending")
+    parent = table.items[(f"POST#{POST_ID}", "META")]
+    staleTarget = dict(table.items[(f"POST#{POST_ID}", f"TARGET#instagram#{CONTENT_KEY}")])
+    with patch.object(storage, "_tbl", return_value=table):
+        assert _cancelNow()["cancelled"] is True
+    getPub = MagicMock()
+    with patch.object(storage, "_tbl", return_value=table), patch.object(publisher, "getPublisher", getPub):
+        out = publisher._processTarget(parent, staleTarget)
+    getPub.assert_not_called()
+    assert out["skipped"] is True and table.status() == "cancelled"
+
+
+def test_carousel_parent_not_created_when_claim_refused():
+    request = PublishRequest(accountId=CONTENT_KEY, text="cap", beforePublish=lambda: False)
+    parsed = {"kind": "carousel", "childIds": ["a", "b"], "videoChildIds": ["b"]}
+    with patch.object(InstagramPublisher, "_getContainerStatus", return_value=("FINISHED", "Finished")), \
+         patch.object(InstagramPublisher, "_createCarouselParent") as mkParent, \
+         patch.object(InstagramPublisher, "_publishAndFetchPermalink") as goLive:
+        out = InstagramPublisher()._checkPendingCarousel("ig", TOKEN, parsed, "{}", 2, request)
+    mkParent.assert_not_called()
+    goLive.assert_not_called()
+    assert out.ok is False and out.aborted is True
+
+
+def test_mark_target_processing_and_claim_are_conditional():
+    table = _raceTable("cancelled")
+    with patch.object(storage, "_tbl", return_value=table):
+        assert storage.markTargetProcessing(POST_ID, "instagram", CONTENT_KEY, "c-1", checkCount=3) is False
+        assert storage.claimProcessingTarget(POST_ID, "instagram", CONTENT_KEY) is False
+    assert table.status() == "cancelled"
+    table = _raceTable("processing")
+    with patch.object(storage, "_tbl", return_value=table):
+        assert storage.claimProcessingTarget(POST_ID, "instagram", CONTENT_KEY) is True
+    assert table.status() == "publishing"

@@ -262,7 +262,7 @@ class InstagramPublisher(Publisher):
 
         try:
             if parsed["kind"] == "single":
-                return self._checkPendingSingle(igUserId, accessToken, parsed["id"], checkCount)
+                return self._checkPendingSingle(igUserId, accessToken, parsed["id"], checkCount, request)
             return self._checkPendingCarousel(igUserId, accessToken, parsed, containerId, checkCount, request)
         except HTTPError as e:
             return PublishResult(ok=False, error=self._graphErrorMessage(e))
@@ -303,10 +303,21 @@ class InstagramPublisher(Publisher):
 
     # --- polling ----------------------------------------------------------------
 
-    def _checkPendingSingle(self, igUserId, accessToken, containerId, checkCount):
+    @staticmethod
+    def _claimBeforePublish(request):
+        """True when it is safe to make the post live. checkContainer sets
+        request.beforePublish to an atomic processing->publishing claim, so
+        a cancel that landed while the container was being polled wins and
+        nothing is published. No hook (initial publish path) -> proceed."""
+        hook = getattr(request, "beforePublish", None)
+        return hook is None or bool(hook())
+
+    def _checkPendingSingle(self, igUserId, accessToken, containerId, checkCount, request=None):
         statusCode, status = self._getContainerStatus(igUserId, accessToken, containerId)
 
         if statusCode == "FINISHED":
+            if not self._claimBeforePublish(request):
+                return PublishResult(ok=False, aborted=True, error="Target was cancelled before publish.")
             return self._publishAndFetchPermalink(igUserId, accessToken, containerId)
         if statusCode == "IN_PROGRESS":
             return PublishResult(
@@ -363,7 +374,10 @@ class InstagramPublisher(Publisher):
                 )
 
         # Every video child is FINISHED (or already PUBLISHED, degenerate) --
-        # safe to assemble and publish the parent now.
+        # safe to assemble and publish the parent now (claim first, so a
+        # cancel that landed mid-poll stops us before anything is created).
+        if not self._claimBeforePublish(request):
+            return PublishResult(ok=False, aborted=True, error="Target was cancelled before publish.")
         parentId = self._createCarouselParent(
             igUserId, accessToken, childIds, request.text,
             aiGenerated=_overrides(request).get("isAiGenerated") is True,

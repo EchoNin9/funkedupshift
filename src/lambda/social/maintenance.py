@@ -76,7 +76,7 @@ def _recoverStrandedContainers():
         lastError = f"Container expired (exceeded {CONTAINER_VALIDITY_HOURS}h validity window)"
         marked = storage.updateTargetStatus(
             postId, targetPlatform, accountId, storage.STATUS_FAILED,
-            expectedNotStatus=storage.STATUS_PUBLISHED,
+            expectedNotStatus=(storage.STATUS_PUBLISHED, storage.STATUS_CANCELLED),
             lastError=lastError,
         )
         storage.rollupParentStatus(postId)
