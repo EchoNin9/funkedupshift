@@ -12,3 +12,7 @@ src/web/spa/dist/
 __pycache__/
 *.pyc
 *.pyo
+
+# sonovid worker (JIN-16) local state: defaults to ~/.config/funkedupshift/sonovid,
+# never inside the repo; this covers SONOVID_STATE_DIR pointed into the checkout.
+.sonovid-state/

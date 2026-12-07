@@ -276,6 +276,12 @@ Limits: images `image/jpeg|png|webp` ≤ 25 MB; video `video/mp4|quicktime`
 (checked when the upload URL is issued AND atomically on confirm: a confirm
 over the cap is a 400 and the object is deleted); 20 music tracks.
 
+**sonovid worker (JIN-16):** `scripts/sonovid_worker/` drives sonovid.ai in
+a real browser on the owner's machine and attaches clips through the
+endpoints above (token scopes `ideas:read` + `media:write`). Setup,
+schedule, exit codes and the risk note are in
+[`scripts/sonovid_worker/README.md`](../../scripts/sonovid_worker/README.md).
+
 ## Script pack
 
 Strict (unknown fields at any level → 400; every problem listed):
