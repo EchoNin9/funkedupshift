@@ -183,6 +183,7 @@ data "archive_file" "social" {
     "collector/**",
     "tools/**",
     "feeds/**",
+    "content/**",
     "tests/**",
     "requirements-test.txt",
   ]

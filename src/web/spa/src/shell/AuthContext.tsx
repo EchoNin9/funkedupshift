@@ -195,3 +195,10 @@ export function canAccessExpenses(user: AuthUser | null): boolean {
   return (user.customGroups ?? []).includes("Expenses");
 }
 
+
+/** User can access Content Studio: SuperAdmin OR in the Content custom group. Not visible to guests. */
+export function canAccessContent(user: AuthUser | null): boolean {
+  if (!user?.userId) return false;
+  if (user.role === "superadmin") return true;
+  return (user.customGroups ?? []).includes("Content");
+}

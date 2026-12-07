@@ -152,3 +152,13 @@ output "lipsyncSchedulerRoleArn" {
   description = "IAM role ARN EventBridge Scheduler assumes to invoke the lipsync runner Lambda (infra/lipsync.tf)."
   value       = aws_iam_role.lipsyncScheduler.arn
 }
+
+output "contentTableName" {
+  description = "DynamoDB table for the Content Studio module (accounts, ideas, drafts)"
+  value       = aws_dynamodb_table.content.name
+}
+
+output "contentMediaBucketName" {
+  description = "Private S3 bucket for Content Studio media (keys content/{sub}/...)"
+  value       = aws_s3_bucket.contentMedia.bucket
+}

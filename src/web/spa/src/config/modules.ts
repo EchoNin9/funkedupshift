@@ -5,6 +5,7 @@ import {
   canAccessInvesting,
   canCreateMemes,
   canAccessExpenses,
+  canAccessContent,
 } from "../shell/AuthContext";
 import {
   ChartBar,
@@ -51,6 +52,7 @@ import {
   Signpost,
   UploadSimple,
   Rss,
+  InstagramLogo,
 } from "@phosphor-icons/react";
 
 /** True when a module points to an external origin (must open via <a target="_blank"> rather than React Router). */
@@ -63,7 +65,7 @@ export interface PublicModule {
   id: string;
   label: string;
   path: string;
-  section: "discover" | "recommended" | "memes" | "squash" | "financial" | "vehicles" | "tools";
+  section: "discover" | "recommended" | "memes" | "squash" | "financial" | "vehicles" | "content" | "tools";
   minRole: "guest" | "user" | "manager" | "superadmin";
   /** Optional: custom visibility. If absent, uses hasRole(user, minRole). */
   visibility?: (user: AuthUser | null) => boolean;
@@ -106,6 +108,7 @@ export const PUBLIC_MODULES: PublicModule[] = [
   { id: "finances", label: "Finances", path: "/finances", section: "financial", minRole: "user", authOnly: true, group: "modules", icon: Wallet, description: "Accounts, budgets, transactions and insights." },
   { id: "investing", label: "Investing", path: "/investing", section: "financial", minRole: "user", visibility: canAccessInvesting, group: "modules", icon: ChartLineUp, description: "Watchlists and market data." },
   { id: "vehicles-expenses", label: "Vehicles Expenses", path: "/vehicles-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Car, description: "Log and track what your rides cost." },
+  { id: "content-accounts", label: "Content Studio", path: "/content/accounts", section: "content", minRole: "user", visibility: canAccessContent, group: "modules", icon: InstagramLogo, description: "Manage the Instagram accounts you create content for." },
   { id: "general-expenses", label: "General expenses", path: "/general-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Receipt, description: "Everything else that hits the books." },
   { id: "tools", label: "URL Shortener", path: "/shortener", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: LinkSimple, description: "Mint short links for long URLs." },
   { id: "passwordgen", label: "Password Generator", path: "/password", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Key, description: "Generate strong, random passwords in your browser." },
@@ -145,7 +148,7 @@ export const ADMIN_MODULES: AdminModule[] = [
 ];
 
 /** Sections for sidebar grouping, in display order. */
-export const SECTIONS = ["discover", "recommended", "memes", "squash", "financial", "vehicles", "tools", "admin"] as const;
+export const SECTIONS = ["discover", "recommended", "memes", "squash", "financial", "vehicles", "content", "tools", "admin"] as const;
 
 /** Can this user open the module? (authOnly → any signed-in user; else visibility(); else hasRole(minRole).) */
 export function canOpenModule(m: PublicModule, user: AuthUser | null): boolean {
@@ -257,6 +260,13 @@ const MODULE_GROUPS: ModuleGroup[] = [
       { path: "/vehicles-expenses", label: "Vehicle expenses" },
       { path: "/general-expenses", label: "General expenses" },
     ],
+  },
+  {
+    id: "content",
+    label: "Content Studio",
+    icon: InstagramLogo,
+    isVisible: canAccessContent,
+    getLinks: () => [{ path: "/content/accounts", label: "Accounts" }],
   },
   {
     id: "squash",
