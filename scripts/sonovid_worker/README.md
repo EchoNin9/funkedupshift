@@ -253,8 +253,10 @@ element:
 
 - has any **used / usage / spent / consumed** wording anywhere, e.g.
   `6,750 / 7,500 credits used`, `Used 6,750 / 7,500 credits`,
-  `Usage: 6,750 / 7,500 credits` or `6,750 of 7,500 credits consumed`.
-  That is usage, not a balance, so no balance or total is read from it;
+  `Usage: 6,750 / 7,500 credits` or `6,750 of 7,500 credits consumed`,
+  including a usage word glued on (`1,250 creditsSpent`, `totalUsed …`,
+  `1,250 CREDITSUSED`). That is usage, not a balance, so no balance or
+  total is read from it (`unused`, `unspent` and `misusage` don't count);
 - has **lowercase text glued straight after "credit(s)"**, e.g.
   `5,000 credited` or `1 creditor` (another word, not the credits unit).
   The exceptions are `left` and `remaining` (`1,250 creditsleft` reads

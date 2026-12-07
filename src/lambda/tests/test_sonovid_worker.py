@@ -661,6 +661,11 @@ def test_parse_credits_any_used_text_is_unreadable(text):
     # a lowercase letter glued after "credit(s)" is another word, not the credits unit -> unreadable
     "+5,000 credited to your balance", "750 / 7,500 credited", "1 creditor",
     "6,750 / 7,500 creditsusedup", "1,250 creditsleftover", "1,250 creditsx",
+    # a usage word glued straight after "credits" (camelCase or all caps) is still usage -> unreadable
+    "6,750 / 7,500 creditsSpent", "6,750 / 7,500 creditsConsumed", "1,250 creditsUsage", "1,250 creditsSpent",
+    "1,250 creditsUsed", "1,250 CREDITSUSED", "6,750 / 7,500 CREDITSSPENT", "1,250 credits usedup",
+    # ... or glued after any other lowercase word
+    "totalUsed 6,750 / 7,500 credits", "monthlySpent: 6,750 of 7,500 credits",
 ])
 def test_parse_credits_usage_words_and_lowercase_glue_are_unreadable(text):
     assert parse_credits(text) is None
@@ -668,7 +673,10 @@ def test_parse_credits_usage_words_and_lowercase_glue_are_unreadable(text):
 
 
 @pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750),
-                                          ("1,250 credits, unspent", 1250), ("1,250 credits misusage", 1250)])
+                                          ("1,250 credits, unspent", 1250), ("1,250 credits misusage", 1250),
+                                          ("unused 1,250 credits", 1250), ("1,250 creditsTop up", 1250),
+                                          ("1,250 creditsUpgrade", 1250), ("1,250 creditsSpend more", 1250),
+                                          ("MISUSAGE 1,250 credits", 1250)])
 def test_parse_credits_used_must_be_a_whole_word(text, balance):
     assert parse_credits(text) == balance
 
