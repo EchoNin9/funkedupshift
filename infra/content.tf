@@ -13,6 +13,16 @@
 #     Scan or any write on the main table.
 #   - ssm:GetParametersByPath on /funkedupshift/social/instagram (admin
 #     import; String params only).
+#   - lambda:InvokeFunction on aws_lambda_function.socialApi ONLY (JIN-13:
+#     the createContentPost / cancelContentPost direct-invoke actions). The
+#     content role still has no access to the social table, bucket or
+#     scheduler; social owns all of that.
+#
+# JIN-13 also lets the SOCIAL role (infra/social.tf) reach into this module,
+# narrowly: s3:GetObject on contentMedia content/*, ssm:GetParameter on
+# /funkedupshift/content/*/*/access-token, and lambda:InvokeFunction on
+# contentApi (publish-result callback; content/routes.py accepts that event
+# only without an API Gateway requestContext).
 #
 # kms:Decrypt on the aws/ssm key is EXPLICITLY DENIED (see the Deny
 # statement in aws_iam_role_policy.lambdaContent). Merely not granting it is
@@ -145,6 +155,14 @@ data "archive_file" "content" {
   ]
 }
 
+# Static name, so infra/social.tf can reference the content Lambda (callback
+# env var + invoke grant) without a dependency cycle: contentApi itself
+# references aws_lambda_function.socialApi below.
+locals {
+  contentApiFunctionName = "fus-content-api"
+  contentApiArn          = "arn:aws:lambda:${var.awsRegion}:${data.aws_caller_identity.current.account_id}:function:${local.contentApiFunctionName}"
+}
+
 # ------------------------------------------------------------------------------
 # IAM — lambdaContent role.
 # ------------------------------------------------------------------------------
@@ -256,6 +274,14 @@ resource "aws_iam_role_policy" "lambdaContent" {
           "arn:aws:ssm:${var.awsRegion}:${data.aws_caller_identity.current.account_id}:parameter/funkedupshift/social/instagram/*",
         ]
       },
+      {
+        # JIN-13 hand-off: approve / reject / account force-delete invoke the
+        # social API Lambda's createContentPost / cancelContentPost actions.
+        # That one function only.
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = aws_lambda_function.socialApi.arn
+      },
     ]
   })
 }
@@ -265,7 +291,7 @@ resource "aws_iam_role_policy" "lambdaContent" {
 # ------------------------------------------------------------------------------
 resource "aws_lambda_function" "contentApi" {
   filename         = data.archive_file.content.output_path
-  function_name    = "fus-content-api"
+  function_name    = local.contentApiFunctionName
   role             = aws_iam_role.lambdaContent.arn
   handler          = "content.routes.handler"
   source_code_hash = data.archive_file.content.output_base64sha256
@@ -277,6 +303,7 @@ resource "aws_lambda_function" "contentApi" {
       CONTENT_TABLE        = aws_dynamodb_table.content.name
       CONTENT_MEDIA_BUCKET = aws_s3_bucket.contentMedia.bucket
       MAIN_TABLE           = aws_dynamodb_table.main.name
+      SOCIAL_API_FUNCTION  = aws_lambda_function.socialApi.function_name
       # JIN-12 (infra/content_generate.tf): generate queue + machine-token gate
       CONTENT_GENERATE_QUEUE_URL = aws_sqs_queue.contentGenerate.url
       COGNITO_USER_POOL_ID       = aws_cognito_user_pool.main.id
@@ -388,6 +415,38 @@ resource "aws_apigatewayv2_route" "contentDraftsGet" {
 resource "aws_apigatewayv2_route" "contentDraftGet" {
   api_id             = aws_apigatewayv2_api.main.id
   route_key          = "GET /content/drafts/{draftId}"
+  target             = "integrations/${aws_apigatewayv2_integration.content.id}"
+  authorization_type = "JWT"
+  authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
+}
+
+resource "aws_apigatewayv2_route" "contentDraftPatch" {
+  api_id             = aws_apigatewayv2_api.main.id
+  route_key          = "PATCH /content/drafts/{draftId}"
+  target             = "integrations/${aws_apigatewayv2_integration.content.id}"
+  authorization_type = "JWT"
+  authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
+}
+
+resource "aws_apigatewayv2_route" "contentDraftApprovePost" {
+  api_id             = aws_apigatewayv2_api.main.id
+  route_key          = "POST /content/drafts/{draftId}/approve"
+  target             = "integrations/${aws_apigatewayv2_integration.content.id}"
+  authorization_type = "JWT"
+  authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
+}
+
+resource "aws_apigatewayv2_route" "contentDraftRejectPost" {
+  api_id             = aws_apigatewayv2_api.main.id
+  route_key          = "POST /content/drafts/{draftId}/reject"
+  target             = "integrations/${aws_apigatewayv2_integration.content.id}"
+  authorization_type = "JWT"
+  authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
+}
+
+resource "aws_apigatewayv2_route" "contentDraftRegeneratePost" {
+  api_id             = aws_apigatewayv2_api.main.id
+  route_key          = "POST /content/drafts/{draftId}/regenerate"
   target             = "integrations/${aws_apigatewayv2_integration.content.id}"
   authorization_type = "JWT"
   authorizer_id      = aws_apigatewayv2_authorizer.cognito.id

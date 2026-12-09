@@ -201,6 +201,14 @@ resource "aws_iam_role_policy" "lambdaContentGenerate" {
         Resource = "*"
       },
       {
+        # JIN-13 auto-publish: async "draftReady" (ids only) to the content
+        # API Lambda, which runs the approve path with ITS role. Nothing else
+        # (no social Lambda, no token parameters, no extra table actions).
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = aws_lambda_function.contentApi.arn
+      },
+      {
         # Pexels key ONLY (owner-created SecureString; may not exist).
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]
@@ -240,6 +248,8 @@ resource "aws_lambda_function" "contentGenerate" {
       # this role has no access to the lipsync fal key).
       CONTENT_LIPSYNC_ENABLED = "false"
       CONTENT_WORK_DIR        = "/tmp"
+      # JIN-13: draftReady target for autoPublish accounts (generate.py).
+      CONTENT_API_FUNCTION = aws_lambda_function.contentApi.function_name
     }
   }
 

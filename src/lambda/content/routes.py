@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - mirrors lipsync/routes.py fallback
 
 from botocore.exceptions import ClientError
 
-from content import access, models, secrets, storage
+from content import access, media, models, publishing, secrets, storage
 from content import idea_routes, machine  # JIN-12: ideas/media/generate/tokens + machine API
 
 logger = logging.getLogger(__name__)
@@ -274,6 +274,16 @@ def updateAccount(event, ctx, accountId):
     except models.ValidationError as e:
         return _badRequest(e.errors)
 
+    # autoPublish lets drafts publish with no human approval, so only the
+    # account's OWNER may change it -- not an admin editing someone else's
+    # account. Re-sending the current value (a full-form save) is fine.
+    if (
+        "autoPublish" in fields
+        and fields["autoPublish"] != bool(item.get("autoPublish"))
+        and item["ownerSub"] != ctx.sub
+    ):
+        return jsonResponse({"error": "only the account owner can change autoPublish"}, 403)
+
     newHandle = fields.get("handle")
     if newHandle and newHandle != item.get("handle") and _handleTaken(item["ownerSub"], newHandle, accountId):
         return jsonResponse({"error": f"this owner already has an account for @{newHandle}"}, 409)
@@ -319,9 +329,18 @@ def deleteAccount(event, ctx, accountId):
             "pendingDrafts": pendingDrafts,
         }, 409)
 
+    # A scheduled (or approved: hand-off maybe in flight / stranded) post must
+    # not outlive its account: cancel every one with the social publisher
+    # FIRST, by socialPostId; any failure aborts the delete (retryable).
+    for d in drafts:
+        try:
+            publishing.cancelForAccountDelete(d)
+        except publishing.PublishError as e:
+            return jsonResponse({"error": f"draft {d.get('draftId')}: {e.message}"}, e.status)
+
     # Children first, then the token, then the account itself: a failure
     # part-way leaves the account visible so the delete can simply be retried.
-    for child in ideas + drafts:
+    for child in ideas + drafts + storage.queryOwner(owner, f"SLOT#{accountId}#"):
         storage.deleteItem(owner, child["SK"])
     secrets.deleteAccessToken(owner, accountId)
     storage.deleteItem(owner, item["SK"])
@@ -455,6 +474,26 @@ def importSocial(event, ctx):
 # --- ideas / drafts --------------------------------------------------------------
 
 
+def _publicDraft(item):
+    """Draft fields plus `media`: presigned GET preview URLs (1h)."""
+    out = _publicItem(item)
+    out["media"] = media.previewMedia(item)
+    return out
+
+
+def _publicChild(item):
+    return _publicDraft(item) if item.get("entityType") == storage.ENTITY_DRAFT else _publicItem(item)
+
+
+def _statusFilter(event):
+    """?status=a,b -> {a, b}; None when absent. Unknown statuses simply
+    match nothing."""
+    raw = str(_qs(event).get("status") or "").strip()
+    if not raw:
+        return None
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
 def _listChildren(event, ctx, entityType, skPrefix, key):
     accountId = str(_qs(event).get("accountId") or "").strip() or None
     if _wantsAll(event, ctx):
@@ -462,7 +501,10 @@ def _listChildren(event, ctx, entityType, skPrefix, key):
     else:
         items = storage.queryOwner(_listOwner(event, ctx), skPrefix, accountId=accountId)
         items.sort(key=lambda i: i.get("createdAt", ""), reverse=True)
-    return jsonResponse({key: [_publicItem(i) for i in items]})
+    statuses = _statusFilter(event)
+    if statuses is not None:
+        items = [i for i in items if i.get("status") in statuses]
+    return jsonResponse({key: [_publicChild(i) for i in items]})
 
 
 def _getChild(event, ctx, entityType, sk, itemId, key):
@@ -471,7 +513,108 @@ def _getChild(event, ctx, entityType, sk, itemId, key):
     item = _findOwned(event, ctx, sk)
     if not item or item.get("entityType") != entityType:
         return _notFound()
-    return jsonResponse({key: _publicItem(item)})
+    return jsonResponse({key: _publicChild(item)})
+
+
+# --- draft approval (JIN-13) -------------------------------------------------------
+#
+# Every draft MUTATION is owner-only: the lookup reads the caller's OWN
+# partition, so another user's draft is 404 -- for admins too (admins can
+# view any draft via GET, but never approve/reject/edit/regenerate one).
+
+
+def _ownDraft(ctx, draftId):
+    if not draftId or not _ID_RE.fullmatch(draftId):
+        return None
+    # Consistent: every caller mutates the draft based on this read (e.g.
+    # "Save & approve" sends the PATCH and the approve back to back).
+    item = storage.getItem(ctx.sub, storage.draftSk(draftId), consistent=True)
+    if not item or item.get("entityType") != storage.ENTITY_DRAFT:
+        return None
+    return item
+
+
+def _publishError(e):
+    if e.errors:
+        return jsonResponse({"error": e.message, "errors": e.errors}, e.status)
+    return jsonResponse({"error": e.message}, e.status)
+
+
+def updateDraft(event, ctx, draftId):
+    draft = _ownDraft(ctx, draftId)
+    if not draft:
+        return _notFound()
+    body = _jsonBody(event)
+    if body is None:
+        return _badRequest(["body must be a JSON object."])
+    try:
+        fields = models.validateDraftEdit(body)
+    except models.ValidationError as e:
+        return _badRequest(e.errors)
+    if draft.get("status") != models.STATUS_PENDING_APPROVAL:
+        return jsonResponse({"error": f"only a draft awaiting approval can be edited (status: {draft.get('status')})"}, 409)
+    merged = dict(draft, **fields)
+    try:
+        tags = models.normalizeHashtags(merged.get("hashtags"))
+    except models.ValidationError as e:
+        return _badRequest(e.errors)
+    errors = models.validateCaption(merged.get("caption"), tags)
+    if errors:
+        return _badRequest(errors)
+    # Store in generation's (JIN-12) form: "#tag" list + captionFull = the
+    # exact text that will be posted.
+    merged["hashtags"] = [f"#{t}" for t in tags]
+    merged["captionFull"] = models.composeCaption(merged.get("caption"), tags)
+    merged["updatedAt"] = _now()
+    expectedRev, merged["rev"] = storage.nextRev(draft)
+    try:
+        storage.putItem(merged, expectedStatus=models.STATUS_PENDING_APPROVAL, expectedRev=expectedRev)
+    except ClientError as e:
+        if storage.isConditionFailed(e):
+            return jsonResponse({"error": "the draft changed meanwhile; reload and try again"}, 409)
+        raise
+    return jsonResponse({"draft": _publicDraft(merged)})
+
+
+def approveDraft(event, ctx, draftId):
+    draft = _ownDraft(ctx, draftId)
+    if not draft:
+        return _notFound()
+    account = storage.getItem(ctx.sub, storage.accountSk(draft.get("accountId") or ""), consistent=True)
+    if not account or account.get("entityType") != storage.ENTITY_ACCOUNT:
+        return jsonResponse({"error": "the draft's account no longer exists"}, 409)
+    try:
+        scheduled = publishing.approveDraft(draft, account, actor=publishing.APPROVED_BY_USER)
+    except publishing.PublishError as e:
+        return _publishError(e)
+    return jsonResponse({"draft": _publicDraft(scheduled)})
+
+
+def rejectDraft(event, ctx, draftId):
+    draft = _ownDraft(ctx, draftId)
+    if not draft:
+        return _notFound()
+    body = _jsonBody(event)
+    try:
+        note = models.validateRejectNote(body)
+    except models.ValidationError as e:
+        return _badRequest(e.errors)
+    try:
+        rejected = publishing.rejectDraft(draft, note)
+    except publishing.PublishError as e:
+        return _publishError(e)
+    return jsonResponse({"draft": _publicDraft(rejected)})
+
+
+def regenerateDraft(event, ctx, draftId):
+    draft = _ownDraft(ctx, draftId)
+    if not draft:
+        return _notFound()
+    try:
+        newDraft, idea = publishing.regenerateDraft(draft)
+    except publishing.PublishError as e:
+        return _publishError(e)
+    return jsonResponse({"draft": _publicDraft(newDraft), "idea": _publicItem(idea)})
 
 
 # --- dispatch --------------------------------------------------------------------
@@ -557,9 +700,19 @@ def route(event):
         return _getChild(event, ctx, storage.ENTITY_IDEA, storage.ideaSk(ideaId), ideaId, "idea")
 
     # /content/drafts/{draftId}
-    if len(parts) == 3 and parts[0] == "content" and parts[1] == "drafts" and method == "GET":
+    if len(parts) == 3 and parts[0] == "content" and parts[1] == "drafts":
         draftId = pathParams.get("draftId") or parts[2]
-        return _getChild(event, ctx, storage.ENTITY_DRAFT, storage.draftSk(draftId), draftId, "draft")
+        if method == "GET":
+            return _getChild(event, ctx, storage.ENTITY_DRAFT, storage.draftSk(draftId), draftId, "draft")
+        if method == "PATCH":
+            return updateDraft(event, ctx, draftId)
+
+    # /content/drafts/{draftId}/approve | reject | regenerate
+    if len(parts) == 4 and parts[0] == "content" and parts[1] == "drafts" and method == "POST":
+        draftId = pathParams.get("draftId") or parts[2]
+        action = {"approve": approveDraft, "reject": rejectDraft, "regenerate": regenerateDraft}.get(parts[3])
+        if action:
+            return action(event, ctx, draftId)
 
     # JIN-12 parameterised owner routes (ideas/{id}/..., tokens/{id}, music/{id})
     resp = idea_routes.dispatch(method, path, parts, event, ctx)
@@ -570,8 +723,26 @@ def route(event):
 
 
 def handler(event, context):
-    method = event.get("requestContext", {}).get("http", {}).get("method", "")
-    path = event.get("rawPath", "")
+    # Social publisher -> content result callback (direct IAM invoke, never
+    # API Gateway: see publishing.isSocialEvent). Returns a plain dict.
+    if publishing.isSocialEvent(event):
+        try:
+            return publishing.handleSocialEvent(event)
+        except Exception:
+            logger.exception("content social result handling failed")
+            return {"ok": False, "error": "internal error"}
+
+    # Generate worker -> "draft is ready" on an autoPublish account (direct
+    # IAM invoke, see publishing.isGenerateEvent). Returns a plain dict.
+    if publishing.isGenerateEvent(event):
+        try:
+            return publishing.handleGenerateEvent(event)
+        except Exception:
+            logger.exception("content draftReady handling failed")
+            return {"ok": False, "error": "internal error"}
+
+    method = (event or {}).get("requestContext", {}).get("http", {}).get("method", "")
+    path = (event or {}).get("rawPath", "")
     try:
         return route(event)
     except Exception:

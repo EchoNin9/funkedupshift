@@ -30,6 +30,13 @@ class PublishRequest:
     # BEFORE the platform publish call completes -- so a crash mid-publish
     # is recoverable. Defaulted so every existing caller/test is unaffected.
     onContainerCreated: object = None
+    # Optional callable() -> bool, set by checkContainer only. A publisher
+    # resuming a pending container calls it immediately BEFORE the call that
+    # makes the post live (carousel-parent assembly / media_publish); False
+    # means the target was cancelled (or otherwise resolved) while the
+    # container was being polled, so the publisher must stop and return
+    # PublishResult(ok=False, aborted=True) without publishing.
+    beforePublish: object = None
 
 
 @dataclass
@@ -49,6 +56,10 @@ class PublishResult:
     containerId: str = ""
     # How long (seconds) to wait before the next checkPending call.
     checkAfterSec: int = 0
+    # True when PublishRequest.beforePublish refused (the target was
+    # cancelled/resolved mid-poll). Nothing was published; the caller must
+    # not write any status or run the failure ladder.
+    aborted: bool = False
 
 
 class Publisher(ABC):
@@ -91,6 +102,27 @@ class Publisher(ABC):
         default raises NotImplementedError so they are otherwise unaffected.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support checkPending")
+
+
+    def verifyPublished(self, request: PublishRequest, containerId: str) -> "VerifyResult":
+        """Read-only check used by the maintenance sweep for a target stuck
+        in 'publishing' (its publisher invocation died after claiming it):
+        did the platform actually publish it? MUST NOT publish anything.
+        Default: the platform can't tell (VERIFY_UNKNOWN)."""
+        return VerifyResult(VERIFY_UNKNOWN, error="publisher cannot verify a publish after the fact")
+
+
+VERIFY_PUBLISHED = "published"          # live on the platform (permalink / platformPostId when known)
+VERIFY_NOT_PUBLISHED = "not_published"  # definitely not live
+VERIFY_UNKNOWN = "unknown"              # couldn't tell (API error, unsupported)
+
+
+@dataclass
+class VerifyResult:
+    state: str
+    permalink: str = ""
+    platformPostId: str = ""
+    error: str = ""
 
 
 class UnknownPublisherError(Exception):

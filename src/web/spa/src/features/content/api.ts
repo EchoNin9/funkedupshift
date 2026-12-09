@@ -71,6 +71,85 @@ export interface ImportResult {
   skipped: { socialAccountRef: string; accountId?: string; reason: string }[];
 }
 
+export type DraftStatus =
+  | "idea"
+  | "generating"
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "scheduled"
+  | "published"
+  | "failed";
+export type DraftFormat = "REELS" | "CAROUSEL" | "IMAGE" | "STORIES";
+
+/** url is a presigned S3 GET (~1h expiry); reload the list to refresh it. */
+export interface DraftMedia {
+  key: string;
+  url: string;
+  mimeType: string;
+}
+
+export interface BrollAttribution {
+  provider: string;
+  photographer: string;
+  photographerUrl: string;
+  sourceUrl: string;
+  videoId: string | number;
+  query: string;
+}
+
+/**
+ * One Draft shape for the whole Content section: the generation fields
+ * JIN-12 writes (see docs/content/README.md "Draft") plus the approval /
+ * publishing fields JIN-13 adds.
+ */
+export interface Draft {
+  draftId: string;
+  ownerSub?: string;
+  ideaId: string;
+  accountId: string;
+  attempt: number;
+  format: DraftFormat;
+  status: DraftStatus;
+  failureReason?: string | null;
+  warnings: string[];
+  mediaKeys: string[];
+  /** /content/ideas/{id}/detail only: presigned GETs, same order as mediaKeys. */
+  mediaUrls: (string | null)[];
+  /** /content/drafts list + approval routes: presigned GETs with mime types. */
+  media?: DraftMedia[];
+  caption: string;
+  /** As stored by generation: "#tag" (an edit stores the same form). */
+  hashtags: string[];
+  captionFull: string;
+  is_ai_generated: boolean;
+  brollAttribution: BrollAttribution[];
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  storyText?: string;
+  /** UTC ISO. */
+  scheduledAt?: string;
+  /** ISO with offset in the account timezone. */
+  scheduledAtLocal?: string;
+  scheduleTimezone?: string;
+  socialPostId?: string;
+  approvedAt?: string;
+  rejectedAt?: string;
+  rejectNote?: string;
+  publishedAt?: string;
+  permalink?: string;
+  igMediaId?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+/** Server-enforced limits, mirrored for live counters only. */
+export const CAPTION_MAX_CHARS = 2200;
+export const HASHTAGS_MAX = 30;
+export const REJECT_NOTE_MAX = 1000;
+
 export class ApiError extends Error {
   status: number;
   errors?: string[];
@@ -163,6 +242,47 @@ export async function importSocialAccounts(): Promise<ImportResult> {
   return parseJsonOrThrow(resp);
 }
 
+/* ── Drafts (approval queue) ──────────────────────────────────────── */
+
+/** Newest first. */
+export async function listDrafts(opts: { status?: DraftStatus[]; accountId?: string } = {}): Promise<Draft[]> {
+  const qs = new URLSearchParams();
+  if (opts.status?.length) qs.set("status", opts.status.join(","));
+  if (opts.accountId) qs.set("accountId", opts.accountId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetchWithAuth(`${requireBase()}/content/drafts${suffix}`);
+  const data = await parseJsonOrThrow<{ drafts: Draft[] }>(resp);
+  return data.drafts ?? [];
+}
+
+function draftUrl(draftId: string, action?: string): string {
+  return `${requireBase()}/content/drafts/${encodeURIComponent(draftId)}${action ? `/${action}` : ""}`;
+}
+
+/** Only while pending_approval (409 otherwise); 400 {errors} on caption/hashtag limits. */
+export async function updateDraft(draftId: string, input: { caption?: string; hashtags?: string[] }): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId), jsonInit("PATCH", input));
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Returns the draft as "scheduled". 409 = wrong status / no token / no free slot; 502 = publisher hand-off failed. */
+export async function approveDraft(draftId: string): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "approve"), { method: "POST" });
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Allowed from pending_approval or scheduled (cancels the scheduled post). */
+export async function rejectDraft(draftId: string, note?: string): Promise<Draft> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "reject"), jsonInit("POST", { note: note ?? "" }));
+  return (await parseJsonOrThrow<{ draft: Draft }>(resp)).draft;
+}
+
+/** Rejects the draft and re-queues its idea. 409 if scheduled (reject first) or it has no idea. */
+export async function regenerateDraft(draftId: string): Promise<{ draft: Draft; idea: unknown }> {
+  const resp = await fetchWithAuth(draftUrl(draftId, "regenerate"), { method: "POST" });
+  return parseJsonOrThrow(resp);
+}
+
 /* ── Ideas, media, generation (see src/lambda/content/idea_routes.py) ── */
 
 export type IdeaStatus =
@@ -210,36 +330,8 @@ export interface Idea {
   updatedAt: string;
 }
 
-export interface BrollAttribution {
-  provider: string;
-  photographer: string;
-  photographerUrl: string;
-  sourceUrl: string;
-  videoId: string | number;
-  query: string;
-}
 
-export interface Draft {
-  draftId: string;
-  ideaId: string;
-  accountId: string;
-  attempt: number;
-  format: "REELS" | "CAROUSEL" | "IMAGE" | "STORIES";
-  status: string;
-  failureReason?: string | null;
-  warnings: string[];
-  mediaKeys: string[];
-  mediaUrls: (string | null)[];
-  caption: string;
-  hashtags: string[];
-  captionFull: string;
-  is_ai_generated: boolean;
-  brollAttribution: BrollAttribution[];
-  width?: number;
-  height?: number;
-  durationSec?: number;
-  createdAt: string;
-}
+/* Draft: see the single Draft interface above (JIN-12 fields + JIN-13 approval fields). */
 
 export interface IdeaDetail {
   idea: Idea;

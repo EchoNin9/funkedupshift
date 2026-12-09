@@ -56,6 +56,7 @@ const GeneralExpensesPage = lazy(() => import("../features/expenses/GeneralExpen
 const ContentAccountsPage = lazy(() => import("../features/content/ContentAccountsPage"));
 const ContentIdeasPage = lazy(() => import("../features/content/ContentIdeasPage"));
 const ContentSettingsPage = lazy(() => import("../features/content/ContentSettingsPage"));
+const ContentApprovalPage = lazy(() => import("../features/content/ContentApprovalPage"));
 const PrivacyPolicyPage = lazy(() => import("../features/legal/PrivacyPolicyPage"));
 const MemeBrowsePage = lazy(() => import("../features/memes/MemeBrowsePage"));
 const MemeGeneratorPage = lazy(() => import("../features/memes/MemeGeneratorPage"));
@@ -164,6 +165,7 @@ const AppLayoutContent: React.FC = () => {
               <Route path="/content/accounts" element={<ContentAccountsPage />} />
               <Route path="/content/ideas" element={<ContentIdeasPage />} />
               <Route path="/content/settings" element={<ContentSettingsPage />} />
+              <Route path="/content/approvals" element={<ContentApprovalPage />} />
               {/* Landing grid — public, guest-visible; the shortener itself lives at /shortener. */}
               <Route path="/tools" element={<ToolsIndexPage />} />
               <Route path="/shortener" element={<ShortenerPage />} />

@@ -108,6 +108,10 @@ ALL_ROUTES = [
     ("GET", f"/content/ideas/{uuid.uuid4()}"),
     ("GET", "/content/drafts"),
     ("GET", f"/content/drafts/{uuid.uuid4()}"),
+    ("PATCH", f"/content/drafts/{uuid.uuid4()}"),
+    ("POST", f"/content/drafts/{uuid.uuid4()}/approve"),
+    ("POST", f"/content/drafts/{uuid.uuid4()}/reject"),
+    ("POST", f"/content/drafts/{uuid.uuid4()}/regenerate"),
 ]
 
 

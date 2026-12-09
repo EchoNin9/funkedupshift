@@ -29,8 +29,14 @@ def _eval(cond, item):
     vals = expr["values"]
     if op == "AND":
         return _eval(vals[0], item) and _eval(vals[1], item)
+    if op == "OR":
+        return _eval(vals[0], item) or _eval(vals[1], item)
     if op == "=":
         return item.get(vals[0].name) == vals[1]
+    if op == "attribute_not_exists":
+        return vals[0].name not in item
+    if op == "attribute_exists":
+        return vals[0].name in item
     if op == "begins_with":
         v = item.get(vals[0].name)
         return isinstance(v, str) and v.startswith(vals[1])
@@ -42,6 +48,7 @@ class FakeContentTable:
         self.items = {}
         self.queries = []
         self.writes = []
+        self.gets = []
 
     def put_item(self, Item, ConditionExpression=None):
         _assertDynamoSafe(Item)
@@ -51,16 +58,25 @@ class FakeContentTable:
             raise _clientError("ConditionalCheckFailedException", "PutItem")
         if ConditionExpression == "attribute_exists(PK)" and not exists:
             raise _clientError("ConditionalCheckFailedException", "PutItem")
+        if ConditionExpression is not None and not isinstance(ConditionExpression, str):
+            # boto3 condition object (e.g. Attr("status").eq(...)): evaluated
+            # against the stored item; a missing item never matches.
+            if not exists or not _eval(ConditionExpression, self.items[key]):
+                raise _clientError("ConditionalCheckFailedException", "PutItem")
         self.writes.append(("put", copy.deepcopy(Item)))
         self.items[key] = copy.deepcopy(Item)
 
-    def get_item(self, Key):
+    def get_item(self, Key, ConsistentRead=False):
+        self.gets.append({"Key": dict(Key), "ConsistentRead": ConsistentRead})
         it = self.items.get((Key["PK"], Key["SK"]))
         return {"Item": copy.deepcopy(it)} if it else {}
 
-    def delete_item(self, Key):
+    def delete_item(self, Key, ConditionExpression=None):
+        key = (Key["PK"], Key["SK"])
+        if ConditionExpression is not None and not _eval(ConditionExpression, self.items.get(key) or {}):
+            raise _clientError("ConditionalCheckFailedException", "DeleteItem")
         self.writes.append(("delete", dict(Key)))
-        self.items.pop((Key["PK"], Key["SK"]), None)
+        self.items.pop(key, None)
 
     def query(self, KeyConditionExpression, IndexName=None, FilterExpression=None,
               ScanIndexForward=True, ExclusiveStartKey=None):

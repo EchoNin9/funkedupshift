@@ -498,3 +498,72 @@ def test_story_and_captions_use_layout_sizes(genEnv):
     assert f"fontsize={render.STORY_FONT_SIZE}" in story[story.index("-vf") + 1]
     final = [a for a in rec.argvs if a[-1].endswith("reel.mp4")][0]
     assert f"fontsize={render.CAPTION_FONT_SIZE}" in final[final.index("-filter_complex") + 1]
+
+
+# --- JIN-13 auto-publish hand-off ---------------------------------------------------------
+
+
+class _FakeLambda:
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    def invoke(self, **kw):
+        if self.fail:
+            raise RuntimeError("lambda down")
+        self.calls.append(kw)
+        return {"StatusCode": 202}
+
+
+def _seedAccount(autoPublish, sub=ALICE, accountId="acct-1"):
+    storage.putItem({"PK": storage.ownerPk(sub), "SK": storage.accountSk(accountId), "entityType": storage.ENTITY_ACCOUNT,
+                     "accountId": accountId, "ownerSub": sub, "autoPublish": autoPublish})
+
+
+def test_auto_publish_account_sends_draft_ready_ids_only(genEnv, monkeypatch):
+    _seedAccount(True)
+    lam = _FakeLambda()
+    monkeypatch.setattr(generate, "CONTENT_API_FUNCTION", "fus-content-api")
+    monkeypatch.setattr(generate, "_lambdaClient", lambda: lam)
+    idea = _seedIdea(FULL, MEDIA)
+    out = generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1},
+                           deps=Recorder(brollProvider=FakeBroll()).deps)
+    assert out == "done:4/4"
+    assert len(lam.calls) == 4
+    sent = {json.loads(c["Payload"])["draftId"] for c in lam.calls}
+    assert sent == {d["draftId"] for d in _drafts().values()}
+    for c in lam.calls:
+        assert c["FunctionName"] == "fus-content-api" and c["InvocationType"] == "Event"
+        assert set(json.loads(c["Payload"])) == {"source", "action", "ownerSub", "draftId"}
+
+
+@pytest.mark.parametrize("autoPublish", [False, "true", None])
+def test_no_draft_ready_unless_auto_publish_is_exactly_true(genEnv, monkeypatch, autoPublish):
+    if autoPublish is not None:
+        _seedAccount(autoPublish)
+    lam = _FakeLambda()
+    monkeypatch.setattr(generate, "CONTENT_API_FUNCTION", "fus-content-api")
+    monkeypatch.setattr(generate, "_lambdaClient", lambda: lam)
+    idea = _seedIdea(FULL, MEDIA)
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1},
+                     deps=Recorder(brollProvider=FakeBroll()).deps)
+    assert lam.calls == []
+
+
+def test_draft_ready_skips_failed_drafts_and_never_fails_generation(genEnv, monkeypatch):
+    _seedAccount(True)
+    lam = _FakeLambda()
+    monkeypatch.setattr(generate, "CONTENT_API_FUNCTION", "fus-content-api")
+    monkeypatch.setattr(generate, "_lambdaClient", lambda: lam)
+    idea = _seedIdea(FULL, MEDIA)
+    generate.process({"ownerSub": ALICE, "ideaId": idea["ideaId"], "attempt": 1},
+                     deps=Recorder(brollProvider=FakeBroll(), failOn="story.jpg").deps)
+    pending = {d["draftId"] for d in _drafts().values() if d["status"] == models.STATUS_PENDING_APPROVAL}
+    assert len(pending) == 3 and {json.loads(c["Payload"])["draftId"] for c in lam.calls} == pending
+
+    # An unreachable content API leaves the drafts in the queue; generation still succeeds.
+    monkeypatch.setattr(generate, "_lambdaClient", lambda: _FakeLambda(fail=True))
+    idea2 = _seedIdea(FULL, MEDIA)
+    out = generate.process({"ownerSub": ALICE, "ideaId": idea2["ideaId"], "attempt": 1},
+                           deps=Recorder(brollProvider=FakeBroll()).deps)
+    assert out == "done:4/4"

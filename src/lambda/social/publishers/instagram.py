@@ -20,7 +20,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from social.publishers.base import PUBLISHERS, PublishResult, Publisher
+from social.publishers.base import (
+    PUBLISHERS, VERIFY_NOT_PUBLISHED, VERIFY_PUBLISHED, VERIFY_UNKNOWN, PublishResult, Publisher, VerifyResult,
+)
 from social.publishers.bluesky import countGraphemes
 from social.secrets import SecretNotFoundError, getInstagramCredentials
 
@@ -68,6 +70,29 @@ def _isVideo(item):
     return (item.get("mimeType") or "").startswith("video/")
 
 
+# Explicit media types a caller may request via overrides["igMediaType"]
+# (Content Studio posts always set it; admin composer posts never do and keep
+# the inferred behaviour: 1 video -> Reel, 1 image -> photo, 2+ -> carousel).
+MEDIA_TYPE_REELS = "REELS"
+MEDIA_TYPE_CAROUSEL = "CAROUSEL"
+MEDIA_TYPE_IMAGE = "IMAGE"
+MEDIA_TYPE_STORIES = "STORIES"
+MEDIA_TYPES = (MEDIA_TYPE_REELS, MEDIA_TYPE_CAROUSEL, MEDIA_TYPE_IMAGE, MEDIA_TYPE_STORIES)
+
+
+def _overrides(request):
+    return request.overrides if isinstance(request.overrides, dict) else {}
+
+
+def _credentials(request):
+    """Content Studio targets carry their IG user id in the overrides (see
+    social/secrets.py); every other target resolves it from SSM as before."""
+    igUserId = _overrides(request).get("igUserId")
+    if igUserId:
+        return getInstagramCredentials(request.accountId, igUserId=igUserId)
+    return getInstagramCredentials(request.accountId)
+
+
 class InstagramPublisher(Publisher):
     platform = "instagram"
 
@@ -110,6 +135,19 @@ class InstagramPublisher(Publisher):
                 f"Instagram supports at most {MAX_MEDIA_ITEMS} media items per post (carousel cap); got {len(media)}."
             )
 
+        mediaType = _overrides(request).get("igMediaType")
+        if mediaType is not None:
+            if mediaType not in MEDIA_TYPES:
+                errors.append(f"Unsupported Instagram media type {str(mediaType)[:20]!r} (use {', '.join(MEDIA_TYPES)}).")
+            elif mediaType in (MEDIA_TYPE_STORIES, MEDIA_TYPE_IMAGE, MEDIA_TYPE_REELS) and len(media) != 1:
+                errors.append(f"An Instagram {mediaType} post needs exactly one media item; got {len(media)}.")
+            elif mediaType == MEDIA_TYPE_REELS and not _isVideo(media[0]):
+                errors.append("An Instagram REELS post needs a video.")
+            elif mediaType == MEDIA_TYPE_IMAGE and _isVideo(media[0]):
+                errors.append("An Instagram IMAGE post needs an image, not a video.")
+            elif mediaType == MEDIA_TYPE_CAROUSEL and not (2 <= len(media) <= MAX_MEDIA_ITEMS):
+                errors.append(f"An Instagram CAROUSEL needs 2-{MAX_MEDIA_ITEMS} media items; got {len(media)}.")
+
         for i, item in enumerate(media):
             mimeType = item.get("mimeType") or ""
             if _isVideo(item):
@@ -131,7 +169,7 @@ class InstagramPublisher(Publisher):
             return PublishResult(ok=False, error="; ".join(errors))
 
         try:
-            igUserId, accessToken = getInstagramCredentials(request.accountId)
+            igUserId, accessToken = _credentials(request)
         except SecretNotFoundError as e:
             return PublishResult(ok=False, error=str(e))
 
@@ -142,11 +180,22 @@ class InstagramPublisher(Publisher):
         media = request.media or []
         onContainerCreated = request.onContainerCreated
         anyVideo = any(_isVideo(m) for m in media)
+        # Self-disclosure flag (docs/social/instagram-api-notes.md #2,
+        # `is_ai_generated`). Sent only when explicitly requested, and only on
+        # the top-level container (single / Story / carousel parent) -- the
+        # docs don't list it for carousel children.
+        aiGenerated = _overrides(request).get("isAiGenerated") is True
+        isStory = _overrides(request).get("igMediaType") == MEDIA_TYPE_STORIES
 
         try:
             if len(media) == 1:
                 item = media[0]
-                containerId = self._createMediaContainer(igUserId, accessToken, item, caption=request.text)
+                containerId = self._createMediaContainer(
+                    igUserId, accessToken, item,
+                    # Stories take no caption in the Graph API.
+                    caption=None if isStory else request.text,
+                    story=isStory, aiGenerated=aiGenerated,
+                )
                 if onContainerCreated is not None:
                     onContainerCreated(containerId)
                 if _isVideo(item):
@@ -171,7 +220,9 @@ class InstagramPublisher(Publisher):
             if not anyVideo:
                 # All-image carousel is effectively synchronous end to end --
                 # assemble and publish the parent right away.
-                parentId = self._createCarouselParent(igUserId, accessToken, childIds, request.text)
+                parentId = self._createCarouselParent(
+                    igUserId, accessToken, childIds, request.text, aiGenerated=aiGenerated
+                )
                 if onContainerCreated is not None:
                     onContainerCreated(parentId)
                 return self._publishAndFetchPermalink(igUserId, accessToken, parentId)
@@ -207,13 +258,13 @@ class InstagramPublisher(Publisher):
             return PublishResult(ok=False, error=f"Unparseable Instagram containerId: {containerId!r}")
 
         try:
-            igUserId, accessToken = getInstagramCredentials(request.accountId)
+            igUserId, accessToken = _credentials(request)
         except SecretNotFoundError as e:
             return PublishResult(ok=False, error=str(e))
 
         try:
             if parsed["kind"] == "single":
-                return self._checkPendingSingle(igUserId, accessToken, parsed["id"], checkCount)
+                return self._checkPendingSingle(igUserId, accessToken, parsed["id"], checkCount, request)
             return self._checkPendingCarousel(igUserId, accessToken, parsed, containerId, checkCount, request)
         except HTTPError as e:
             return PublishResult(ok=False, error=self._graphErrorMessage(e))
@@ -222,6 +273,45 @@ class InstagramPublisher(Publisher):
         except (ValueError, KeyError) as e:
             logger.warning("Unexpected Instagram API response shape during checkPending: %s", e)
             return PublishResult(ok=False, error=f"Unexpected Instagram API response: {e}")
+
+    def verifyPublished(self, request, containerId):
+        """Read-only: did a target stuck in 'publishing' actually go live?
+
+        Every go-live call (media_publish) is made on a container whose id
+        was recorded on the target first (onContainerCreated ->
+        setTargetContainer; checkContainer resumes the recorded id). So:
+          - no container recorded, or still the carousel-with-video JSON
+            state (the parent was never assembled) -> nothing was published;
+          - a bare container id -> its status_code says: PUBLISHED means it
+            went live; anything else (FINISHED/IN_PROGRESS/ERROR/EXPIRED)
+            means it did not.
+        Never publishes, never raises."""
+        if not containerId or not str(containerId).strip():
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error="no Instagram container was created")
+        parsed = self._parseContainerId(containerId)
+        if parsed is None:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"unparseable Instagram containerId: {str(containerId)[:80]!r}")
+        if parsed["kind"] == "carousel":
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error="the carousel parent was never assembled")
+        try:
+            igUserId, accessToken = _credentials(request)
+        except SecretNotFoundError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=str(e))
+        try:
+            statusCode, _status = self._getContainerStatus(igUserId, accessToken, parsed["id"])
+        except HTTPError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=self._graphErrorMessage(e))
+        except URLError as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"Network error contacting Instagram: {e.reason}")
+        except (ValueError, KeyError) as e:
+            return VerifyResult(VERIFY_UNKNOWN, error=f"Unexpected Instagram API response: {e}")
+        if statusCode == "PUBLISHED":
+            # Same best-effort permalink lookup as _checkPendingSingle.
+            permalink = self._fetchPermalinkSafe(igUserId, accessToken, parsed["id"])
+            return VerifyResult(VERIFY_PUBLISHED, permalink=permalink or "", platformPostId=parsed["id"])
+        if statusCode in ("FINISHED", "IN_PROGRESS", "ERROR", "EXPIRED"):
+            return VerifyResult(VERIFY_NOT_PUBLISHED, error=f"Instagram container status {statusCode}")
+        return VerifyResult(VERIFY_UNKNOWN, error=f"Unrecognised Instagram container status_code: {statusCode!r}")
 
     # --- containerId encoding --------------------------------------------------
 
@@ -254,10 +344,21 @@ class InstagramPublisher(Publisher):
 
     # --- polling ----------------------------------------------------------------
 
-    def _checkPendingSingle(self, igUserId, accessToken, containerId, checkCount):
+    @staticmethod
+    def _claimBeforePublish(request):
+        """True when it is safe to make the post live. checkContainer sets
+        request.beforePublish to an atomic processing->publishing claim, so
+        a cancel that landed while the container was being polled wins and
+        nothing is published. No hook (initial publish path) -> proceed."""
+        hook = getattr(request, "beforePublish", None)
+        return hook is None or bool(hook())
+
+    def _checkPendingSingle(self, igUserId, accessToken, containerId, checkCount, request=None):
         statusCode, status = self._getContainerStatus(igUserId, accessToken, containerId)
 
         if statusCode == "FINISHED":
+            if not self._claimBeforePublish(request):
+                return PublishResult(ok=False, aborted=True, error="Target was cancelled before publish.")
             return self._publishAndFetchPermalink(igUserId, accessToken, containerId)
         if statusCode == "IN_PROGRESS":
             return PublishResult(
@@ -314,17 +415,30 @@ class InstagramPublisher(Publisher):
                 )
 
         # Every video child is FINISHED (or already PUBLISHED, degenerate) --
-        # safe to assemble and publish the parent now.
-        parentId = self._createCarouselParent(igUserId, accessToken, childIds, request.text)
+        # safe to assemble and publish the parent now (claim first, so a
+        # cancel that landed mid-poll stops us before anything is created).
+        if not self._claimBeforePublish(request):
+            return PublishResult(ok=False, aborted=True, error="Target was cancelled before publish.")
+        parentId = self._createCarouselParent(
+            igUserId, accessToken, childIds, request.text,
+            aiGenerated=_overrides(request).get("isAiGenerated") is True,
+        )
         if request.onContainerCreated is not None:
             request.onContainerCreated(parentId)
         return self._publishAndFetchPermalink(igUserId, accessToken, parentId)
 
     # --- Graph API calls ---------------------------------------------------------
 
-    def _createMediaContainer(self, igUserId, accessToken, item, caption=None, isCarouselItem=False):
+    def _createMediaContainer(
+        self, igUserId, accessToken, item, caption=None, isCarouselItem=False, story=False, aiGenerated=False,
+    ):
         params = {"access_token": accessToken}
-        if _isVideo(item):
+        if story:
+            # docs #5: same endpoint, media_type=STORIES with image_url or
+            # video_url; no caption, no alt_text.
+            params["media_type"] = "STORIES"
+            params["video_url" if _isVideo(item) else "image_url"] = item["url"]
+        elif _isVideo(item):
             params["media_type"] = "REELS"
             params["video_url"] = item["url"]
         else:
@@ -336,10 +450,12 @@ class InstagramPublisher(Publisher):
             params["caption"] = caption
         if isCarouselItem:
             params["is_carousel_item"] = "true"
+        if aiGenerated:
+            params["is_ai_generated"] = "true"
         data = self._post(f"{igUserId}/media", params)
         return data["id"]
 
-    def _createCarouselParent(self, igUserId, accessToken, childIds, caption):
+    def _createCarouselParent(self, igUserId, accessToken, childIds, caption, aiGenerated=False):
         params = {
             "access_token": accessToken,
             "media_type": "CAROUSEL",
@@ -347,6 +463,8 @@ class InstagramPublisher(Publisher):
         }
         if caption:
             params["caption"] = caption
+        if aiGenerated:
+            params["is_ai_generated"] = "true"
         data = self._post(f"{igUserId}/media", params)
         return data["id"]
 

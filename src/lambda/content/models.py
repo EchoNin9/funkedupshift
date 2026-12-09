@@ -37,15 +37,29 @@ STATUSES = (
 #      approved -> scheduled -> published | failed
 # A failed generation drops back to `failed`; a rejected or failed item may be
 # re-queued as a fresh `idea` (regenerate). Anything not listed is illegal.
+#
+# JIN-13 additions:
+#   approved -> pending_approval  the hand-off to the social publisher failed
+#                                 (nothing is scheduled), so the draft goes
+#                                 back to the queue and can be approved again.
+#   scheduled -> rejected         reject after scheduling; routes.py cancels the
+#                                 social post + EventBridge schedule FIRST.
+#   approved -> rejected          same, for a draft stranded mid hand-off
+#                                 (cancel by its socialPostId first).
+#   approved -> published|failed  the publish result of a post whose approve
+#                                 invocation died after social stored it.
+#   failed -> published           an admin retried the post in the social UI.
 ALLOWED_TRANSITIONS = {
     STATUS_IDEA: frozenset({STATUS_GENERATING}),
     STATUS_GENERATING: frozenset({STATUS_PENDING_APPROVAL, STATUS_FAILED}),
     STATUS_PENDING_APPROVAL: frozenset({STATUS_APPROVED, STATUS_REJECTED}),
-    STATUS_APPROVED: frozenset({STATUS_SCHEDULED}),
+    STATUS_APPROVED: frozenset({
+        STATUS_SCHEDULED, STATUS_PENDING_APPROVAL, STATUS_REJECTED, STATUS_PUBLISHED, STATUS_FAILED,
+    }),
     STATUS_REJECTED: frozenset({STATUS_IDEA}),
-    STATUS_SCHEDULED: frozenset({STATUS_PUBLISHED, STATUS_FAILED}),
+    STATUS_SCHEDULED: frozenset({STATUS_PUBLISHED, STATUS_FAILED, STATUS_REJECTED}),
     STATUS_PUBLISHED: frozenset(),
-    STATUS_FAILED: frozenset({STATUS_IDEA}),
+    STATUS_FAILED: frozenset({STATUS_IDEA, STATUS_PUBLISHED}),
 }
 
 # Statuses that block a plain (non-force) account delete -- work in flight.
@@ -329,6 +343,194 @@ def validateAccountInput(body, partial):
     if errors:
         raise ValidationError(errors)
     return out
+
+
+# --- Draft fields publishing uses (generation, JIN-12, writes them) ---------------
+#
+# A Draft item carries, besides the common keys (draftId, ownerSub, accountId,
+# ideaId, status, createdAt, updatedAt):
+#   format        one of FORMATS
+#   mediaKeys     [str] keys in the content media bucket, all under
+#                 content/{ownerSub}/ (images JPEG, video MP4). REELS: one
+#                 video; IMAGE: one image; CAROUSEL: 2-10 items; STORIES: one
+#                 image or video.
+#   caption       str (without the hashtags)
+#   hashtags      [str] stored as "#tag" (normalizeHashtags strips the '#')
+#   captionFull   str  caption + blank line + hashtags (PATCH refreshes it)
+#   is_ai_generated bool -> Instagram `is_ai_generated` on the container
+#   storyText     str, optional (shown in the Story preview; Instagram's API
+#                 has no caption for Stories, so it is not sent)
+# Approval / publishing adds: scheduledAt (UTC ISO "Z"), scheduledAtLocal (ISO
+# with offset in the account timezone), scheduleTimezone, slotLane,
+# socialPostId, scheduleName, publishTarget, approvedAt, approvedBy
+# ("user" | "auto"), rejectedAt, rejectNote, publishedAt, permalink,
+# igMediaId, error, failedAt.
+
+FORMAT_REELS = "REELS"
+FORMAT_CAROUSEL = "CAROUSEL"
+FORMAT_IMAGE = "IMAGE"
+FORMAT_STORIES = "STORIES"
+FORMATS = (FORMAT_REELS, FORMAT_CAROUSEL, FORMAT_IMAGE, FORMAT_STORIES)
+
+MAX_CAPTION_CHARS = 2200  # Instagram caption limit, hashtags included
+MAX_HASHTAGS = 30         # Instagram limit per caption
+MAX_HASHTAG_LEN = 100
+MAX_REJECT_NOTE = 1000
+MIN_CAROUSEL_ITEMS = 2
+MAX_CAROUSEL_ITEMS = 10
+
+# Same rule as generation's scriptpack (letters, digits, '_'; Unicode \w):
+# "#foo-bar" would only link "#foo" on Instagram, so it is rejected.
+_HASHTAG_BODY_RE = re.compile(r"\w{1,%d}" % MAX_HASHTAG_LEN, re.UNICODE)
+_INLINE_HASHTAG_RE = re.compile(r"#[^\s#@]+")
+_VIDEO_EXTS = (".mp4", ".mov", ".m4v")
+_IMAGE_EXTS = (".jpg", ".jpeg")
+
+
+def isVideoKey(key):
+    return isinstance(key, str) and key.lower().endswith(_VIDEO_EXTS)
+
+
+def mimeTypeForKey(key):
+    k = (key or "").lower()
+    if k.endswith(".mp4") or k.endswith(".m4v"):
+        return "video/mp4"
+    if k.endswith(".mov"):
+        return "video/quicktime"
+    if k.endswith(".png"):
+        return "image/png"
+    if k.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+def normalizeHashtags(raw):
+    """List of hashtag bodies (no '#'), de-duplicated case-insensitively, in
+    order. Raises ValidationError for a non-list or an invalid tag."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError(["hashtags must be a list of strings."])
+    out, seen, errors = [], set(), []
+    for h in raw:
+        if not isinstance(h, str):
+            errors.append("hashtags must be strings.")
+            continue
+        body = h.strip().lstrip("#")
+        if not body:
+            continue
+        if not _HASHTAG_BODY_RE.fullmatch(body):
+            errors.append(f"invalid hashtag: {h[:40]!r} (letters, digits, '_'; max {MAX_HASHTAG_LEN} chars).")
+            continue
+        if body.lower() not in seen:
+            seen.add(body.lower())
+            out.append(body)
+    if errors:
+        raise ValidationError(errors)
+    return out
+
+
+def composeCaption(caption, hashtags):
+    """The exact text posted to Instagram: caption, blank line, hashtags."""
+    caption = (caption or "").strip()
+    tags = " ".join(f"#{h}" for h in hashtags or [])
+    if caption and tags:
+        return f"{caption}\n\n{tags}"
+    return caption or tags
+
+
+def validateCaption(caption, hashtags):
+    """Errors (list) for a caption + hashtags pair against Instagram's limits:
+    composed text <= MAX_CAPTION_CHARS, total hashtags (list + inline '#' in
+    the caption) <= MAX_HASHTAGS."""
+    errors = []
+    composed = composeCaption(caption, hashtags)
+    if len(composed) > MAX_CAPTION_CHARS:
+        errors.append(
+            f"caption plus hashtags is {len(composed)} characters; Instagram allows at most {MAX_CAPTION_CHARS}."
+        )
+    total = len(_INLINE_HASHTAG_RE.findall(composed))
+    if total > MAX_HASHTAGS:
+        errors.append(f"{total} hashtags; Instagram allows at most {MAX_HASHTAGS}.")
+    return errors
+
+
+def validateDraftEdit(body):
+    """PATCH /content/drafts/{id} body -> {caption?, hashtags?} (only the
+    supplied ones). Combined limits are checked by the caller against the
+    merged draft (validateCaption)."""
+    if not isinstance(body, dict):
+        raise ValidationError(["body must be a JSON object."])
+    out, errors = {}, []
+    if "caption" in body:
+        v = body.get("caption")
+        if v is None:
+            v = ""
+        if not isinstance(v, str):
+            errors.append("caption must be text.")
+        else:
+            out["caption"] = v.strip()
+    if "hashtags" in body:
+        try:
+            out["hashtags"] = normalizeHashtags(body.get("hashtags"))
+        except ValidationError as e:
+            errors.extend(e.errors)
+    if not out and not errors:
+        errors.append("nothing to update: send caption and/or hashtags.")
+    if errors:
+        raise ValidationError(errors)
+    return out
+
+
+def validateRejectNote(body):
+    if body is None or not isinstance(body, dict):
+        raise ValidationError(["body must be a JSON object."])
+    note = body.get("note")
+    if note is None:
+        return ""
+    if not isinstance(note, str) or len(note.strip()) > MAX_REJECT_NOTE:
+        raise ValidationError([f"note must be text of at most {MAX_REJECT_NOTE} characters."])
+    return note.strip()
+
+
+def validateDraftForPublish(draft):
+    """Errors (list) that make a draft impossible to publish: unknown format,
+    wrong media count/type for the format, caption limits."""
+    errors = []
+    fmt = draft.get("format")
+    keys = draft.get("mediaKeys") or []
+    if fmt not in FORMATS:
+        errors.append(f"draft format must be one of {', '.join(FORMATS)}.")
+    if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+        errors.append("draft mediaKeys must be a list of S3 keys.")
+        keys = []
+    if not keys:
+        errors.append("draft has no media.")
+    elif fmt == FORMAT_REELS and (len(keys) != 1 or not isVideoKey(keys[0])):
+        errors.append("a REELS draft needs exactly one MP4 video.")
+    elif fmt == FORMAT_IMAGE and (len(keys) != 1 or isVideoKey(keys[0])):
+        errors.append("an IMAGE draft needs exactly one JPEG image.")
+    elif fmt == FORMAT_STORIES and len(keys) != 1:
+        errors.append("a STORIES draft needs exactly one image or video.")
+    elif fmt == FORMAT_CAROUSEL and not (MIN_CAROUSEL_ITEMS <= len(keys) <= MAX_CAROUSEL_ITEMS):
+        errors.append(f"a CAROUSEL draft needs {MIN_CAROUSEL_ITEMS}-{MAX_CAROUSEL_ITEMS} media items.")
+    for k in keys:
+        if not isVideoKey(k) and not k.lower().endswith(_IMAGE_EXTS):
+            errors.append(f"media {k.rsplit('/', 1)[-1][:60]!r}: Instagram needs JPEG images or MP4 video.")
+    try:
+        tags = normalizeHashtags(draft.get("hashtags"))
+    except ValidationError as e:
+        errors.extend(e.errors)
+        tags = []
+    if fmt != FORMAT_STORIES:
+        errors.extend(validateCaption(draft.get("caption"), tags))
+    return errors
+
+
+def canRequeueIdea(status):
+    """Regenerate re-queues the draft's Idea to `idea`. Refused only while
+    the idea is mid-generation (a second generation would race it)."""
+    return status != STATUS_GENERATING
 
 
 MAX_TOKEN_LEN = 4096  # bytes (UTF-8)

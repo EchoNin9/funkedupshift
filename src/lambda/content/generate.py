@@ -516,10 +516,67 @@ def _render(ownerSub, idea, attempt, deps, remainingMs=None):
 
     if ok:
         _ideaDone(ownerSub, ideaId, attempt, draftIds, commonWarnings + failures)
+        _notifyReadyDrafts(ownerSub, idea.get("accountId"), draftIds)
         return f"done:{ok}/{len(draftIds)}"
     ideas.markIdeaFailed(ownerSub, ideaId, attempt, "; ".join(failures)[:500] or "nothing to render",
                          warnings=commonWarnings, draftIds=draftIds)
     return "failed:all-drafts"
+
+
+# --- auto-publish hand-off (JIN-13) -------------------------------------------------
+#
+# When the account's autoPublish is on, every draft that reached
+# pending_approval is handed to the content API Lambda (async direct invoke,
+# publishing.isGenerateEvent), which runs publishing.onDraftReady with ITS
+# role: slot claims, the account token check and the social hand-off. This
+# worker only gets lambda:InvokeFunction on that one function -- no social,
+# SSM token or extra table access. The event carries ids only; the API
+# Lambda re-reads the draft and the account. With autoPublish off nothing is
+# sent and the drafts wait in the approval queue.
+
+CONTENT_API_FUNCTION = os.environ.get("CONTENT_API_FUNCTION", "")
+_lambda = None
+
+
+def _lambdaClient():
+    global _lambda
+    if _lambda is None:
+        import boto3
+        _lambda = boto3.client("lambda")
+    return _lambda
+
+
+def _autoPublishOn(ownerSub, accountId):
+    if not accountId:
+        return False
+    account = storage.getItem(ownerSub, storage.accountSk(accountId))
+    return bool(account) and account.get("entityType") == storage.ENTITY_ACCOUNT and account.get("autoPublish") is True
+
+
+def _notifyReadyDrafts(ownerSub, accountId, draftIds):
+    """Never raises: a failed notification leaves the drafts in the queue
+    for a manual approve, which is the safe default."""
+    try:
+        if not CONTENT_API_FUNCTION or not _autoPublishOn(ownerSub, accountId):
+            return 0
+        sent = 0
+        for draftId in draftIds:
+            draft = storage.getItem(ownerSub, storage.draftSk(draftId))
+            if not draft or draft.get("status") != models.STATUS_PENDING_APPROVAL:
+                continue
+            _lambdaClient().invoke(
+                FunctionName=CONTENT_API_FUNCTION,
+                InvocationType="Event",
+                Payload=json.dumps({
+                    "source": "fus-content-generate", "action": "draftReady",
+                    "ownerSub": ownerSub, "draftId": draftId,
+                }).encode(),
+            )
+            sent += 1
+        return sent
+    except Exception as e:  # noqa: BLE001
+        logger.warning("content draftReady notify failed (drafts stay in the queue): %s", type(e).__name__)
+        return 0
 
 
 def _ideaDone(ownerSub, ideaId, attempt, draftIds, warnings):

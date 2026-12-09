@@ -6,6 +6,7 @@ import { NavLink } from "react-router-dom";
 const LINKS = [
   { to: "/content/accounts", label: "Accounts" },
   { to: "/content/ideas", label: "Ideas" },
+  { to: "/content/approvals", label: "Approvals" },
   { to: "/content/settings", label: "Settings" },
 ];
 

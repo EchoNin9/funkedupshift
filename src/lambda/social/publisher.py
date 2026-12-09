@@ -16,7 +16,7 @@ via checkContainer() below, instead of the normal one-shot postId schedule.
 import logging
 from datetime import datetime, timedelta, timezone
 
-from social import alerts, media, scheduling, storage
+from social import alerts, content_bridge, media, scheduling, storage
 from social.publishers import PublishRequest, PublishResult, UnknownPublisherError, getPublisher
 
 logger = logging.getLogger(__name__)
@@ -113,13 +113,19 @@ def _buildPublishRequest(parent, target, PublisherClass=None):
         PublisherClass = getPublisher(platform)
     needsMediaBytes = getattr(PublisherClass, "needsMediaBytes", True)
 
+    # Content Studio posts (JIN-13) keep their media in the content bucket;
+    # every other post is unchanged (social bucket, same call shapes).
+    bucketKw = {}
+    if parent.get("mediaSource") == media.MEDIA_SOURCE_CONTENT:
+        bucketKw = {"bucket": media.bucketFor(media.MEDIA_SOURCE_CONTENT)}
+
     mediaItems = []
     for key in parent.get("mediaKeys") or []:
         item = {"key": key, "mimeType": _guessMimeType(key), "alt": altByKey.get(key, "")}
         if needsMediaBytes:
-            item["bytes"] = media.getBytes(key)
+            item["bytes"] = media.getBytes(key, **bucketKw)
         else:
-            item["url"] = media.presignGet(key, expiresIn=CONTAINER_MEDIA_URL_EXPIRES_SEC)
+            item["url"] = media.presignGet(key, expiresIn=CONTAINER_MEDIA_URL_EXPIRES_SEC, **bucketKw)
         mediaItems.append(item)
 
     def _onContainerCreated(containerId):
@@ -137,6 +143,12 @@ def _buildPublishRequest(parent, target, PublisherClass=None):
     )
 
 
+def _cancelledMidFlight(platform, accountId):
+    """Result for a target that was cancelled while this invocation was
+    working on it: nothing more is written, scheduled, or alerted."""
+    return {"platform": platform, "accountId": accountId, "status": storage.STATUS_CANCELLED, "skipped": True}
+
+
 def _handleFailure(parent, platform, accountId, errorMessage):
     """Shared failure ladder: increment attemptCount; retry the whole post
     via rescheduleOneShot if attempts remain, else mark this target failed
@@ -146,14 +158,26 @@ def _handleFailure(parent, platform, accountId, errorMessage):
     rather than rescheduling container checks forever)."""
     postId = parent["postId"]
     attemptCount = storage.incrementAttempt(postId, platform, accountId)
+    # Both writes refuse to overwrite a target a concurrent cancel already
+    # marked cancelled -- reviving it to pending would reschedule (and so
+    # publish) a post the user rejected.
     if attemptCount >= MAX_ATTEMPTS:
-        storage.updateTargetStatus(postId, platform, accountId, storage.STATUS_FAILED, lastError=errorMessage or "")
+        if not storage.updateTargetStatus(
+            postId, platform, accountId, storage.STATUS_FAILED,
+            expectedNotStatus=storage.STATUS_CANCELLED, lastError=errorMessage or "",
+        ):
+            return _cancelledMidFlight(platform, accountId)
+        content_bridge.notifyResult(parent, storage.STATUS_FAILED, error=errorMessage or "")
         return {
             "platform": platform, "accountId": accountId, "status": storage.STATUS_FAILED,
             "error": errorMessage, "attemptCount": attemptCount, "skipped": False,
         }
 
-    storage.updateTargetStatus(postId, platform, accountId, storage.STATUS_PENDING, lastError=errorMessage or "")
+    if not storage.updateTargetStatus(
+        postId, platform, accountId, storage.STATUS_PENDING,
+        expectedNotStatus=storage.STATUS_CANCELLED, lastError=errorMessage or "",
+    ):
+        return _cancelledMidFlight(platform, accountId)
     try:
         scheduling.rescheduleOneShot(postId, _retryTimeIso(), oldScheduleName=parent.get("scheduleName"))
     except Exception:  # noqa: BLE001 -- must never raise out of the handler
@@ -178,12 +202,14 @@ def _processTarget(parent, target):
         return {"platform": platform, "accountId": accountId, "status": target["status"], "skipped": True}
 
     claimed = storage.updateTargetStatus(
-        postId, platform, accountId, storage.STATUS_PUBLISHING, expectedNotStatus=storage.STATUS_PUBLISHED
+        postId, platform, accountId, storage.STATUS_PUBLISHING,
+        expectedNotStatus=(storage.STATUS_PUBLISHED, storage.STATUS_CANCELLED),
     )
     if not claimed:
         # Lost the race -- another invocation (a live schedule vs. the
-        # reconciliation sweep) already published this target.
-        return {"platform": platform, "accountId": accountId, "status": storage.STATUS_PUBLISHED, "skipped": True}
+        # reconciliation sweep) already published this target, or a cancel
+        # landed between our read and this claim. Either way: back off.
+        return {"platform": platform, "accountId": accountId, "status": "already_resolved", "skipped": True}
 
     try:
         PublisherClass = getPublisher(platform)
@@ -209,7 +235,8 @@ def _processTarget(parent, target):
         # statusKey (the sparse byStatusTime GSI is STATUS#pending only),
         # so a processing target is invisible to the overdue-pending sweep
         # and can't be republished mid-processing.
-        storage.markTargetProcessing(postId, platform, accountId, result.containerId, checkCount=1)
+        if not storage.markTargetProcessing(postId, platform, accountId, result.containerId, checkCount=1):
+            return _cancelledMidFlight(platform, accountId)
         try:
             scheduling.createContainerCheck(
                 postId, platform, accountId, _isoInSeconds(result.checkAfterSec), checkCount=1
@@ -228,6 +255,9 @@ def _processTarget(parent, target):
         storage.updateTargetStatus(
             postId, platform, accountId, storage.STATUS_PUBLISHED,
             permalink=result.permalink or "", platformPostId=result.platformPostId or "", lastError="",
+        )
+        content_bridge.notifyResult(
+            parent, storage.STATUS_PUBLISHED, permalink=result.permalink, platformPostId=result.platformPostId
         )
         return {"platform": platform, "accountId": accountId, "status": storage.STATUS_PUBLISHED, "skipped": False}
 
@@ -295,6 +325,10 @@ def checkContainer(postId, platform, accountId, checkCount):
         try:
             PublisherClass = getPublisher(platform)
             request = _buildPublishRequest(parent, target, PublisherClass)
+            # Serialise the go-live call against a concurrent cancel: the
+            # publisher takes this processing->publishing claim right before
+            # it makes the post live, and stops if the cancel got there first.
+            request.beforePublish = lambda: storage.claimProcessingTarget(postId, platform, accountId)
             result = PublisherClass().checkPending(request, containerId, checkCount)
         except UnknownPublisherError as e:
             result = PublishResult(ok=False, error=str(e))
@@ -308,6 +342,14 @@ def checkContainer(postId, platform, accountId, checkCount):
         # comes back IN_PROGRESS is pending=True AND ok=True; testing ok first
         # would mark the post published and stop polling on the very first
         # check, so the Reel would never actually be published.
+        if getattr(result, "aborted", False):
+            # Cancelled (or otherwise resolved) while we polled -- nothing was
+            # published and the target is no longer ours to write.
+            return {
+                "ok": True, "postId": postId, "platform": platform, "accountId": accountId,
+                "status": storage.STATUS_CANCELLED, "skipped": True, "aborted": True,
+            }
+
         if result.pending:
             if checkCount >= MAX_CONTAINER_CHECKS:
                 # Ceiling reached -- stop the container-check loop and fold
@@ -323,9 +365,14 @@ def checkContainer(postId, platform, accountId, checkCount):
                 return {"ok": True, "postId": postId, "parentStatus": derivedStatus, **outcome}
 
             nextCheckCount = checkCount + 1
-            storage.markTargetProcessing(
+            if not storage.markTargetProcessing(
                 postId, platform, accountId, result.containerId or containerId, checkCount=nextCheckCount
-            )
+            ):
+                # Cancelled while we polled: stop the check loop here.
+                return {
+                    "ok": True, "postId": postId, "platform": platform, "accountId": accountId,
+                    "status": storage.STATUS_CANCELLED, "skipped": True,
+                }
             try:
                 scheduling.createContainerCheck(
                     postId, platform, accountId, _isoInSeconds(result.checkAfterSec), checkCount=nextCheckCount
@@ -344,6 +391,9 @@ def checkContainer(postId, platform, accountId, checkCount):
             storage.updateTargetStatus(
                 postId, platform, accountId, storage.STATUS_PUBLISHED,
                 permalink=result.permalink or "", platformPostId=result.platformPostId or "", lastError="",
+            )
+            content_bridge.notifyResult(
+                parent, storage.STATUS_PUBLISHED, permalink=result.permalink, platformPostId=result.platformPostId
             )
             derivedStatus = storage.rollupParentStatus(postId)
             return {

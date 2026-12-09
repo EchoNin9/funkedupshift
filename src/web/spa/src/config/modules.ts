@@ -110,6 +110,7 @@ export const PUBLIC_MODULES: PublicModule[] = [
   { id: "investing", label: "Investing", path: "/investing", section: "financial", minRole: "user", visibility: canAccessInvesting, group: "modules", icon: ChartLineUp, description: "Watchlists and market data." },
   { id: "vehicles-expenses", label: "Vehicles Expenses", path: "/vehicles-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Car, description: "Log and track what your rides cost." },
   { id: "content-accounts", label: "Content Studio", path: "/content/accounts", section: "content", minRole: "user", visibility: canAccessContent, group: "modules", icon: InstagramLogo, description: "Manage the Instagram accounts you create content for." },
+  { id: "content-approvals", label: "Content Approvals", path: "/content/approvals", section: "content", minRole: "user", visibility: canAccessContent, group: "modules", launcher: false, icon: InstagramLogo, description: "Review, edit and approve generated drafts before they're scheduled." },
   { id: "general-expenses", label: "General expenses", path: "/general-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Receipt, description: "Everything else that hits the books." },
   { id: "tools", label: "URL Shortener", path: "/shortener", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: LinkSimple, description: "Mint short links for long URLs." },
   { id: "passwordgen", label: "Password Generator", path: "/password", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Key, description: "Generate strong, random passwords in your browser." },
@@ -271,6 +272,7 @@ const MODULE_GROUPS: ModuleGroup[] = [
     getLinks: () => [
       { path: "/content/accounts", label: "Accounts" },
       { path: "/content/ideas", label: "Ideas" },
+      { path: "/content/approvals", label: "Approvals" },
       { path: "/content/settings", label: "Settings" },
     ],
   },

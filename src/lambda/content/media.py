@@ -267,3 +267,33 @@ def uploadStream(fileobj, key, contentType, metadata=None):
     if metadata:
         extra["Metadata"] = metadata
     _client().upload_fileobj(fileobj, BUCKET, key, ExtraArgs=extra)
+
+
+# --- Draft media previews for the approval queue (JIN-13) ------------------------
+
+
+def isOwnedKey(ownerSub, key):
+    """Media keys must live under content/{ownerSub}/ and contain no '..'
+    -- the same check the social side repeats before publishing."""
+    return (
+        isinstance(key, str) and bool(ownerSub)
+        and key.startswith(f"content/{ownerSub}/") and ".." not in key
+    )
+
+
+def previewMedia(draft):
+    """[{key, url, mimeType}] for the draft's mediaKeys (owner-scoped keys
+    only; anything else, or a key that can't be signed, is skipped)."""
+    from content import models  # local: models has no media dependency
+
+    out = []
+    owner = draft.get("ownerSub")
+    if not BUCKET:
+        return out
+    for key in draft.get("mediaKeys") or []:
+        if not isOwnedKey(owner, key):
+            continue
+        url = viewUrl(key)
+        if url:
+            out.append({"key": key, "url": url, "mimeType": models.mimeTypeForKey(key)})
+    return out
