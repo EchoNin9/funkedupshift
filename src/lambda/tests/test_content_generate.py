@@ -567,3 +567,65 @@ def test_draft_ready_skips_failed_drafts_and_never_fails_generation(genEnv, monk
     out = generate.process({"ownerSub": ALICE, "ideaId": idea2["ideaId"], "attempt": 1},
                            deps=Recorder(brollProvider=FakeBroll()).deps)
     assert out == "done:4/4"
+
+
+# --- JIN-90: placeholders must survive REAL boto3 expression building ---------------
+#
+# The fakes above take the condition object as-is, so they never saw boto3
+# name its placeholders #n0/:v0 and merge them over the caller's: `:v0`
+# (mediaKeys) went out as "generating". These tests run boto3's own
+# condition builder and serializer and capture the wire request at
+# before-send (no network, no credentials used).
+
+
+def _realTable(captured):
+    import boto3
+    from botocore.awsrequest import AWSResponse
+
+    class _Body:
+        def stream(self, **kw):
+            yield b"{}"
+
+    def send(request, **kw):
+        captured.append(json.loads(request.body))
+        return AWSResponse(request.url, 200, {}, _Body())
+
+    res = boto3.resource("dynamodb", region_name="us-east-1", aws_access_key_id="testing",
+                         aws_secret_access_key="testing")
+    res.meta.client.meta.events.register("before-send.dynamodb", send)
+    return res.Table("fus-content-test")
+
+
+def test_finish_draft_sends_media_keys_list_through_real_boto3(monkeypatch):
+    captured = []
+    monkeypatch.setattr(storage, "_tbl", lambda: _realTable(captured))
+    keys = [f"content/{ALICE}/drafts/d1/reel.mp4"]
+    generate._finishDraft(ALICE, "d1", {"mediaKeys": keys, "usedMedia": [], "warnings": []}, [])
+
+    [req] = captured
+    names, values = req["ExpressionAttributeNames"], req["ExpressionAttributeValues"]
+    sets = dict(part.split(" = ") for part in req["UpdateExpression"].split(" REMOVE ")[0][4:].split(", "))
+    byAttr = {names[n]: values[v] for n, v in sets.items()}
+    assert byAttr["mediaKeys"] == {"L": [{"S": keys[0]}]}
+    assert byAttr["status"] == {"S": models.STATUS_PENDING_APPROVAL}
+    # The condition still checks status == generating, with its own value.
+    condName, condValue = req["ConditionExpression"].split(" = ")
+    assert names[condName] == "status" and values[condValue] == {"S": models.STATUS_GENERATING}
+    assert len(set(names)) == len(sets) + 1 and len(set(values)) == len(sets) + 1
+
+
+def test_update_item_refuses_placeholders_the_condition_builder_owns(monkeypatch):
+    from boto3.dynamodb.conditions import Attr
+
+    captured = []
+    monkeypatch.setattr(storage, "_tbl", lambda: _realTable(captured))
+    for kwargs in ({"ExpressionAttributeValues": {":v0": ["k"]}, "UpdateExpression": "SET mediaKeys = :v0"},
+                   {"ExpressionAttributeNames": {"#n1": "mediaKeys"}, "ExpressionAttributeValues": {":k": ["k"]},
+                    "UpdateExpression": "SET #n1 = :k"}):
+        with pytest.raises(ValueError, match="collide"):
+            storage.updateItem(ALICE, "DRAFT#d1", ConditionExpression=Attr("status").eq("generating"), **kwargs)
+    assert captured == []
+    # A string condition has no generated placeholders: :v0 is the caller's own.
+    storage.updateItem(ALICE, "DRAFT#d1", UpdateExpression="SET mediaKeys = :v0",
+                       ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":v0": ["k"]})
+    assert captured[0]["ExpressionAttributeValues"] == {":v0": {"L": [{"S": "k"}]}}

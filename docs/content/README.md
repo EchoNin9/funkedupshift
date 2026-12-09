@@ -124,7 +124,7 @@ All routes need a JWT plus the access gate above.
 | `GET /content/ideas`, `GET /content/drafts` | optional `?accountId=`, `?status=a,b`; admin `?all=true` / `?ownerSub=`. Drafts include `media: [{key, url, mimeType}]` (presigned GET, 1 h) |
 | `GET /content/ideas/{ideaId}`, `GET /content/drafts/{draftId}` | |
 | `PATCH /content/drafts/{draftId}` | `{caption?, hashtags?}` while `pending_approval` (409 otherwise) |
-| `POST /content/drafts/{draftId}/approve` | schedule the next free slot and hand off to social; 409 (status / no token / no slot), 502 (hand-off failed: draft back in the queue with `error`) |
+| `POST /content/drafts/{draftId}/approve` | schedule the next free slot and hand off to social; 400 with `errors` (unpublishable draft, e.g. `mediaKeys` not a non-empty list of S3 keys: never handed to social), 409 (status / no token / no slot), 502 (hand-off failed: draft back in the queue with `error`) |
 | `POST /content/drafts/{draftId}/reject` | `{note?}` (≤ 1000 chars) from `pending_approval`, `approved` or `scheduled` (the last two cancel the social post by `socialPostId` first; 409 if already publishing/published) |
 | `POST /content/drafts/{draftId}/regenerate` | reject (if pending) and send the draft's Idea back to `idea` **awaiting a new script** (`scriptPack` cleared, kept as `previousScriptPack`), so the scriptwriter writes a fresh pack and generation re-runs; 409 if scheduled (reject first), no idea, or the idea is `generating` / changed meanwhile (the idea is re-queued first; if the draft write then fails the idea is put back). Other drafts of the same idea are left as they are |
 
@@ -547,7 +547,10 @@ run lists ideas awaiting a script, writes a pack for up to 5 of them
   (`content.scriptpack`) locally plus the house rules the server doesn't
   enforce (15–25 hashtags, caption ends with a funkedupshift.com call to
   action, AI-visuals disclosure, no engagement bait = errors; brand tag,
-  aspect ratio in image prompts, voiceover/shot timing = warnings). `submit`
+  aspect ratio in image prompts, voiceover/shot timing, a pack without a
+  `reel` or without a feed post (`image` or `carousel`) = warnings). Every
+  pack should yield a Reel plus an image or carousel feed post, for every
+  content type (slop: Reel + single image + Story). `submit`
   refuses on any error and re-checks that the idea is still `idea` with no
   pack. One retry on 5xx or network errors, never on 4xx. Exit codes: 0 ok,
   1 validation / usage / HTTP 4xx, 2 config / network / redirect / HTTP 5xx,

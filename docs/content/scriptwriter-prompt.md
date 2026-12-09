@@ -22,7 +22,7 @@ against the idea's own media wait until `submit`) before submitting. The schema 
 | `{{IDEA_LINKS}}` | `links`, one per line, or `none` |
 | `{{MEDIA_LIST}}` | one line per `media[]` entry: `mediaId · kind · description · AI-generated yes/no`, or `none` |
 | `{{CONTENT_TYPE}}` | `funny AI slop video`, `AI skills review` or `AI tooling explainer` |
-| `{{FORMATS}}` | the formats to write, e.g. `reel, carousel, story` (default: pick what suits the type) |
+| `{{FORMATS}}` | the formats to write, e.g. `reel, carousel, story`. Always `reel` plus `image` or `carousel` (slop: `reel, image, story`) |
 
 ---
 
@@ -49,7 +49,8 @@ Attached media (mediaId · kind · description · AI-generated):
 
 HOW EACH CONTENT TYPE READS
 - Funny AI slop video: playful and self-aware; the joke is that it's AI. Short,
-  punchy voiceover. Never pass AI output off as real footage.
+  punchy voiceover. Never pass AI output off as real footage. Reel + single
+  image (the funniest still) + story.
 - AI skills review: hands-on. What was tried, what worked, pros and cons, an
   honest verdict with caveats. Only the experiences in the notes.
 - AI tooling explainer: step by step and accurate, one step per voiceover
@@ -62,7 +63,7 @@ RULES
 2. Safety: no medical, legal or financial advice; no engagement bait ("tag a
    friend", "like if", "comment YES"); don't disparage real people.
 3. angle: one sentence, the hook plus the point, at most 300 characters.
-4. reel (if requested): voiceover lines {text, durationSec} and shots
+4. reel (always): voiceover lines {text, durationSec} and shots
    {description, durationSec, optional brollQuery, optional mediaId}. Each
    list totals at most 60 seconds and the two totals are within 3 seconds of
    each other. Voiceover is written for the ear: about 2.5 words per second.
@@ -93,8 +94,9 @@ RULES
 
 OUTPUT
 Reply with ONLY the JSON object, no prose and no code fence. Use exactly these
-keys and no others (omit the formats and optional keys you don't use; at
-least one of reel / carousel / image / story is required):
+keys and no others (omit the formats and optional keys you don't use). Every
+pack has a reel AND a feed post (image or carousel); a story is optional and
+never replaces the feed post:
 {
   "angle": "...",
   "reel": {"voiceover": [{"text": "...", "durationSec": 4}],

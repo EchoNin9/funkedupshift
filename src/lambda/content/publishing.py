@@ -246,9 +246,13 @@ def approveDraft(draft, account, actor=APPROVED_BY_USER):
     status = draft.get("status")
     if status != models.STATUS_PENDING_APPROVAL:
         raise PublishError(f"only a draft awaiting approval can be approved (status: {status})", 409)
+    # validateDraftForPublish refuses mediaKeys that aren't a non-empty list
+    # of strings (e.g. the "generating" string JIN-90 stored): such a draft
+    # is a 400 here and never reaches social.
     errors = models.validateDraftForPublish(draft)
     owner = draft["ownerSub"]
-    for key in draft.get("mediaKeys") or []:
+    keys = draft.get("mediaKeys")
+    for key in keys if isinstance(keys, list) else []:
         if isinstance(key, str) and not media.isOwnedKey(owner, key):
             errors.append("draft media must be stored under the owner's content/ prefix.")
             break

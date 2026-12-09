@@ -388,11 +388,14 @@ def _finishDraft(ownerSub, draftId, result, commonWarnings):
         "generatedAt": _now(),
         "updatedAt": _now(),
     }
-    names = {f"#f{i}": k for i, k in enumerate(fields)}
-    values = {f":v{i}": v for i, v in enumerate(fields.values())}
+    # Placeholders must not be #n<i> / :v<i>: boto3 names the condition
+    # object's placeholders that way and merges them over ours, so `:v0`
+    # (mediaKeys) was silently stored as "generating" (JIN-90).
+    names = {f"#fd{i}": k for i, k in enumerate(fields)}
+    values = {f":fd{i}": v for i, v in enumerate(fields.values())}
     storage.updateItem(
         ownerSub, storage.draftSk(draftId),
-        UpdateExpression="SET " + ", ".join(f"#f{i} = :v{i}" for i in range(len(fields))) + " REMOVE failureReason",
+        UpdateExpression="SET " + ", ".join(f"#fd{i} = :fd{i}" for i in range(len(fields))) + " REMOVE failureReason",
         ConditionExpression=Attr("status").eq(models.STATUS_GENERATING),
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,

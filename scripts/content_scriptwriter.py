@@ -337,9 +337,17 @@ def houseRules(pack, idea=None):
         if not _ASPECT_RE.search(p):
             warnings.append(f"imagePrompts[{i}] should state the aspect ratio (4:5 for feed, 9:16 for Reel/Story).")
 
+    # Every idea should yield a Reel AND a feed post (single image or
+    # carousel); a Story doesn't count as the feed post.
+    if not pack.get("reel"):
+        warnings.append("formats: every pack should include a `reel` (plus an `image` or `carousel`).")
+    if not (pack.get("image") or pack.get("carousel")):
+        warnings.append("formats: no feed post; add a single `image` or a `carousel` next to the reel "
+                        "(a story alone doesn't count).")
+
     reel = pack.get("reel")
     if reel:
-        vo = sum(x["durationSec"] for x in reel.get("voiceover") or [])
+        vo =sum(x["durationSec"] for x in reel.get("voiceover") or [])
         shots = sum(x["durationSec"] for x in reel.get("shots") or [])
         if abs(vo - shots) > 3:
             warnings.append(f"reel: voiceover totals {vo:g}s but shots total {shots:g}s; keep them within ~3s.")

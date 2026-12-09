@@ -19,9 +19,10 @@ Uses the boto3 resource Table API (auto marshalling), same as
 lipsync/storage.py and social/storage.py.
 """
 import os
+import re
 from decimal import Decimal
 
-from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.conditions import Attr, ConditionBase, Key
 
 CONTENT_TABLE = os.environ.get("CONTENT_TABLE", "")
 
@@ -275,10 +276,28 @@ def driveFileSk(accountId, fileId):
     return f"DRIVEFILE#{accountId}#{fileId}"
 
 
+_BUILDER_PLACEHOLDER = re.compile(r"^(#n|:v)\d+$")
+
+
+def _assertNoBuilderPlaceholders(kwargs):
+    if not isinstance(kwargs.get("ConditionExpression"), ConditionBase):
+        return
+    clash = sorted(k for k in list(kwargs.get("ExpressionAttributeNames") or {})
+                   + list(kwargs.get("ExpressionAttributeValues") or {}) if _BUILDER_PLACEHOLDER.match(k))
+    if clash:
+        raise ValueError(f"expression placeholder(s) {clash} collide with the condition "
+                         "builder's #n*/:v* names; rename them")
+
+
 def updateItem(ownerSub, sk, **kwargs):
     """Thin pass-through to Table.update_item on one owner's item. Callers
     pass UpdateExpression / ConditionExpression (boto3 conditions objects) /
-    ExpressionAttributeValues; values go through toDynamo (no raw floats)."""
+    ExpressionAttributeValues; values go through toDynamo (no raw floats).
+
+    With a condition OBJECT, boto3 names its placeholders #n0.. / :v0.. and
+    merges them over the caller's, so a caller `:v0` is silently replaced
+    (JIN-90). Such names are refused here instead."""
+    _assertNoBuilderPlaceholders(kwargs)
     if "ExpressionAttributeValues" in kwargs:
         kwargs["ExpressionAttributeValues"] = toDynamo(kwargs["ExpressionAttributeValues"])
     return _tbl().update_item(Key={"PK": ownerPk(ownerSub), "SK": sk}, **kwargs)

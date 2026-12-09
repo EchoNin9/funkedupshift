@@ -105,6 +105,7 @@ only print a message.
 | `angle`: one sentence, the hook and the point, ≤ 300 chars | schema |
 | Reel ≤ 60 s total. `voiceover` lines (`text`, `durationSec`) and `shots` (`description`, `durationSec`, optional `brollQuery`, `mediaId` only for idea media). Voiceover and shots totals within ~3 s of each other | schema + WARNING |
 | Carousel 1–10 slides (`heading` ≤ 120, `body` ≤ 600). Single image: `heading` + `body` copy. Story `text` ≤ 250 | schema |
+| Every pack has a `reel` plus a feed post: a single `image` or a `carousel` (a Story doesn't count) | WARNING |
 | Caption ends with a call to action mentioning **funkedupshift.com** (only a `Visuals: AI-generated` line may follow it) | ERROR |
 | **15–25 hashtags** after de-duplication (the server allows 0–30) | ERROR |
 | Mix broad, niche and brand tags; include `#funkedupshift` | WARNING |
@@ -138,16 +139,22 @@ The CLI can't check everything. These rules are yours to follow:
 
 ## Content types
 
+**Every pack, whatever the type, has a `reel` plus a feed post: a single `image` or a
+`carousel`.** Each idea must produce at least one Reel and one image or carousel post, so a
+pack with only a Reel and a Story falls short. `validate` warns when the feed post is
+missing. A Story is an extra on top, never a replacement for the feed post.
+
 - **Funny AI "slop" videos.**
   - Playful and self-aware: the joke is that it's AI.
   - Lean on the clip or images, with short punchy voiceover.
   - Always disclose AI visuals.
-  - Usually Reel + Story. Don't try to pass AI output off as real footage.
+  - Reel + single image (the funniest still, with a one-line `heading`) + Story. Don't try
+    to pass AI output off as real footage.
 - **AI skills reviews.**
   - Hands-on: what was tried, what worked, pros and cons, and an honest verdict with the
     caveats.
   - Only the experiences in the notes. Don't invent benchmarks or results.
-  - Reel + carousel (one pro/con per slide) work well.
+  - Reel + carousel (one pro/con per slide).
 - **AI tooling explainers.**
   - Step by step and accurate: one step per voiceover line, shot and slide.
   - Name only features the notes or links confirm.
