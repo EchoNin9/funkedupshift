@@ -28,10 +28,45 @@ RELOAD_EVERY = 120.0  # seconds between page reloads while waiting for a render
 READY, RENDERING, NOT_FOUND = "ready", "rendering", "not_found"
 
 
+LOGIN_COMMAND = "python -m scripts.sonovid_worker login --interactive"
+
+
+def session_expired_message(state_dir):
+    """Exit-3 text when there is no usable session (login is SSO: only the owner can renew it)."""
+    return (f"sonovid.ai session missing or expired (state dir {state_dir}). Run `{LOGIN_COMMAND}` and sign in "
+            "by hand; if this run uses another user or $HOME, set SONOVID_STATE_DIR to the directory used for login.")
+
+
+def _int(s):
+    return int(s.replace(",", ""))
+
+
+def _shows_usage(text):
+    return re.search(S.CREDIT_USAGE_REGEX, text, re.I) is not None
+
+
 def parse_credits(text):
-    """'1,250 credits' -> 1250; None unless the text has the "N credits" shape."""
-    m = re.search(S.CREDIT_BALANCE_REGEX, text or "", re.I)
-    return int(m.group(1).replace(",", "")) if m else None
+    """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None unless the text has the "N credits" shape.
+
+    None whenever the text says "used" anywhere: a usage count must never be read as the balance."""
+    text = text or ""
+    if _shows_usage(text):
+        return None
+    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
+    if m:
+        return _int(m.group(1))
+    m = re.search(S.CREDIT_BALANCE_REGEX, text, re.I)
+    return _int(m.group(1)) if m else None
+
+
+def parse_credit_allowance(text):
+    """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total or says "used"."""
+    text = text or ""
+    if _shows_usage(text):
+        return None
+    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
+    total = _int(m.group(2)) if m else 0
+    return total if total > 0 else None
 
 
 def normalize_prompt(text):
@@ -191,7 +226,7 @@ class SonovidSite:
         if self._logged_in and self.login_wall_visible():
             shot = self.screenshot("login-wall")
             raise AuthError("sonovid.ai showed a login wall mid-run (session expired or logged out). "
-                            "Run `login` / `login --interactive`." + (f" (screenshot: {shot})" if shot else ""))
+                            f"Run `{LOGIN_COMMAND}`." + (f" (screenshot: {shot})" if shot else ""))
 
     # --- session -------------------------------------------------------------
     def is_logged_in(self, timeout_ms=10_000):
@@ -202,11 +237,8 @@ class SonovidSite:
         if self.is_logged_in():
             self._logged_in = True
             return
-        if not allow_login:
-            raise AuthError("sonovid.ai session missing or expired. Run `login` (or `login --interactive`).")
-        if not self.cfg.login:
-            raise AuthError("sonovid.ai session missing or expired and SONOVID_LOGIN is not set. "
-                            "Run `login --interactive` or set SONOVID_LOGIN.")
+        if not allow_login or not self.cfg.login:
+            raise AuthError(session_expired_message(self.cfg.state_dir))
         log.info("session expired or missing; logging in")
         self._login(*self.cfg.login)
         if not self.is_logged_in(20_000):
@@ -260,6 +292,15 @@ class SonovidSite:
         if value is None:
             raise SelectorError("credit balance unreadable: no 'N credits' text in selectors.CREDIT_BALANCE")
         return value
+
+    def read_credit_allowance(self):
+        """The plan's credit total if the balance element shows one ("N / M credits"), else None. Never raises."""
+        if not self._visible(S.CREDIT_BALANCE):
+            return None
+        try:
+            return parse_credit_allowance(self.page.locator(S.CREDIT_BALANCE).first.inner_text())
+        except self._PWError:
+            return None
 
     def missing_selectors(self):
         return [name for name, sel in S.HEALTHCHECK_SELECTORS.items() if not self._wait_visible(sel, 10_000)]

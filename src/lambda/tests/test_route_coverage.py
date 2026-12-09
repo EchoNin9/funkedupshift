@@ -46,6 +46,7 @@ HANDLERS: list[tuple[Path, set[tuple[str, str]]]] = [
     (LAMBDA_DIR / "lipsync" / "routes.py", set()),
     (LAMBDA_DIR / "feeds" / "routes.py", set()),
     (LAMBDA_DIR / "content" / "routes.py", set()),
+    (LAMBDA_DIR / "wevideo" / "routes.py", set()),
     # JIN-12 machine-client API (token-authenticated, gateway auth NONE)
     (LAMBDA_DIR / "content" / "machine.py", set()),
 ]

@@ -336,3 +336,40 @@ def test_read_credits(tmp_path):
     site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("1,250 credits")]}}})
     site.page.url = S.GENERATE_URL
     assert site.read_credits() == 1250
+
+
+def test_read_credit_allowance(tmp_path):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("750 / 7,500 credits")]}}})
+    site.page.url = S.GENERATE_URL
+    assert site.read_credits() == 750 and site.read_credit_allowance() == 7500
+
+
+def test_read_credits_usage_text_is_unreadable(tmp_path):
+    # "Used 6,750 / 7,500 credits" must never become balance 6750 / allowance 7500
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("Used 6,750 / 7,500 credits")]}}})
+    site.page.url = S.GENERATE_URL
+    with pytest.raises(SelectorError):
+        site.read_credits()
+    assert site.read_credit_allowance() is None
+
+
+def test_read_credit_allowance_absent_is_none_not_an_error(tmp_path):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl("1,250 credits")]}}})
+    site.page.url = S.GENERATE_URL
+    assert site.read_credit_allowance() is None
+    site.page.url = "about:blank"  # element gone
+    assert site.read_credit_allowance() is None
+
+
+@pytest.mark.parametrize("allow_login", [True, False])  # run / healthcheck
+def test_expired_session_without_sonovid_login_is_auth_with_the_interactive_command(tmp_path, allow_login):
+    site = _site(tmp_path, {S.GENERATE_URL: {"dom": {(None, S.LOGIN_OPEN_BUTTON): [FakeEl("Sign in")]}}},
+                 logged_in=False)
+    site.is_logged_in = lambda timeout_ms=0: site._visible(S.LOGGED_IN_MARKER)  # no 10 s wait on the fake
+    assert site.cfg.login is None
+    with pytest.raises(AuthError) as e:
+        site.ensure_session(allow_login=allow_login)
+    msg = str(e.value)
+    assert "python -m scripts.sonovid_worker login --interactive" in msg
+    assert str(tmp_path) in msg and "SONOVID_STATE_DIR" in msg and "\n" not in msg
+    assert not any(ev[0] in ("type", "fill") for ev in site.page.events)  # never tried to log in

@@ -93,6 +93,11 @@ output "cognitoHostedUiUrl" {
   value       = length(var.cognitoDomainPrefix) > 0 ? "https://${var.cognitoDomainPrefix}.auth.${var.awsRegion}.amazoncognito.com" : ""
 }
 
+output "googleSsoEnabled" {
+  description = "True when Google federation is configured on the Cognito app client (written to the SPA's config.js)."
+  value       = local.googleSsoEnabled
+}
+
 output "apiInvokeUrl" {
   description = "API Gateway HTTP API invoke URL (for frontend)."
   value       = aws_apigatewayv2_stage.default.invoke_url
@@ -161,4 +166,14 @@ output "contentTableName" {
 output "contentMediaBucketName" {
   description = "Private S3 bucket for Content Studio media (keys content/{sub}/...)"
   value       = aws_s3_bucket.contentMedia.bucket
+}
+
+output "wevideoTableName" {
+  description = "DynamoDB table for the WeVideo module (infra/wevideo.tf)."
+  value       = aws_dynamodb_table.wevideo.name
+}
+
+output "wevideoMediaBucketName" {
+  description = "S3 bucket for WeVideo uploads and copied renders (infra/wevideo.tf)."
+  value       = aws_s3_bucket.wevideoMedia.bucket
 }
