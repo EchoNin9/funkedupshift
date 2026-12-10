@@ -30,6 +30,14 @@ READY, RENDERING, NOT_FOUND = "ready", "rendering", "not_found"
 
 LOGIN_COMMAND = "python -m scripts.sonovid_worker login --interactive"
 
+TYPING_TIMEOUT_MARGIN_MS = 30_000
+TYPING_OVERHEAD_PER_KEY_MS = 50  # Playwright key round-trips + page re-render; does not shrink with the delay
+
+
+def typing_timeout_ms(text, delay_ms):
+    """Timeout for typing `text` at `delay_ms` per key: (delay + overhead) per key, + 50%, + 30 s."""
+    return int(len(text) * (delay_ms + TYPING_OVERHEAD_PER_KEY_MS) * 1.5) + TYPING_TIMEOUT_MARGIN_MS
+
 
 def session_expired_message(state_dir):
     """Exit-3 text when there is no usable session (login is SSO: only the owner can renew it)."""
@@ -145,6 +153,16 @@ class SonovidSite:
         a, b = self.cfg.action_delay
         self.sleep(self.rng.uniform(lo if lo is not None else a, hi if hi is not None else b))
 
+    def _type(self, box, text, lo_ms, hi_ms):
+        """Type `text` key by key at a random human-like per-key delay.
+
+        Playwright's default action timeout (30 s) covers the whole call, so a
+        long prompt typed at ~70 ms/key would time out half-way. Budget the
+        delay plus a fixed per-key overhead, +50%, +30 s (typing_timeout_ms).
+        """
+        delay = self.rng.uniform(lo_ms, hi_ms)
+        box.press_sequentially(text, delay=delay, timeout=typing_timeout_ms(text, delay))
+
     def _visible(self, selector, root=None):
         try:
             return (root or self.page).locator(selector).first.is_visible()
@@ -258,7 +276,7 @@ class SonovidSite:
         email_box = self._require("LOGIN_EMAIL_INPUT")
         self.pause()
         email_box.click()
-        email_box.press_sequentially(email, delay=self.rng.uniform(50, 120))
+        self._type(email_box, email, 50, 120)
         pw_box = self._require("LOGIN_PASSWORD_INPUT")
         self.pause()
         pw_box.fill(password)
@@ -397,7 +415,7 @@ class SonovidSite:
         box = self._require("PROMPT_INPUT")
         self.pause()
         box.click()
-        box.press_sequentially(prompt, delay=self.rng.uniform(25, 70))
+        self._type(box, prompt, 25, 70)
         self.pause()
         button = self._require("GENERATE_BUTTON")
         if not button.is_enabled():

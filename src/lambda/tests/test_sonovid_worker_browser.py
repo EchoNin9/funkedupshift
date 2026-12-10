@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.sonovid_worker import config  # noqa: E402
 from scripts.sonovid_worker import selectors as S  # noqa: E402
-from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, SonovidSite  # noqa: E402
+from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, SonovidSite, typing_timeout_ms  # noqa: E402
 from scripts.sonovid_worker.errors import (  # noqa: E402
     AuthError, ChallengeError, LowCreditsError, RenderFailed, SelectorError)
 
@@ -76,7 +76,8 @@ class FakeLocator:
     def get_attribute(self, name):
         return self._el().attrs.get(name)
 
-    def press_sequentially(self, text, delay=None):
+    def press_sequentially(self, text, delay=None, timeout=None):
+        self.page.typing.append({"text": text, "delay": delay, "timeout": timeout})
         self.page.events.append(("type", self.key[1], text))
 
     def fill(self, text):
@@ -99,6 +100,7 @@ class FakePage:
         self.routes = routes
         self.url = "about:blank"
         self.events = []
+        self.typing = []
 
     def _route(self):
         return self.routes.get(self.url, {})
@@ -191,6 +193,21 @@ def test_before_click_runs_before_generate_click_and_ref_is_returned(tmp_path):
     events = [e for e in site.page.events if e[0] in ("before_click", "type") or e == ("click", S.GENERATE_BUTTON)]
     assert events == [("type", S.PROMPT_INPUT, PROMPT), ("before_click",), ("click", S.GENERATE_BUTTON)]
     assert ref == NEW
+
+
+def test_long_prompt_typing_timeout_covers_the_typing_time(tmp_path):
+    # JIN-16: a real 406-char prompt timed out at Playwright's default 30 s.
+    # Budget at least 50 ms/key of Playwright overhead on top of the delay,
+    # even at the lowest delay and the 2000-char prompt cap.
+    long_prompt = ("x" * 99 + " ") * 20  # 2000 chars
+    site = _site(tmp_path, _generator())
+    site.submit(long_prompt, before_click=lambda: None)
+    (typed,) = site.page.typing
+    assert typed["text"] == long_prompt
+    assert 25 <= typed["delay"] <= 70
+    assert typed["timeout"] >= len(long_prompt) * (typed["delay"] + 50) + 30_000
+    assert typing_timeout_ms("x" * 2000, 25) >= 2000 * (25 + 50) + 30_000
+    assert typing_timeout_ms("x" * 406, 70) >= 406 * (70 + 50) + 30_000
 
 
 def test_submit_without_creation_url_returns_none(tmp_path):
