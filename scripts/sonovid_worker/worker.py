@@ -256,7 +256,8 @@ class Worker:
         self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
         if misses >= cap:
             raise SelectorError(f"idea {idea}: our creation was not found on /creations after {misses} runs "
-                                "(selectors.CREATION_ITEM?). It stays 'submitted'; nothing will be resubmitted")
+                                "(selectors.CREATION_CARD / CREATION_CARD_PROMPT / FULL_PROMPT_TEXT?). "
+                                "It stays 'submitted'; nothing will be resubmitted")
         log.info("idea %s: our creation is not listed yet (%d/%d); will look again next run", idea, misses, cap)
         return False
 

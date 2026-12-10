@@ -81,14 +81,27 @@ def normalize_prompt(text):
     return " ".join((text or "").split()).lower()
 
 
-def _same_url(a, b):
-    def norm(u):
-        return (u or "").split("#")[0].split("?")[0].rstrip("/")
-    return bool(a and b) and norm(a) == norm(b)
+_ELLIPSIS = ("...", "…")
+_CREATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 
 
-def is_creation_url(url):
-    return bool(url) and url.startswith(S.BASE_URL + S.CREATION_PATH_PREFIX)
+def is_creation_id(ref):
+    """A sonovid.ai creation id as shown on its card ("ID: cmx…"). Older ledgers may hold URLs: not ids."""
+    return bool(ref) and bool(_CREATION_ID_RE.match(ref))
+
+
+def preview_match(preview, want):
+    """(may_match, cut) for a card's prompt preview against the full prompt `want` (both normalised).
+
+    The card shows the prompt cut to ~60 chars plus "..."; a cut preview can
+    only rule a card out, never in (the full prompt is checked in the dialog).
+    """
+    cut = preview.endswith(_ELLIPSIS)
+    if not cut:
+        return preview == want, False
+    head = preview[:-3] if preview.endswith("...") else preview[:-1]
+    head = head.rstrip()
+    return bool(head) and want.startswith(head), True
 
 
 class SonovidSite:
@@ -101,6 +114,7 @@ class SonovidSite:
         self.page = None
         self._blocked = None
         self._logged_in = False
+        self._ready = None  # (creation id, card locator) after wait_for_render() -> READY
 
     # --- lifecycle -----------------------------------------------------------
     def __enter__(self):
@@ -324,75 +338,112 @@ class SonovidSite:
         return [name for name, sel in S.HEALTHCHECK_SELECTORS.items() if not self._wait_visible(sel, 10_000)]
 
     # --- creations ------------------------------------------------------------
-    def _card_ref(self, item):
-        href = item.get_attribute("href")
-        if href:
-            return href if href.startswith("http") else S.BASE_URL + href
-        cid = item.get_attribute(S.CREATION_ID_ATTR)
-        return S.BASE_URL + S.CREATION_PATH_PREFIX + cid if cid else None
+    def _cards(self):
+        """The newest creation cards on the CURRENT page (call after goto(CREATIONS_URL))."""
+        self._wait_visible(S.CREATION_CARD, 15_000)
+        items = self.page.locator(S.CREATION_CARD)
+        return [items.nth(i) for i in range(min(items.count(), S.CREATIONS_SCAN_LIMIT))]
 
-    def _matching_refs(self, prompt):
-        """Refs of cards on the CURRENT page whose text contains the FULL normalised prompt."""
+    def _card_id(self, card):
+        try:
+            cid = (card.locator(S.CREATION_CARD_ID).first.inner_text() or "").strip()
+        except self._PWError:
+            return None
+        return cid if is_creation_id(cid) else None
+
+    def _full_prompt(self, card):
+        """Open the card's "View full prompt" dialog, read the whole prompt, close it."""
+        try:
+            button = card.locator(S.FULL_PROMPT_BUTTON).first
+            self.pause(0.5, 1.5)
+            button.click()
+        except self._PWError:
+            raise self._ui_changed("selectors.FULL_PROMPT_BUTTON not clickable on a creation card") from None
+        text = self._require("FULL_PROMPT_TEXT", 10_000).inner_text()
+        self.pause(0.3, 1.0)
+        self._require("FULL_PROMPT_CLOSE", 5_000).click()
+        return text
+
+    def _matching_cards(self, prompt):
+        """[(creation id or None, card)] on the CURRENT page whose FULL prompt equals `prompt` (normalised)."""
         want = normalize_prompt(prompt)
-        items = self.page.locator(S.CREATION_ITEM)
         out = []
-        for i in range(min(items.count(), S.CREATIONS_SCAN_LIMIT)):
-            item = items.nth(i)
+        if not want:
+            return out
+        for card in self._cards():
             try:
-                text = normalize_prompt(item.inner_text())
+                preview = normalize_prompt(card.locator(S.CREATION_CARD_PROMPT).first.inner_text())
             except self._PWError:
                 continue
-            if want and want in text:
-                out.append(self._card_ref(item))
+            may_match, cut = preview_match(preview, want)
+            if not may_match:
+                continue
+            if cut and normalize_prompt(self._full_prompt(card)) != want:
+                continue
+            out.append((self._card_id(card), card))
         return out
 
     def matching_creations(self, prompt):
-        """Creations that already match this prompt BEFORE we submit; they can never be ours."""
+        """Ids of creations that already match this prompt BEFORE we submit; they can never be ours."""
         self.goto(S.CREATIONS_URL)
-        return self._matching_refs(prompt)
+        return [cid for cid, _ in self._matching_cards(prompt) if cid]
 
-    def _open_render(self, prompt, render_ref, exclude_refs=()):
-        """Navigate to OUR creation; returns its URL, or None if it isn't listed yet."""
-        if is_creation_url(render_ref):
-            self.goto(render_ref)
-            return render_ref
+    def _find_card(self, prompt, render_ref, exclude_refs=()):
+        """(creation id, card) for OUR creation on /creations, or None if it isn't listed yet."""
         self.goto(S.CREATIONS_URL)
-        exclude = set(exclude_refs or ())
-        refs = [r for r in self._matching_refs(prompt) if r is None or r not in exclude]
-        if not refs:
+        if is_creation_id(render_ref):
+            for card in self._cards():
+                if self._card_id(card) == render_ref:
+                    return render_ref, card
             return None
-        if len(refs) > 1 or refs[0] is None:
-            raise SelectorError(f"cannot tell which creation is ours: {len(refs)} new creation(s) on /creations "
-                                "match the prompt, or a matching card has no link. Check /creations by hand; "
-                                "nothing was resubmitted.")
-        self.pause()
-        self.goto(refs[0])
-        return refs[0]
+        exclude = set(exclude_refs or ())
+        found = [(cid, card) for cid, card in self._matching_cards(prompt) if cid is None or cid not in exclude]
+        if not found:
+            return None
+        if len(found) > 1 or found[0][0] is None:
+            raise SelectorError(f"cannot tell which creation is ours: {len(found)} new creation(s) on /creations "
+                                "match the prompt, or a matching card shows no ID (selectors.CREATION_CARD_ID). "
+                                "Check /creations by hand; nothing was resubmitted.")
+        return found[0]
 
-    def _creation_root(self):
-        return self.page.locator(S.CREATION_DETAIL_ROOT).first
+    def _card_video_src(self, card, wait_ms=0):
+        video = card.locator(S.CREATION_CARD_VIDEO).first
+        try:
+            if wait_ms:
+                video.wait_for(state="attached", timeout=wait_ms)
+            src = video.get_attribute("src")
+        except self._PWError:
+            return None
+        return src or None
 
     def wait_for_render(self, prompt, render_ref, timeout, exclude_refs=()):
-        """(READY | RENDERING | NOT_FOUND, our creation URL or None).
+        """(READY | RENDERING | NOT_FOUND, our creation id or None).
 
-        Raises RenderFailed only when sonovid.ai shows a failure on OUR
-        creation's page. Status and download checks are scoped to that page's
-        CREATION_DETAIL_ROOT, never the whole site.
+        Raises RenderFailed only when sonovid.ai shows a failure on OUR card.
+        Status and video checks are scoped to our card, never the whole page.
+        On READY the card is kept for download().
         """
         deadline = self.clock() + timeout
-        ref, last_nav, seen = render_ref if is_creation_url(render_ref) else None, None, False
+        ref, card, last_nav, seen = (render_ref if is_creation_id(render_ref) else None), None, None, False
+        self._ready = None
         while True:
             now = self.clock()
             if last_nav is None or now - last_nav >= RELOAD_EVERY:
-                ref = self._open_render(prompt, ref, exclude_refs) or ref
+                found = self._find_card(prompt, ref, exclude_refs)
+                card = found[1] if found else None
+                if found:
+                    ref = found[0]
                 last_nav = now
+                wait_ms = 5_000
+            else:
+                wait_ms = 0
             self.check_challenge()
-            if ref and _same_url(self.page.url, ref):
+            if card is not None:
                 seen = True
-                root = self._creation_root()
-                if self._visible(S.RENDER_FAILED, root):
-                    raise RenderFailed(f"sonovid.ai reported the render failed ({ref})")
-                if self._visible(S.DOWNLOAD_BUTTON, root):
+                if self._visible(S.RENDER_FAILED, card):
+                    raise RenderFailed(f"sonovid.ai reported the render failed (creation {ref})")
+                if self._card_video_src(card, wait_ms):
+                    self._ready = (ref, card)
                     return READY, ref
             if now >= deadline:
                 return (RENDERING if seen else NOT_FOUND), ref
@@ -401,7 +452,8 @@ class SonovidSite:
 
     # --- jobs ----------------------------------------------------------------
     def submit(self, prompt, before_click=None):
-        """Type the prompt and click Generate. Returns our creation URL when the app navigates to one.
+        """Type the prompt and click Generate. Returns None: sonovid.ai shows no per-creation page,
+        so wait_for_render() finds our card on /creations by the full prompt.
 
         `before_click` runs immediately before the click (the worker records
         "submitted" there), so a crash after the click never re-submits.
@@ -428,38 +480,55 @@ class SonovidSite:
         self.check_challenge()
         if self._visible(S.INSUFFICIENT_CREDITS):
             raise LowCreditsError("sonovid.ai says: Insufficient credits (after Generate; nothing was rendered)")
-        return self.page.url if is_creation_url(self.page.url) else None
+        return None
 
     def download(self, dest):
-        """Download from OUR creation page (call after wait_for_render returned READY)."""
+        """Download OUR card's video (call right after wait_for_render returned READY).
+
+        First the card's <video src> (a plain MP4 URL on sonovid.ai's video
+        host); if that fails, the card's Download button. A refused video-host
+        request is not treated as a sonovid.ai bot check: the page itself is
+        still checked for challenges as usual.
+        """
+        if not getattr(self, "_ready", None):
+            raise SelectorError("download() needs our card: call wait_for_render() first and get READY")
+        ref, card = self._ready
         dest = Path(dest)
         ensure_dir(dest.parent)
         tmp = dest.with_name(dest.name + ".part")
-        button = self._creation_root().locator(S.DOWNLOAD_BUTTON).first
-        try:
-            visible = button.is_visible()
-        except self._PWError:
-            visible = False
-        if not visible:
-            raise self._ui_changed(f"selectors.DOWNLOAD_BUTTON not found on {self.page.url}")
-        href = button.get_attribute("href")
-        self.pause()
-        try:
-            with self.page.expect_download(timeout=120_000) as info:
-                button.click()
-            info.value.save_as(str(tmp))
-        except self._PWError:
-            if not href:
-                raise SelectorError("clicking selectors.DOWNLOAD_BUTTON started no download") from None
-            url = href if href.startswith("http") else S.BASE_URL + href
-            resp = self.context.request.get(url, timeout=300_000)
-            reason = challenge.detect_status(resp.status)
-            if reason:
-                self._blocked = reason
+        src = self._card_video_src(card)
+        problem = None
+        if src:
+            url = src if src.startswith("http") else S.BASE_URL + src
+            self.pause()
+            try:
+                resp = self.context.request.get(url, timeout=300_000)
+            except self._PWError as e:
+                problem = f"video request failed: {type(e).__name__}"
+            else:
+                if resp.ok:
+                    tmp.write_bytes(resp.body())
+                else:
+                    problem = f"video URL answered HTTP {resp.status}"
+        else:
+            problem = "our card has no video src"
+        if problem:
+            log.warning("creation %s: %s; trying the card's Download button", ref, problem)
+            button = card.locator(S.CREATION_CARD_DOWNLOAD).first
+            try:
+                visible = button.is_visible()
+            except self._PWError:
+                visible = False
+            if not visible:
+                raise self._ui_changed(f"{problem}, and selectors.CREATION_CARD_DOWNLOAD is not on our card")
+            self.pause()
+            try:
+                with self.page.expect_download(timeout=120_000) as info:
+                    button.click()
+                info.value.save_as(str(tmp))
+            except self._PWError:
                 self.check_challenge()
-            if not resp.ok:
-                raise JobError(f"video download answered HTTP {resp.status}") from None
-            tmp.write_bytes(resp.body())
+                raise JobError(f"{problem}, and the Download button started no download") from None
         tmp.chmod(0o600)
         tmp.replace(dest)
         return dest

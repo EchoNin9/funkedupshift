@@ -16,14 +16,16 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.sonovid_worker import config  # noqa: E402
 from scripts.sonovid_worker import selectors as S  # noqa: E402
-from scripts.sonovid_worker.browser import NOT_FOUND, READY, RENDERING, SonovidSite, typing_timeout_ms  # noqa: E402
+from scripts.sonovid_worker.browser import (  # noqa: E402
+    NOT_FOUND, READY, RENDERING, SonovidSite, preview_match, typing_timeout_ms)
 from scripts.sonovid_worker.errors import (  # noqa: E402
-    AuthError, ChallengeError, LowCreditsError, RenderFailed, SelectorError)
+    AuthError, ChallengeError, JobError, LowCreditsError, RenderFailed, SelectorError)
 
 PROMPT = "A slow dolly shot through a rain-soaked neon city at night, reflections on the street, cinematic"
-OLD = S.BASE_URL + "/creations/old"
-NEW = S.BASE_URL + "/creations/new"
-OTHER = S.BASE_URL + "/creations/other"
+# creation ids as shown on the real cards ("ID: cmxgsxhd30207p201pxpwp9ia")
+OLD = "cmoldoldold0001"
+NEW = "cmnewnewnew0002"
+OTHER = "cmotherother003"
 
 
 class FakePWError(Exception):
@@ -31,8 +33,9 @@ class FakePWError(Exception):
 
 
 class FakeEl:
-    def __init__(self, text="", attrs=None, visible=True, enabled=True, on_click=None):
+    def __init__(self, text="", attrs=None, visible=True, enabled=True, on_click=None, children=None):
         self.text, self.attrs, self.visible, self.enabled, self.on_click = text, attrs or {}, visible, enabled, on_click
+        self.children = children  # {selector: [FakeEl]} for elements found INSIDE this one (a creation card)
 
 
 class FakeLocator:
@@ -87,6 +90,8 @@ class FakeLocator:
         self.page.events.append(("press", key))
 
     def locator(self, selector):
+        if self.els and self.els[0].children is not None:
+            return FakeLocator(self.page, (self.key[1], selector), list(self.els[0].children.get(selector, [])))
         return self.page._loc(selector, scope=self.key[1])
 
 
@@ -95,12 +100,68 @@ class FakeResponse:
         self.status = status
 
 
+class FakeAPIResponse:
+    def __init__(self, status, body=b""):
+        self.status, self._body = status, body
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    def body(self):
+        return self._body
+
+
+class FakeRequest:
+    """site.context.request: {url: FakeAPIResponse}; anything else answers 404."""
+
+    def __init__(self, responses=None):
+        self.responses, self.gets = responses or {}, []
+
+    def get(self, url, timeout=None):
+        self.gets.append(url)
+        return self.responses.get(url, FakeAPIResponse(404))
+
+
+class FakeContext:
+    def __init__(self, responses=None):
+        self.request = FakeRequest(responses)
+
+
+class FakeDownload:
+    def __init__(self, data):
+        self.data = data
+
+    def save_as(self, path):
+        Path(path).write_bytes(self.data)
+
+
+class FakeExpectDownload:
+    def __init__(self, page):
+        self.page, self.value = page, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *rest):
+        if exc_type:
+            return False
+        if self.page.download_bytes is None:
+            raise FakePWError("no download started")
+        self.value = FakeDownload(self.page.download_bytes)
+        return False
+
+
 class FakePage:
     def __init__(self, routes):
         self.routes = routes
         self.url = "about:blank"
         self.events = []
         self.typing = []
+        self.download_bytes = None  # what a Download-button click saves; None = no download starts
+
+    def expect_download(self, timeout=None):
+        return FakeExpectDownload(self)
 
     def _route(self):
         return self.routes.get(self.url, {})
@@ -148,6 +209,7 @@ def _site(tmp_path, routes, logged_in=True):
     site.page = FakePage(routes)
     site._PWError = FakePWError
     site._logged_in = logged_in
+    site.context = FakeContext()
     return site
 
 
@@ -157,18 +219,54 @@ def _logged_in_dom(more=None):
     return dom
 
 
-def _creation_page(*inside, outside=()):
-    dom = _logged_in_dom()
-    dom[(None, S.CREATION_DETAIL_ROOT)] = [FakeEl()]
-    for sel in inside:
-        dom[(S.CREATION_DETAIL_ROOT, sel)] = [FakeEl("x", {"href": "/v.mp4"})]
-    for sel in outside:  # elements elsewhere on the page (another creation)
-        dom[(None, sel)] = [FakeEl("x")]
-    return {"dom": dom}
+PREVIEW_CHARS = 60  # the real cards cut the prompt to ~60 chars + "..."
+
+
+def video_url(cid):
+    return f"https://mstream.app/seedance-{cid}.mp4"
 
 
 def _creations_list(*cards):
-    return {"dom": _logged_in_dom({(None, S.CREATION_ITEM): [FakeEl(text, {"href": href}) for href, text in cards]})}
+    """/creations with one card per (creation id or None, full prompt[, {"video": bool, "failed": bool}]).
+
+    Like the real page: the card shows the prompt cut to PREVIEW_CHARS + "...";
+    its "View full prompt" button opens a page-level dialog with the whole
+    prompt, which the dialog's Close button removes again.
+    """
+    dom = _logged_in_dom()
+
+    def close():
+        dom.pop((None, S.FULL_PROMPT_TEXT), None)
+        dom.pop((None, S.FULL_PROMPT_CLOSE), None)
+
+    def opener(full):
+        def open_():
+            dom[(None, S.FULL_PROMPT_TEXT)] = [FakeEl(full)]
+            dom[(None, S.FULL_PROMPT_CLOSE)] = [FakeEl("Close", on_click=close)]
+        return open_
+
+    els = []
+    for card in cards:
+        cid, full = card[0], card[1]
+        opts = card[2] if len(card) > 2 else {}
+        preview = full if len(full) <= PREVIEW_CHARS else full[:PREVIEW_CHARS] + "..."
+        children = {
+            S.CREATION_CARD_ID: [FakeEl(cid)] if cid else [],
+            S.CREATION_CARD_PROMPT: [FakeEl(preview)],
+            S.FULL_PROMPT_BUTTON: [FakeEl("View full prompt", on_click=opener(full))],
+            S.CREATION_CARD_DOWNLOAD: [FakeEl()],
+        }
+        if opts.get("video", True):
+            children[S.CREATION_CARD_VIDEO] = [FakeEl(attrs={"src": video_url(cid)})]
+        if opts.get("failed"):
+            children[S.RENDER_FAILED] = [FakeEl("Generation failed")]
+        els.append(FakeEl(children=children))
+    dom[(None, S.CREATION_CARD)] = els
+    return {"dom": dom}
+
+
+def _dialog_opens(site):
+    return sum(1 for e in site.page.events if e == ("click", S.FULL_PROMPT_BUTTON))
 
 
 # --- submit ----------------------------------------------------------------------------
@@ -180,19 +278,14 @@ def _generator(on_click=None, after_click_dom=None):
     return routes
 
 
-def test_before_click_runs_before_generate_click_and_ref_is_returned(tmp_path):
-    site = None
-
-    def clicked():
-        site.page.url = NEW  # the app navigates to the new creation
-
-    routes = _generator(on_click=lambda: clicked())
-    routes[NEW] = {"dom": _logged_in_dom()}
-    site = _site(tmp_path, routes)
+def test_before_click_runs_before_generate_click_and_no_ref_is_returned(tmp_path):
+    # sonovid.ai shows no page per creation (verified): submit returns None and
+    # wait_for_render finds our card on /creations.
+    site = _site(tmp_path, _generator())
     ref = site.submit(PROMPT, before_click=lambda: site.page.events.append(("before_click",)))
     events = [e for e in site.page.events if e[0] in ("before_click", "type") or e == ("click", S.GENERATE_BUTTON)]
     assert events == [("type", S.PROMPT_INPUT, PROMPT), ("before_click",), ("click", S.GENERATE_BUTTON)]
-    assert ref == NEW
+    assert ref is None
 
 
 def test_long_prompt_typing_timeout_covers_the_typing_time(tmp_path):
@@ -235,58 +328,88 @@ def test_missing_generate_button_is_ui_changed_and_before_click_never_runs(tmp_p
     assert ran == []
 
 
-# --- finding OUR render -----------------------------------------------------------------
-def test_open_render_skips_preexisting_and_prefix_only_matches(tmp_path):
-    prefix_only = PROMPT[:60] + " but a totally different ending"
-    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (OTHER, prefix_only), (NEW, "  " + PROMPT.upper()))}
-    routes[NEW] = _creation_page()
+# --- finding OUR render (cards on /creations) --------------------------------------------
+@pytest.mark.parametrize("preview, want, expected", [
+    ("a short prompt", "a short prompt", (True, False)),          # not cut: must be equal
+    ("a short prompt", "a short prompt, longer", (False, False)),
+    ("vertical 9:16, a dark room lit only...", "vertical 9:16, a dark room lit only by a monitor", (True, True)),
+    ("vertical 9:16, a dark room lit only\u2026", "vertical 9:16, a dark room lit only by a monitor", (True, True)),
+    ("vertical 9:16, a bright room...", "vertical 9:16, a dark room lit only by a monitor", (False, True)),
+    ("...", "anything", (False, True)),
+])
+def test_preview_match(preview, want, expected):
+    assert preview_match(preview, want) == expected
+
+
+def test_find_card_skips_preexisting_and_prefix_only_matches(tmp_path):
+    prefix_only = PROMPT[:70] + " but a totally different ending"
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, prefix_only), (NEW, "  " + PROMPT.upper()), (OLD, PROMPT))}
     site = _site(tmp_path, routes)
-    assert site._open_render(PROMPT, None, exclude_refs=[OLD]) == NEW
-    assert site.page.url == NEW
+    cid, card = site._find_card(PROMPT, None, exclude_refs=[OLD])
+    assert cid == NEW
+    # same 60-char preview: the full prompt is read from the dialog, which is closed again
+    assert _dialog_opens(site) == 3
+    assert (None, S.FULL_PROMPT_TEXT) not in routes[S.CREATIONS_URL]["dom"]
 
 
-def test_open_render_ambiguous_is_ui_changed(tmp_path):
+def test_short_prompt_matches_on_the_preview_without_opening_the_dialog(tmp_path):
+    short = "neon cat, 5 s"
+    site = _site(tmp_path, {S.CREATIONS_URL: _creations_list((NEW, short), (OTHER, "something else"))})
+    assert site._find_card(short, None)[0] == NEW
+    assert _dialog_opens(site) == 0
+
+
+def test_find_card_ambiguous_is_ui_changed(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (OTHER, PROMPT))}
     with pytest.raises(SelectorError) as e:
-        _site(tmp_path, routes)._open_render(PROMPT, None, exclude_refs=[])
+        _site(tmp_path, routes)._find_card(PROMPT, None, exclude_refs=[])
     assert "cannot tell which creation is ours" in str(e.value)
 
 
-def test_open_render_card_without_link_is_ambiguous(tmp_path):
-    routes = {S.CREATIONS_URL: {"dom": _logged_in_dom({(None, S.CREATION_ITEM): [FakeEl(PROMPT)]})}}
+def test_find_card_without_id_is_ambiguous(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((None, PROMPT))}
     with pytest.raises(SelectorError):
-        _site(tmp_path, routes)._open_render(PROMPT, None)
+        _site(tmp_path, routes)._find_card(PROMPT, None)
 
 
-def test_matching_creations_lists_existing_refs(tmp_path):
+def test_matching_creations_lists_existing_ids(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (OTHER, "something else"))}
     assert _site(tmp_path, routes).matching_creations(PROMPT) == [OLD]
 
 
-def test_wait_for_render_ready_via_saved_ref(tmp_path):
-    site = _site(tmp_path, {NEW: _creation_page(S.DOWNLOAD_BUTTON)})
+def test_wait_for_render_ready_via_saved_id_without_reading_prompts(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, PROMPT), (NEW, "whatever the card says"))}
+    site = _site(tmp_path, routes)
     assert site.wait_for_render(PROMPT, NEW, timeout=900) == (READY, NEW)
+    assert _dialog_opens(site) == 0
 
 
 def test_wait_for_render_found_by_prompt(tmp_path):
-    routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT), (NEW, PROMPT)), NEW: _creation_page(S.DOWNLOAD_BUTTON)}
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (OLD, PROMPT))}
     assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 900, exclude_refs=[OLD]) == (READY, NEW)
 
 
-def test_wait_for_render_failed_on_our_creation(tmp_path):
-    site = _site(tmp_path, {NEW: _creation_page(S.RENDER_FAILED)})
+def test_legacy_url_ref_falls_back_to_the_prompt(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT))}
+    site = _site(tmp_path, routes)
+    assert site.wait_for_render(PROMPT, S.BASE_URL + "/creations/x", 900) == (READY, NEW)
+
+
+def test_wait_for_render_failed_on_our_card(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT, {"video": False, "failed": True}))}
     with pytest.raises(RenderFailed):
-        site.wait_for_render(PROMPT, NEW, timeout=900)
+        _site(tmp_path, routes).wait_for_render(PROMPT, NEW, timeout=900)
 
 
-def test_status_checks_are_scoped_to_our_creation(tmp_path):
-    # another creation on the same page failed / has a download button: neither is ours
-    site = _site(tmp_path, {NEW: _creation_page(outside=(S.RENDER_FAILED, S.DOWNLOAD_BUTTON))})
-    assert site.wait_for_render(PROMPT, NEW, timeout=300) == (RENDERING, NEW)
+def test_status_checks_are_scoped_to_our_card(tmp_path):
+    # another card failed / has a video: neither is ours
+    routes = {S.CREATIONS_URL: _creations_list(
+        (OTHER, "another prompt", {"failed": True}), (OLD, "an old one"), (NEW, PROMPT, {"video": False}))}
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, NEW, timeout=300) == (RENDERING, NEW)
 
 
 def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
-    site = _site(tmp_path, {NEW: _creation_page(S.RENDER_IN_PROGRESS)})
+    site = _site(tmp_path, {S.CREATIONS_URL: _creations_list((NEW, PROMPT, {"video": False}))})
     assert site.wait_for_render(PROMPT, NEW, timeout=900) == (RENDERING, NEW)
     gotos = [e for e in site.page.events if e[0] == "goto"]
     assert 5 <= len(gotos) <= 10  # reloads about every RELOAD_EVERY s, not on every poll
@@ -296,6 +419,43 @@ def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
 def test_wait_for_render_not_found(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT))}
     assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 300, exclude_refs=[OLD]) == (NOT_FOUND, None)
+
+
+# --- download ------------------------------------------------------------------------------
+def _ready_site(tmp_path, **opts):
+    site = _site(tmp_path, {S.CREATIONS_URL: _creations_list((OTHER, "other"), (NEW, PROMPT, opts))})
+    assert site.wait_for_render(PROMPT, NEW, timeout=60)[0] == (READY if opts.get("video", True) else RENDERING)
+    return site
+
+
+def test_download_fetches_our_cards_video_src(tmp_path):
+    site = _ready_site(tmp_path)
+    site.context.request.responses[video_url(NEW)] = FakeAPIResponse(200, b"MP4 bytes")
+    dest = site.download(tmp_path / "downloads" / "idea.mp4")
+    assert dest.read_bytes() == b"MP4 bytes"
+    assert oct(dest.stat().st_mode & 0o777) == "0o600"
+    assert site.context.request.gets == [video_url(NEW)]  # ours, not the other card's
+    assert not (tmp_path / "downloads" / "idea.mp4.part").exists()
+
+
+def test_download_falls_back_to_the_download_button(tmp_path):
+    site = _ready_site(tmp_path)
+    site.context.request.responses[video_url(NEW)] = FakeAPIResponse(403)  # video host refused: not a challenge
+    site.page.download_bytes = b"from the button"
+    assert site.download(tmp_path / "v.mp4").read_bytes() == b"from the button"
+    assert ("click", S.CREATION_CARD_DOWNLOAD) in site.page.events
+
+
+def test_download_with_no_video_and_no_download_is_a_job_error(tmp_path):
+    site = _ready_site(tmp_path)  # request answers 404, button starts no download
+    with pytest.raises(JobError):
+        site.download(tmp_path / "v.mp4")
+    assert not (tmp_path / "v.mp4").exists()
+
+
+def test_download_before_ready_is_refused(tmp_path):
+    with pytest.raises(SelectorError):
+        _site(tmp_path, {}).download(tmp_path / "v.mp4")
 
 
 # --- challenge / login wall ----------------------------------------------------------------
