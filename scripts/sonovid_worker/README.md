@@ -361,14 +361,14 @@ the first unattended run.
 A flagged idea is skipped (with a WARNING) until you act. The run that
 flagged it exits 8. Look at `needsAttention` / `lastError` in `ledger.json`.
 
-**New submissions pause** when **2** flagged ideas say "not found on
-`/creations`" or "prompt box didn't hold the prompt" (ledger `flag`
-`not_found` / `prompt_not_typed`). Two of those suggest the matching or
-typing is broken for every job, and each new idea would be a paid render
+**New submissions pause** when **2** ideas the API still lists are flagged
+"not found on `/creations`" or "prompt box didn't hold the prompt" (ledger
+`flag` `not_found` / `prompt_not_typed`). Two of those suggest the matching
+or typing is broken for every job, and each new idea would be a paid render
 nobody can find. In-flight jobs still finish, but no new idea is submitted.
-Every such run exits 8 and names the flagged ideas. One flag on its own does
-not pause the queue. Resolve the flags as below and submissions resume.
-
+Every such run exits 8 and names the flagged ideas (`--dry-run` logs "would
+NOT submit" instead). One flag on its own does not pause the queue. Resolve
+the flags as below and submissions resume.
 
 - **Fix and retry the same step** (no new credits): fix the cause, then
   delete the `needsAttention` key from that idea's entry. The next run
@@ -377,6 +377,9 @@ not pause the queue. Resolve the flags as below and submissions resume.
 - **The clip is fine but the API rejected it:** upload
   `downloads/<ideaId>.mp4` by hand in the app, then delete the entry.
 - **Start over with a new paid render:** delete the idea's whole entry.
+- **Resolved by hand** (e.g. you found the clip on `/creations` and attached
+  it in the app): once the API no longer lists the idea, its entry no
+  longer counts toward the pause; delete the entry if you like.
 
 ## Files in the state dir
 

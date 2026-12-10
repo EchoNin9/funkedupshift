@@ -109,6 +109,7 @@ class Worker:
         self.rng = rng or random.Random()
         self.validate = validate
         self._floor = None  # resolved once per run, on the first submission check
+        self._listed = None  # idea ids the API lists this run (flags on others are resolved)
 
     def _check_credits(self, site, credits):
         """Before any submission: keep the reserve (exit 5) or stop on an unknown allowance (exit 2)."""
@@ -152,29 +153,36 @@ class Worker:
         self._floor = None
         requests = self.api.list_sonovid_requests(self.cfg.account_id or None)
         log.info("%d sonovid request(s) waiting", len(requests))
+        self._listed = {r["ideaId"] for r in requests}
         work = self._plan(requests, max_jobs, dry_run)
         held = []
-        if self._submissions_paused():  # don't even open the browser just to hold every job
-            held = [idea for idea, action in ((r["ideaId"], a) for r, a in work) if action == L.SUBMIT]
+        if self._submissions_paused() and not dry_run:  # don't even open the browser just to hold every job
+            held = [r["ideaId"] for r, action in work if action == L.SUBMIT]
             work = [w for w in work if w[1] != L.SUBMIT]
         if not work and not held:
             log.info("nothing to do")
             return EXIT_OK
-        failures = []
+        failures, attempted = [], 0
         if work:
-            self._run_jobs(work, dry_run, failures, held)
-        if held:
-            failures.append(f"new submissions paused, {len(held)} idea(s) not submitted: "
-                            + self._pause_reason())
-            log.warning("%s", failures[-1])
+            attempted = self._run_jobs(work, dry_run, failures, held)
+        problems = []
         if failures:
-            raise JobError(f"{len(failures)} of {len(work) + bool(held)} job(s) failed: " + " | ".join(failures))
+            problems.append(f"{len(failures)} of {attempted} job(s) failed: " + " | ".join(failures))
+        if held:
+            problems.append(f"new submissions paused, {len(held)} idea(s) not submitted: " + self._pause_reason())
+            log.warning("%s", problems[-1])
+        if problems:
+            raise JobError(" || ".join(problems))
         return EXIT_OK
 
     def _pausing_flags(self):
-        """Ideas flagged for a failure that may hit EVERY job (not found / prompt not typed), still unresolved."""
+        """Listed ideas flagged for a failure that may hit EVERY job (not found / prompt not typed), unresolved.
+
+        An idea the API no longer lists (attached by hand) no longer counts."""
+        listed = getattr(self, "_listed", None)
         return sorted(idea for idea, job in self.ledger.jobs.items()
-                      if job.get("needsAttention") and job.get("flag") in PAUSING_FLAGS)
+                      if job.get("needsAttention") and job.get("flag") in PAUSING_FLAGS
+                      and (listed is None or idea in listed))
 
     def _submissions_paused(self):
         return len(self._pausing_flags()) >= PAUSE_AFTER_FLAGS
@@ -183,18 +191,22 @@ class Worker:
         flagged = self._pausing_flags()
         return (f"{len(flagged)} ideas are flagged as not found on /creations or prompt not typed "
                 f"({', '.join(flagged)}), so the matching or typing may be broken for every job. Check "
-                "/creations and selectors.py, then clear their needsAttention (README, 'Needs attention')")
+                "/creations and selectors.py, then delete their needsAttention (and renderMisses for not "
+                "found) in ledger.json (README, 'Needs attention')")
 
     def _run_jobs(self, work, dry_run, failures, held):
+        """Process `work` in one browser session; returns how many jobs were attempted (not held)."""
+        attempted = 0
         with self.site_factory() as site:
             site.ensure_session()
-            for i, (req, action) in enumerate(work):
+            for req, action in work:
                 idea = req["ideaId"]
-                if action == L.SUBMIT and self._submissions_paused():  # a job earlier in this run tipped it
+                if action == L.SUBMIT and not dry_run and self._submissions_paused():  # tipped earlier this run
                     held.append(idea)
                     continue
-                if i:
+                if attempted:
                     self.sleep(self.rng.uniform(*self.cfg.job_delay))
+                attempted += 1
                 try:
                     if dry_run:
                         self.preview(site, req)
@@ -208,6 +220,7 @@ class Worker:
                         raise
                     failures.append(f"{idea}: {e}")
                     log.warning("idea %s: API rejected the clip: %s", idea, e)
+        return attempted
 
     # --- dry run: read-only -----------------------------------------------------
     def preview(self, site, req):
@@ -215,7 +228,10 @@ class Worker:
         idea = req["ideaId"]
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
-        if action == L.SUBMIT:
+        if action == L.SUBMIT and self._submissions_paused():
+            log.warning("[dry-run] idea %s: would NOT submit: new submissions paused (%s); credits %d",
+                        idea, self._pause_reason(), credits)
+        elif action == L.SUBMIT:
             self._check_credits(site, credits)
             attempt = int((self.ledger.get(idea) or {}).get("attempts", 0)) + 1
             log.info("[dry-run] idea %s: would submit a %d-char prompt (attempt %d/%d); credits %d",

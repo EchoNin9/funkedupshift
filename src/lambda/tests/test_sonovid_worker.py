@@ -543,6 +543,10 @@ def _flag(tmp_path, idea, flag):
                               needsAttention="flagged", flag=flag)
 
 
+def _listing(*ideas):
+    return FakeApi(requests=[{"ideaId": i, "sonovidPrompt": f"p {i[:4]}"} for i in ideas])
+
+
 @pytest.mark.parametrize("flags", [("not_found", "not_found"), ("not_found", "prompt_not_typed"),
                                    ("prompt_not_typed", "prompt_not_typed")])
 def test_two_unresolved_systemic_flags_pause_new_submissions(tmp_path, flags):
@@ -551,7 +555,7 @@ def test_two_unresolved_systemic_flags_pause_new_submissions(tmp_path, flags):
     _flag(tmp_path, IDEA3, flags[1])
     site = FakeSite()
     with pytest.raises(JobError, match="new submissions paused") as e:
-        _worker(tmp_path, FakeApi(), site).run()
+        _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run()
     assert e.value.exit_code == 8 and IDEA2 in str(e.value) and IDEA3 in str(e.value)
     assert site.calls == [] and _job(tmp_path) is None  # browser never opened, IDEA1 not submitted
 
@@ -560,29 +564,29 @@ def test_paused_submissions_still_finish_in_flight_jobs(tmp_path):
     _flag(tmp_path, IDEA2, "not_found")
     _flag(tmp_path, IDEA3, "not_found")
     L.Ledger(tmp_path).update(IDEA4, L.SUBMITTED, attempts=1, prompt="p four")
-    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA4, "sonovidPrompt": "p four"}])
     site = FakeSite()
-    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted"):
-        _worker(tmp_path, api, site).run()
+    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted") as e:
+        _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run()
     assert "submit" not in site.names() and _job(tmp_path, IDEA4)["status"] == L.ATTACHED
+    assert site.names().count("session") == 1 and "job(s) failed" not in str(e.value)
 
 
 def test_one_flag_does_not_pause_and_other_kinds_never_do(tmp_path):
     _flag(tmp_path, IDEA2, "not_found")
     L.Ledger(tmp_path).update(IDEA3, L.RENDERED, attempts=1, prompt="p", needsAttention="bad download x3")
     site = FakeSite()
-    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
     assert site.names().count("submit") == 1
 
 
 def test_second_flag_in_the_same_run_holds_the_new_idea(tmp_path):
     _flag(tmp_path, IDEA3, "not_found")
     L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two", renderMisses=2)
-    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
     site = FakeSite(renders=[(NOT_FOUND, None)])
     with pytest.raises(JobError, match="new submissions paused") as e:
-        _worker(tmp_path, api, site).run()
+        _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run()
     assert "not found on /creations after 3 runs" in str(e.value)
+    assert "1 of 1 job(s) failed" in str(e.value)  # IDEA2 ran (and was flagged); IDEA1 was held, not "failed"
     assert "submit" not in site.names() and _job(tmp_path) is None
 
 
@@ -593,8 +597,63 @@ def test_clearing_the_flags_resumes_submissions(tmp_path):
     led.jobs[IDEA3].pop("needsAttention")
     led.save()
     site = FakeSite()
-    assert _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}]), site).run() == 0
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
+    # IDEA1, and IDEA3 again (its prompt-not-typed flag was cleared: never clicked, so a fresh attempt)
+    assert sorted(c[1] for c in site.calls if c[0] == "submit") == sorted([f"p {IDEA1[:4]}", f"p {IDEA3[:4]}"])
+
+
+def test_flags_on_ideas_no_longer_listed_do_not_pause(tmp_path):
+    # e.g. the owner found both clips on /creations and attached them by hand: the API stops listing them
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2), site).run() == 0
     assert site.names().count("submit") == 1
+
+
+def test_a_flag_never_outlives_its_needs_attention(tmp_path):
+    # IDEA2: prompt not typed -> owner clears needsAttention -> resubmitted -> later 3 bad downloads.
+    # That is not a "systemic" flag: with one real not-found idea, the queue must not pause.
+    _flag(tmp_path, IDEA3, "not_found")
+    _flag(tmp_path, IDEA2, "prompt_not_typed")
+    led = L.Ledger(tmp_path)
+    led.jobs[IDEA2].pop("needsAttention")
+    led.save()
+    led.mark_submitted(IDEA2, "p two")
+    assert L.Ledger(tmp_path).get(IDEA2)["flag"] is None
+    led.update(IDEA2, L.RENDERED, needsAttention="download was not a valid MP4 3 times")
+    assert L.Ledger(tmp_path).get(IDEA2)["flag"] is None
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
+def test_dry_run_while_paused_still_checks_session_and_credits(tmp_path, caplog):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    before = (tmp_path / "ledger.json").read_bytes()
+    site = FakeSite()
+    with caplog.at_level(logging.INFO, logger="sonovid_worker"):
+        assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run(dry_run=True) == 0
+    assert site.names() == ["session", "credits"]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("would NOT submit" in m and "paused" in m for m in msgs)
+    assert not any("would submit" in m for m in msgs)
+    assert (tmp_path / "ledger.json").read_bytes() == before
+
+
+def test_paused_with_max_jobs_holds_only_planned_ideas(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA4, L.SUBMITTED, attempts=1, prompt="p four")
+    site = FakeSite()
+    # max_jobs=1: in-flight IDEA4 goes first and fills the slot; IDEA1 isn't planned, so nothing is held
+    assert _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run(max_jobs=1) == 0
+    assert _job(tmp_path, IDEA4)["status"] == L.ATTACHED and "submit" not in site.names()
+    site = FakeSite()
+    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted"):  # next run: IDEA1 planned and held
+        _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run(max_jobs=1)
+    assert site.calls == []
 
 
 def test_unreadable_creations_page_stops_the_run_before_a_new_submission(tmp_path):
@@ -908,7 +967,7 @@ def test_parse_credits_used_must_be_a_whole_word(text, balance):
     "Plus 7,500 credits monthly \u00b7 300 credits", "7,500 credits \u00b7 300 credits", "300 credits\n1,250 credits",
     "750 / 7,500 credits \u00b7 300 credits", "1 credit 2 credits",
     # a minus sign before a number: a debt, never a balance (it used to read "-50 credits" as 50)
-    "-50 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
+    "-50 credits", "- 50 credits", "Balance: - 1,250 credits", "\u2212\u00a01,250 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
     "750 / -7,500 credits", "\u201350 credits", "\u201150 credits", "\uff0d50 credits", "\u201450 credits",
     # any number besides the balance (and the total in "N / M credits"): which one is the balance is a guess
     "1,250 left of 7,500 credits", "1,250 out of 7,500 credits", "1,250 remaining / 7,500 credits",
@@ -920,7 +979,7 @@ def test_parse_credits_used_must_be_a_whole_word(text, balance):
     "Max 7,500 credits", "Up to 7,500 credits", "Allowance: 7,500 credits", "Quota 7,500 credits",
     "Pro 7,500 credits", "Plus \u00b7 7,500 credits", "7,500 credits every 30 days", "7,500 creditsPERMONTH",
     "7,500 creditspermonth", "7,500 CREDITSWEEKLY", "Starter tier: 7,500 credits", "7,500 creditsPerMonth",
-    "7,500 creditsPro",
+    "7,500 creditsPro", "1,250 creditsPermonth",
     # a total smaller than the balance: the numbers are the other way round, or not what they seem
     "7,500 / 750 credits", "751 of 750 credits",
 ])
