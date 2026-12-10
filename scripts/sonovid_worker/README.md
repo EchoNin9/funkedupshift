@@ -187,9 +187,9 @@ Every failure also logs exactly one `ERROR sonovid-worker: … [exit N name]` li
 | 3 | auth | no saved session or it expired (SSO: only you can renew it), a login wall appeared mid-run (screenshot saved), or the legacy `SONOVID_LOGIN` login failed | `python -m scripts.sonovid_worker login --interactive`; check `SONOVID_STATE_DIR` if runs use another user / `$HOME` |
 | 4 | challenge | CAPTCHA / "verify you are human" / Cloudflare check / HTTP 403 or 429 | see below |
 | 5 | low-credits | a submission would dip into the credit reserve (balance below the floor, or below floor + `SONOVID_CREDITS_PER_RENDER` when set; floor = 20% of the allowance by default), or sonovid.ai said "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai, or wait for the next credit period; see below |
-| 6 | ui-changed | a selector didn't match, the credit balance is unreadable, more than one new creation matches the prompt, a matching card shows no ID, our creation isn't listed and no card on `/creations` shows an ID and a prompt, or the "View full prompt" dialog didn't open / close | see below; nothing is resubmitted |
+| 6 | ui-changed | a selector didn't match, the credit balance is unreadable, more than one new creation matches the prompt, a matching card shows no ID, our creation isn't listed and no card on `/creations` shows an ID and a prompt (a selector change, or `/creations` was emptied: then flag the job by hand), or the "View full prompt" dialog didn't open / close | see below; nothing is resubmitted |
 | 7 | api | Content API error (401 bad or revoked token, 403 missing scope or owner lost Content access, 5xx, network, a 3xx redirect: never followed, so the token never leaves `CONTENT_API_BASE`) or S3 refused the upload (403: presigned URL expired / policy mismatch) | fix the token / scopes; retry later |
-| 8 | job-failed | at least one job failed or now needs manual action (sonovid.ai failed the render; bad download; API rejected the clip; render stuck or not found on `/creations`; the prompt box didn't hold exactly the prompt, so Generate wasn't clicked; prompt blank, under 3 or over 2,000 chars). An `ideaId` that isn't a UUID is only a WARNING (skipped, exit 0). One ERROR line lists them; other jobs in the run may have succeeded | check `ledger.json` (`lastError`, `needsAttention`); see "Needs attention" |
+| 8 | job-failed | at least one job failed or now needs manual action (sonovid.ai failed the render; bad download; API rejected the clip; render stuck or not found on `/creations`; the prompt box didn't hold exactly the prompt, so Generate wasn't clicked; prompt blank, under 3 or over 2,000 chars; new submissions paused, see "Needs attention"). An `ideaId` that isn't a UUID is only a WARNING (skipped, exit 0). One ERROR line lists them; other jobs in the run may have succeeded | check `ledger.json` (`lastError`, `needsAttention`); see "Needs attention" |
 
 ### On a challenge (exit 4)
 
@@ -265,7 +265,8 @@ element:
   `5,000 credited` or `1 creditor` (another word, not the credits unit).
   The exceptions are `left` and `remaining` (`1,250 creditsleft` reads
   1250). Uppercase glued text is the next UI label and still parses
-  (`1,250 creditsTop up` reads 1250);
+  (`1,250 creditsTop up` reads 1250), unless it is a plan word below
+  (`1,250 creditsPerMonth`);
 - has **plan / period / quota wording**: per, month(ly), mo, pm, week(ly),
   day / daily, year(ly), yr, annual(ly), every, plan, tier, subscription,
   renews, total, included, allowance, quota, max(imum), limit, up to, or a
@@ -278,7 +279,8 @@ element:
   `Plus 7,500 credits monthly · 300 credits` or `Bonus 500 credited ·
   750 credits`: which one is the balance would be a guess;
 - shows a total **smaller than the balance** (`7,500 / 750 credits`);
-- has a **minus sign** (any dash) **before a number** (`-50 credits`).
+- has a **minus sign** (any dash) **touching a number** (`-50 credits`;
+  `Balance — 1,250 credits`, with a space, is a separator and parses).
 
 The balance is read only from `selectors.CREDIT_BALANCE` (the balance
 element). It never falls back to "N credits" text anywhere in the header,
@@ -357,7 +359,16 @@ the first unattended run.
 ### Needs attention
 
 A flagged idea is skipped (with a WARNING) until you act. The run that
-flagged it exits 8. Look at `needsAttention` / `lastError` in `ledger.json`:
+flagged it exits 8. Look at `needsAttention` / `lastError` in `ledger.json`.
+
+**New submissions pause** when **2** flagged ideas say "not found on
+`/creations`" or "prompt box didn't hold the prompt" (ledger `flag`
+`not_found` / `prompt_not_typed`). Two of those suggest the matching or
+typing is broken for every job, and each new idea would be a paid render
+nobody can find. In-flight jobs still finish, but no new idea is submitted.
+Every such run exits 8 and names the flagged ideas. One flag on its own does
+not pause the queue. Resolve the flags as below and submissions resume.
+
 
 - **Fix and retry the same step** (no new credits): fix the cause, then
   delete the `needsAttention` key from that idea's entry. The next run

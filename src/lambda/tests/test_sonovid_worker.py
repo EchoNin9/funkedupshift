@@ -37,6 +37,8 @@ PASSWORD = "Sup3r-Secret-Pw!"
 IDEA1 = "11111111-1111-4111-8111-111111111111"
 IDEA2 = "22222222-2222-4222-8222-222222222222"
 MEDIA1 = "33333333-3333-4333-8333-333333333333"
+IDEA3 = "55555555-5555-4555-8555-555555555555"
+IDEA4 = "66666666-6666-4666-8666-666666666666"
 MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 4096
 NEW_REF = "https://sonovid.ai/creations/new1"
 JAPANESE = "東京の夜景、ネオンが輝く街並み、ゆっくりとしたドリー撮影、雨上がりの路面に映る光。" * 4
@@ -530,10 +532,69 @@ def test_render_not_found_is_info_then_flags_never_resubmits(tmp_path):
     assert e.value.exit_code == 8
     job = _job(tmp_path)
     assert job["status"] == L.SUBMITTED and job["attempts"] == 1 and job["renderMisses"] == 3
-    assert "/creations" in job["needsAttention"]
+    assert "/creations" in job["needsAttention"] and job["flag"] == "not_found"
     assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
     site = _next_run_does_not_submit(tmp_path, renders=[(NOT_FOUND, None)])
     assert "wait" not in site.names()  # flagged: skipped, no render_timeout wait on /creations
+
+
+def _flag(tmp_path, idea, flag):
+    L.Ledger(tmp_path).update(idea, L.SUBMITTED if flag == "not_found" else None, attempts=1, prompt="p",
+                              needsAttention="flagged", flag=flag)
+
+
+@pytest.mark.parametrize("flags", [("not_found", "not_found"), ("not_found", "prompt_not_typed"),
+                                   ("prompt_not_typed", "prompt_not_typed")])
+def test_two_unresolved_systemic_flags_pause_new_submissions(tmp_path, flags):
+    # matching (or typing) may be broken for every job: no new paid submission until the owner looks
+    _flag(tmp_path, IDEA2, flags[0])
+    _flag(tmp_path, IDEA3, flags[1])
+    site = FakeSite()
+    with pytest.raises(JobError, match="new submissions paused") as e:
+        _worker(tmp_path, FakeApi(), site).run()
+    assert e.value.exit_code == 8 and IDEA2 in str(e.value) and IDEA3 in str(e.value)
+    assert site.calls == [] and _job(tmp_path) is None  # browser never opened, IDEA1 not submitted
+
+
+def test_paused_submissions_still_finish_in_flight_jobs(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA4, L.SUBMITTED, attempts=1, prompt="p four")
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA4, "sonovidPrompt": "p four"}])
+    site = FakeSite()
+    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted"):
+        _worker(tmp_path, api, site).run()
+    assert "submit" not in site.names() and _job(tmp_path, IDEA4)["status"] == L.ATTACHED
+
+
+def test_one_flag_does_not_pause_and_other_kinds_never_do(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    L.Ledger(tmp_path).update(IDEA3, L.RENDERED, attempts=1, prompt="p", needsAttention="bad download x3")
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
+def test_second_flag_in_the_same_run_holds_the_new_idea(tmp_path):
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two", renderMisses=2)
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    site = FakeSite(renders=[(NOT_FOUND, None)])
+    with pytest.raises(JobError, match="new submissions paused") as e:
+        _worker(tmp_path, api, site).run()
+    assert "not found on /creations after 3 runs" in str(e.value)
+    assert "submit" not in site.names() and _job(tmp_path) is None
+
+
+def test_clearing_the_flags_resumes_submissions(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "prompt_not_typed")
+    led = L.Ledger(tmp_path)
+    led.jobs[IDEA3].pop("needsAttention")
+    led.save()
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}]), site).run() == 0
+    assert site.names().count("submit") == 1
 
 
 def test_unreadable_creations_page_stops_the_run_before_a_new_submission(tmp_path):
@@ -652,6 +713,7 @@ def test_prompt_box_mismatch_flags_the_idea_and_frees_the_queue(tmp_path):
     assert e.value.exit_code == 8
     job = _job(tmp_path)
     assert "Generate not clicked" in job["needsAttention"] and job["attempts"] == 0 and not job.get("status")
+    assert job["flag"] == "prompt_not_typed"
     site = FakeSite()
     assert _worker(tmp_path, FakeApi(), site).run() == 0 and site.calls == []  # skipped, not retried every run
     led = L.Ledger(tmp_path)  # the owner deletes needsAttention: a fresh submission, still attempt 1
@@ -660,6 +722,15 @@ def test_prompt_box_mismatch_flags_the_idea_and_frees_the_queue(tmp_path):
     site = FakeSite()
     assert _worker(tmp_path, FakeApi(), site).run() == 0
     assert site.names().count("submit") == 1 and _job(tmp_path)["attempts"] == 1
+
+
+def test_prompt_length_is_checked_on_what_is_typed(tmp_path):
+    # 2,050 chars raw, 1,950 once whitespace is collapsed (what submit() types): fits
+    prompt = ("x" * 38 + "\n\n\n") * 50
+    assert len(prompt) > 2000 and len(" ".join(prompt.split())) <= 2000
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": prompt}]), site).run() == 0
+    assert site.names().count("submit") == 1
 
 
 def test_prompt_too_long_flags_without_submit(tmp_path):
@@ -837,7 +908,7 @@ def test_parse_credits_used_must_be_a_whole_word(text, balance):
     "Plus 7,500 credits monthly \u00b7 300 credits", "7,500 credits \u00b7 300 credits", "300 credits\n1,250 credits",
     "750 / 7,500 credits \u00b7 300 credits", "1 credit 2 credits",
     # a minus sign before a number: a debt, never a balance (it used to read "-50 credits" as 50)
-    "-50 credits", "- 50 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
+    "-50 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
     "750 / -7,500 credits", "\u201350 credits", "\u201150 credits", "\uff0d50 credits", "\u201450 credits",
     # any number besides the balance (and the total in "N / M credits"): which one is the balance is a guess
     "1,250 left of 7,500 credits", "1,250 out of 7,500 credits", "1,250 remaining / 7,500 credits",
@@ -848,7 +919,8 @@ def test_parse_credits_used_must_be_a_whole_word(text, balance):
     "7,500 credits/m", "7,500 credits p/m", "7,500 credits pm", "7,500 credits total", "7,500 credits included",
     "Max 7,500 credits", "Up to 7,500 credits", "Allowance: 7,500 credits", "Quota 7,500 credits",
     "Pro 7,500 credits", "Plus \u00b7 7,500 credits", "7,500 credits every 30 days", "7,500 creditsPERMONTH",
-    "7,500 creditspermonth", "7,500 CREDITSWEEKLY", "Starter tier: 7,500 credits",
+    "7,500 creditspermonth", "7,500 CREDITSWEEKLY", "Starter tier: 7,500 credits", "7,500 creditsPerMonth",
+    "7,500 creditsPro",
     # a total smaller than the balance: the numbers are the other way round, or not what they seem
     "7,500 / 750 credits", "751 of 750 credits",
 ])
@@ -864,6 +936,11 @@ def test_parse_credits_plan_wording_several_numbers_and_negatives_are_unreadable
     ("1,250 credits \u00b7 Promo", 1250, None), ("1,250 credits \u00b7 Explanation", 1250, None),
     ("1,250 credits \u00b7 Super", 1250, None), ("1,250 credits \u2014 Upgrade", 1250, None),
     ("1,250 creditsTop up", 1250, None), ("750 of 7,500 credits", 750, 7500), ("7,500 / 7,500 credits", 7500, 7500),
+    # a dash with a space before the number is a separator, not a minus sign
+    ("Balance \u2014 1,250 credits", 1250, None), ("Balance - 1,250 credits", 1250, None),
+    ("Balance \u2013 750 / 7,500 credits", 750, 7500),
+    # a glued UI label that merely starts like a plan word ("Mo-re", "Pro-file") is still a label
+    ("1,250 creditsMore", 1250, None), ("1,250 creditsProfile", 1250, None), ("1,250 creditsPersonal", 1250, None),
 ])
 def test_parse_credits_plain_balances_still_read(text, balance, allowance):
     assert parse_credits(text) == balance

@@ -70,7 +70,8 @@ CREDIT_USAGE_REGEX = (r"(?:(?<![a-z])" + _USAGE_WORD +
 # means the element may show the plan's allowance, not the balance. Fail closed: no balance, no
 # allowance. A denylist, so it can't be complete: parse_credits also rejects any second number.
 # Same word boundaries as CREDIT_USAGE_REGEX: whole words, or capitalised at a camelCase join
-# ("creditsMonthly"); also glued straight onto "credit(s)" in any case ("creditsPERMONTH"), and
+# ("creditsMonthly"); also glued straight onto "credit(s)" in any case, up to a lowercase letter
+# ("creditsPERMONTH", "creditsPerMonth"; not "creditsMore" / "creditsProfile"), and
 # a slash before a word ("credits/wk", "p/m"): a rate.
 _PLAN_WORDS = ("per", "month", "months", "monthly", "mo", "pm", "year", "years", "yearly", "yr", "annual",
                "annually", "week", "weeks", "weekly", "wk", "day", "days", "daily", "every", "plan", "plans",
@@ -79,12 +80,13 @@ _PLAN_WORDS = ("per", "month", "months", "monthly", "mo", "pm", "year", "years",
 _PLAN_ALT = "|".join(_PLAN_WORDS)
 CREDIT_PLAN_REGEX = (r"(?:(?:(?<![a-z])(?:" + _PLAN_ALT + r")|(?<=(?-i:[a-z]))(?:" +
                      "|".join(f"(?-i:{w[0].upper()}){w[1:]}" for w in _PLAN_WORDS) + r"))(?![a-z])"
-                     r"|(?:(?<=credit)|(?<=credits))(?:" + _PLAN_ALT + r")"
+                     r"|(?:(?<=credit)|(?<=credits))(?:" + _PLAN_ALT + r")(?!(?-i:[a-z]))"
                      r"|(?<![a-z])up\s+to(?![a-z])"
                      r"|/\s*[a-z])")
-# A minus sign (any dash) straight before a number ("-50 credits", "−50", "–50"): a debt,
-# never a balance. Not after a digit or letter, so a date ("2026-12-10") or a range doesn't count.
-CREDIT_NEGATIVE_REGEX = r"(?<![0-9a-z])[-‐-―−﹣－]\s*[0-9]"
+# A minus sign (any dash) touching a number ("-50 credits", "\u221250", "\u201350"): a debt, never a
+# balance. Not after a digit or letter, so a date ("2026-12-10") or a range doesn't count, and not
+# with a space before the number: "Balance \u2014 1,250 credits" is a separator.
+CREDIT_NEGATIVE_REGEX = r"(?<![0-9a-z])[-\u2010-\u2015\u2212\ufe63\uff0d][0-9]"
 # Every number in the balance element. Besides the balance (and the total in "N / M credits") there
 # may be none: "1,250 left of 7,500 credits" must not read 7500.
 CREDIT_NUMBER_REGEX = r"[0-9][0-9,]*"
