@@ -190,8 +190,8 @@ Draft statuses:
 | `failed` | render failed, or publishing failed; see `error` |
 | `rejected` | rejected, cancelled or regenerated |
 
-**Publish failures.** The social publisher retries 3 times, 5 minutes apart.
-After the last failure it sends an SNS alert (topic `fus-social-alerts`, like
+**Publish failures.** The social publisher makes up to 3 attempts (the
+first try plus 2 retries), 5 minutes apart. After the third failed attempt it sends an SNS alert (topic `fus-social-alerts`, like
 any other social failure), and the draft becomes `failed` with `error` set,
 shown in red under *Scheduled & published*. A failed draft frees its slot.
 If an admin retries the post in the social UI and it succeeds, the draft
