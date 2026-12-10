@@ -31,7 +31,9 @@ Rules (from `content/access.py` and `ADMIN_MANAGED_GROUPS` in `api/handler.py`):
   `POST /me/groups` answers 403.
 - A membership only counts if someone else added it (`addedBy` is set and is
   not the member). A manager who adds themselves is still locked out.
-- Anyone without access sees 403 on every Content route.
+- For anyone without access, Content routes answer 403, except
+  `GET /content/me`, which answers 200 with `canAccess: false`. The machine
+  API (`/content/machine/*`) answers 401/403 based on its token instead.
 
 Details: [README → Access](README.md#access-the-content-group).
 
@@ -104,8 +106,9 @@ Things to know about tokens:
 - **A copied token lives in two places.** If you replace the social token,
   copy the new one to the content path too, or the content account keeps
   publishing with the old one (and fails once it is revoked).
-- Tokens are write-only. The UI shows only *Has token* / *No token* /
-  *Unknown*. Deleting the account deletes its content-path parameter.
+- Tokens are write-only. The Accounts page shows only a status badge:
+  *Has token*, *No token*, *Token: Unknown* (the SSM check failed), or, for an
+  imported account without its own token, *Uses social module token*. Deleting the account deletes its content-path parameter.
 
 Details: [README → Access tokens](README.md#access-tokens),
 [README → Admin: import social accounts](README.md#admin-import-social-accounts).
@@ -150,6 +153,8 @@ has no script yet), or a new "Google Drive upload YYYY-MM-DD" idea. Start a
 file name with `ai-` or `ai_`, or put `gemini` in it, to mark the file as
 AI-generated. Commands for both
 SSM parameters: [README → SSM parameters](README.md#ssm-parameters-the-owner-creates-none-are-created-by-terraform).
+Add `--profile echo9 --region us-east-1` to those commands; the README
+examples leave them out.
 Settings shows whether Pexels and Drive are configured.
 
 **From idea to draft:**
@@ -211,9 +216,12 @@ When it is on, at the end of each generate run the worker notifies the
 content API, which runs `publishing.onDraftReady` for each new
 `pending_approval` draft: the same approve path as the button (next free slot,
 hand-off), recorded as `approvedBy: "auto"`. **Posts go out with no human
-review.** If an auto-approve fails (no token, no free slot, hand-off error)
-the draft simply stays in the queue; the reason is only in the
-`fus-content-api` logs, unless the hand-off failed (then `error` is set).
+review.** If an auto-approve fails before the hand-off (no token, no
+`igUserId`, no free slot), the draft stays in the queue and the reason is only
+in the `fus-content-api` logs. If the hand-off itself fails, the draft either
+goes back to the queue with `error` set or, when the outcome is unknown, stays
+`approved` (holding its slot) under *Scheduled & published*. That is the same
+as an approve 502; see [section 4](#4-approve-reject-regenerate).
 
 To switch it off: Accounts → Edit → untick → **Save changes**. Drafts
 generated after that wait for approval. Posts that were already scheduled
@@ -335,6 +343,6 @@ assumed here.
 | Draft warning "no music bed" | upload a track under Settings → *Music beds* |
 | Settings / poller "Google Drive: not configured" | `/funkedupshift/content/google-drive/service-account-json` doesn't exist. Create it, and share the folder with the service account |
 | Drive files not showing up | folder not shared with the service account, wrong `driveFolderId`, or file over the size limits. Wait one 15-minute run |
-| Idea stuck "Waiting for a script pack" | the scriptwriter isn't running or is failing. A **401** (exit code 3) means `FUS_CONTENT_API_TOKEN` is missing, invalid or revoked: create a new token in Settings (scopes `ideas:read` + `scripts:write`) and update the routine's secret. 403 means a missing scope or the owner lost `Content` access |
+| Idea stuck "Waiting for a script pack" | the scriptwriter isn't running or is failing. Check the CLI's exit code. **Exit 3 with HTTP 401**: the token is invalid or revoked; create a new one in Settings (scopes `ideas:read` + `scripts:write`) and update the routine's secret. **Exit 3 with HTTP 403**: the token lacks a scope, or the owner lost `Content` access. **Exit 2**: `FUS_CONTENT_API_TOKEN` or `FUS_CONTENT_API_BASE` is missing or malformed (nothing was sent), or a network error / HTTP 5xx; check the routine's secret and `FUS_CONTENT_API_BASE` |
 | Idea "Waiting for the Sonovid clip" | the sonovid worker hasn't attached it; check its exit code ([Exit codes](../../scripts/sonovid_worker/README.md#exit-codes)) |
 | Draft `failed` after publishing | see `error` on the draft and the SNS alert; an expired/revoked token or the Instagram 24 h publishing quota are the usual causes |
