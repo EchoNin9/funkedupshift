@@ -368,6 +368,22 @@ def test_approve_wrong_status_and_unpublishable_draft(env):
     assert env.social.created == []
 
 
+@pytest.mark.parametrize("keys", ["generating", [], [""], [None], {"0": "reel.mp4"}])
+def test_approve_refuses_draft_without_a_media_key_list(env, keys):
+    # JIN-90: a generate bug stored mediaKeys="generating". Approve (and
+    # auto-approve) must refuse it, never hand it to social.
+    acc = _account(env)
+    call("PUT", f"/content/accounts/{acc['accountId']}", body={"autoPublish": True})
+    d = _draft(env, ALICE, acc["accountId"], keys=keys)
+    status, body = call("POST", f"/content/drafts/{d}/approve")
+    assert status == 400, body
+    assert any("mediaKeys" in e or "no media" in e for e in body["errors"])
+    out = publishing.onDraftReady(_stored(env, ALICE, d))
+    assert out["autoApproved"] is False and "can't be published" in out["error"]
+    assert env.social.created == [] and _slotClaims(env, ALICE) == []
+    assert _stored(env, ALICE, d)["status"] == "pending_approval"
+
+
 def test_approve_with_zero_cap_is_a_clear_409(env):
     acc = _account(env)
     sched = models.defaultSchedule()

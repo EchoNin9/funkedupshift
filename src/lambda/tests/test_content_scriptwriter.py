@@ -347,6 +347,26 @@ def test_warnings_for_inline_hashtags_aspect_ratio_and_reel_mismatch():
     assert "voiceover totals 3s" in text
 
 
+@pytest.mark.parametrize("keep,feedWarn,reelWarn", [
+    (("reel", "carousel", "story"), False, False),
+    (("reel", "image", "story"), False, False),  # slop: Reel + single image + Story
+    (("reel", "carousel"), False, False),
+    (("reel", "story"), True, False),  # the JIN-14 slop pack: no feed post
+    (("reel",), True, False),
+    (("carousel", "story"), False, True),
+])
+def test_pack_without_reel_or_feed_post_is_a_warning_not_an_error(keep, feedWarn, reelWarn):
+    pack = _pack()
+    pack.setdefault("image", {"heading": "One still", "body": "b"})
+    for k in ("reel", "carousel", "image", "story"):
+        if k not in keep:
+            pack.pop(k, None)
+    errors, warnings = _rules(pack)
+    assert not errors
+    assert any("no feed post" in w for w in warnings) is feedWarn
+    assert any("include a `reel`" in w for w in warnings) is reelWarn
+
+
 # --- base URL (env only) ---------------------------------------------------------
 
 
