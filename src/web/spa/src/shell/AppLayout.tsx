@@ -22,6 +22,7 @@ import AppsSectionPage, { AllAppsPage } from "../components/AppsSectionPage";
 /* Eager-loaded (above-the-fold) */
 import HomePage from "../features/home/HomePage";
 import AuthPage from "../features/auth/AuthPage";
+import OAuthCallbackPage from "../features/auth/OAuthCallbackPage";
 import ProfilePage from "../features/profile/ProfilePage";
 
 /* Lazy-loaded */
@@ -52,6 +53,10 @@ const FinancesPage = lazy(() => import("../features/finances/FinancesPage"));
 const InvestingPage = lazy(() => import("../features/investing/InvestingPage"));
 const VehiclesExpensesPage = lazy(() => import("../features/vehicles/VehiclesExpensesPage"));
 const GeneralExpensesPage = lazy(() => import("../features/expenses/GeneralExpensesPage"));
+const ContentAccountsPage = lazy(() => import("../features/content/ContentAccountsPage"));
+const ContentIdeasPage = lazy(() => import("../features/content/ContentIdeasPage"));
+const ContentSettingsPage = lazy(() => import("../features/content/ContentSettingsPage"));
+const ContentApprovalPage = lazy(() => import("../features/content/ContentApprovalPage"));
 const PrivacyPolicyPage = lazy(() => import("../features/legal/PrivacyPolicyPage"));
 const MemeBrowsePage = lazy(() => import("../features/memes/MemeBrowsePage"));
 const MemeGeneratorPage = lazy(() => import("../features/memes/MemeGeneratorPage"));
@@ -83,6 +88,8 @@ const SocialCalendarPage = lazy(() => import("../features/social/CalendarPage"))
 const SocialComposerPage = lazy(() => import("../features/social/ComposerPage"));
 const LipsyncPage = lazy(() => import("../features/lipsync/LipsyncPage"));
 const LipsyncBudgetsPage = lazy(() => import("../features/lipsync/LipsyncBudgetsPage"));
+const WeVideoGate = lazy(() => import("../features/wevideo/WeVideoGate"));
+const WeVideoPage = lazy(() => import("../features/wevideo/WeVideoPage"));
 const FeedsGate = lazy(() => import("../features/feeds/FeedsGate"));
 const FeedsLayout = lazy(() => import("../features/feeds/FeedsLayout"));
 const FeedsHomeView = lazy(() => import("../features/feeds/FeedsHomeView"));
@@ -155,6 +162,10 @@ const AppLayoutContent: React.FC = () => {
               <Route path="/investing" element={<InvestingPage />} />
               <Route path="/vehicles-expenses" element={<VehiclesExpensesPage />} />
               <Route path="/general-expenses" element={<GeneralExpensesPage />} />
+              <Route path="/content/accounts" element={<ContentAccountsPage />} />
+              <Route path="/content/ideas" element={<ContentIdeasPage />} />
+              <Route path="/content/settings" element={<ContentSettingsPage />} />
+              <Route path="/content/approvals" element={<ContentApprovalPage />} />
               {/* Landing grid — public, guest-visible; the shortener itself lives at /shortener. */}
               <Route path="/tools" element={<ToolsIndexPage />} />
               <Route path="/shortener" element={<ShortenerPage />} />
@@ -219,6 +230,12 @@ const AppLayoutContent: React.FC = () => {
                   <Route index element={<LipsyncPage />} />
                 </Route>
               </Route>
+              {/* WeVideo studio -- any signed-in user (WeVideoGate sends guests to /auth). */}
+              <Route path="/wevideo" element={<WeVideoGate />}>
+                <Route element={<AppPageLayout />}>
+                  <Route index element={<WeVideoPage />} />
+                </Route>
+              </Route>
               <Route path="/feeds" element={<FeedsGate />}>
                 <Route element={<AppPageLayout />}>
                   <Route element={<FeedsLayout />}>
@@ -235,6 +252,7 @@ const AppLayoutContent: React.FC = () => {
                 <Route path="/profile" element={<ProfilePage />} />
               </Route>
               <Route path="/auth" element={<AuthPage />} />
+              <Route path="/auth/callback" element={<OAuthCallbackPage />} />
               {/* /privacy is the canonical URL given to Meta app review.
                   /privacy-policy is kept because external listings already
                   point at it -- both render the same page. */}

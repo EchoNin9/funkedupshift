@@ -7,6 +7,18 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _noStalePublishing():
+    """These tests cover the other sweeps; the 'publishing' recovery sweep
+    (JIN-30) is tested in test_social_content.py."""
+    from social import storage
+    with patch.object(storage, "findStalePublishingTargets", return_value=[]):
+        yield
+
+
 def _overdueParent(postId="post1"):
     return {"PK": f"POST#{postId}", "SK": "META", "postId": postId, "status": "pending"}
 

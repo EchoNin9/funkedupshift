@@ -5,6 +5,7 @@ import {
   canAccessInvesting,
   canCreateMemes,
   canAccessExpenses,
+  canAccessContent,
 } from "../shell/AuthContext";
 import {
   ChartBar,
@@ -51,6 +52,8 @@ import {
   Signpost,
   UploadSimple,
   Rss,
+  InstagramLogo,
+  FilmSlate,
 } from "@phosphor-icons/react";
 
 /** True when a module points to an external origin (must open via <a target="_blank"> rather than React Router). */
@@ -63,7 +66,7 @@ export interface PublicModule {
   id: string;
   label: string;
   path: string;
-  section: "discover" | "recommended" | "memes" | "squash" | "financial" | "vehicles" | "tools";
+  section: "discover" | "recommended" | "memes" | "squash" | "financial" | "vehicles" | "content" | "tools";
   minRole: "guest" | "user" | "manager" | "superadmin";
   /** Optional: custom visibility. If absent, uses hasRole(user, minRole). */
   visibility?: (user: AuthUser | null) => boolean;
@@ -106,6 +109,8 @@ export const PUBLIC_MODULES: PublicModule[] = [
   { id: "finances", label: "Finances", path: "/finances", section: "financial", minRole: "user", authOnly: true, group: "modules", icon: Wallet, description: "Accounts, budgets, transactions and insights." },
   { id: "investing", label: "Investing", path: "/investing", section: "financial", minRole: "user", visibility: canAccessInvesting, group: "modules", icon: ChartLineUp, description: "Watchlists and market data." },
   { id: "vehicles-expenses", label: "Vehicles Expenses", path: "/vehicles-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Car, description: "Log and track what your rides cost." },
+  { id: "content-accounts", label: "Content Studio", path: "/content/accounts", section: "content", minRole: "user", visibility: canAccessContent, group: "modules", icon: InstagramLogo, description: "Manage the Instagram accounts you create content for." },
+  { id: "content-approvals", label: "Content Approvals", path: "/content/approvals", section: "content", minRole: "user", visibility: canAccessContent, group: "modules", launcher: false, icon: InstagramLogo, description: "Review, edit and approve generated drafts before they're scheduled." },
   { id: "general-expenses", label: "General expenses", path: "/general-expenses", section: "vehicles", minRole: "user", visibility: canAccessExpenses, group: "modules", icon: Receipt, description: "Everything else that hits the books." },
   { id: "tools", label: "URL Shortener", path: "/shortener", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: LinkSimple, description: "Mint short links for long URLs." },
   { id: "passwordgen", label: "Password Generator", path: "/password", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Key, description: "Generate strong, random passwords in your browser." },
@@ -126,6 +131,7 @@ export const PUBLIC_MODULES: PublicModule[] = [
   { id: "textshare", label: "Text Share", path: "/textshare", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Note, description: "Share text snippets with an expiring link." },
   { id: "converters", label: "Converters", path: "/converters", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: ArrowsLeftRight, description: "Convert units, temperatures, and more." },
   { id: "lipsync", label: "Lipsync Studio", path: "/lipsync", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: VideoCamera, description: "Generate AI talking-head clips from a photo or video plus audio." },
+  { id: "wevideo", label: "WeVideo Studio", path: "/wevideo", section: "tools", minRole: "user", group: "tools", icon: FilmSlate, description: "Assemble clips, render MP4s and open the WeVideo editor." },
   { id: "feeds", label: "Feeds", path: "/feeds", section: "tools", minRole: "user", authOnly: true, group: "tools", icon: Rss, description: "Personal RSS reader and daily summary archive." },
   { id: "highlights", label: "Highlights", path: "/recommended/highlights", section: "recommended", minRole: "guest", group: "discover", icon: Sparkle, description: "Hand-picked properties worth a look." },
   { id: "highest-rated", label: "Highest Rated", path: "/recommended/highest-rated", section: "recommended", minRole: "guest", group: "discover", icon: Star, description: "The top of the index, by rating." },
@@ -145,7 +151,7 @@ export const ADMIN_MODULES: AdminModule[] = [
 ];
 
 /** Sections for sidebar grouping, in display order. */
-export const SECTIONS = ["discover", "recommended", "memes", "squash", "financial", "vehicles", "tools", "admin"] as const;
+export const SECTIONS = ["discover", "recommended", "memes", "squash", "financial", "vehicles", "content", "tools", "admin"] as const;
 
 /** Can this user open the module? (authOnly → any signed-in user; else visibility(); else hasRole(minRole).) */
 export function canOpenModule(m: PublicModule, user: AuthUser | null): boolean {
@@ -259,6 +265,18 @@ const MODULE_GROUPS: ModuleGroup[] = [
     ],
   },
   {
+    id: "content",
+    label: "Content Studio",
+    icon: InstagramLogo,
+    isVisible: canAccessContent,
+    getLinks: () => [
+      { path: "/content/accounts", label: "Accounts" },
+      { path: "/content/ideas", label: "Ideas" },
+      { path: "/content/approvals", label: "Approvals" },
+      { path: "/content/settings", label: "Settings" },
+    ],
+  },
+  {
     id: "squash",
     label: "Squash",
     icon: Trophy,
@@ -310,6 +328,7 @@ const MODULE_GROUPS: ModuleGroup[] = [
       { path: "/converters", label: "Converters" },
       { path: "/my-info", label: "My Info" },
       { path: "/lipsync", label: "Lipsync Studio" },
+      { path: "/wevideo", label: "WeVideo Studio" },
       { path: "/feeds", label: "Feeds" },
     ],
   },

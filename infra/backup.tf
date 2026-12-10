@@ -1,5 +1,6 @@
 # ------------------------------------------------------------------------------
-# AWS Backup (FUNK-80): fus-main, fus-tools, fus-social-posts, fus-media.
+# AWS Backup (FUNK-80): fus-main, fus-tools, fus-social-posts, fus-feeds,
+# fus-content (JIN-11), fus-media.
 # Daily/weekly/monthly rules, each copied to a ca-central-1 vault.
 # Vault Lock is deliberately NOT here (separate ticket).
 #
@@ -92,6 +93,7 @@ resource "aws_backup_selection" "dr" {
     aws_dynamodb_table.tools.arn,
     aws_dynamodb_table.socialPosts.arn,
     aws_dynamodb_table.feeds.arn,
+    aws_dynamodb_table.content.arn,
     aws_s3_bucket.media.arn,
   ]
 }

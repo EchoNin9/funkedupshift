@@ -10,6 +10,15 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 SOCIAL_MEDIA_BUCKET = os.environ.get("SOCIAL_MEDIA_BUCKET", "")
+# Content Studio posts (JIN-13) reference media in the content module's
+# bucket; this role may only GET content/* there (infra/social.tf).
+CONTENT_MEDIA_BUCKET = os.environ.get("CONTENT_MEDIA_BUCKET", "")
+MEDIA_SOURCE_CONTENT = "content"
+
+
+def bucketFor(mediaSource=None):
+    """The bucket a post's mediaKeys live in (parent item `mediaSource`)."""
+    return CONTENT_MEDIA_BUCKET if mediaSource == MEDIA_SOURCE_CONTENT else SOCIAL_MEDIA_BUCKET
 
 _s3 = None
 
@@ -35,17 +44,17 @@ def presignPut(key, contentType, expiresIn=3600):
     )
 
 
-def presignGet(key, expiresIn=3600):
+def presignGet(key, expiresIn=3600, bucket=None):
     """Presigned URL so a platform (e.g. Meta, phase 3) can fetch media by URL."""
     return _client().generate_presigned_url(
         "get_object",
-        Params={"Bucket": SOCIAL_MEDIA_BUCKET, "Key": key},
+        Params={"Bucket": bucket or SOCIAL_MEDIA_BUCKET, "Key": key},
         ExpiresIn=expiresIn,
     )
 
 
-def getBytes(key):
-    resp = _client().get_object(Bucket=SOCIAL_MEDIA_BUCKET, Key=key)
+def getBytes(key, bucket=None):
+    resp = _client().get_object(Bucket=bucket or SOCIAL_MEDIA_BUCKET, Key=key)
     return resp["Body"].read()
 
 

@@ -12,6 +12,15 @@
 #
 # data.aws_caller_identity.current is declared once in main.tf and reused
 # here (avoids a duplicate data source).
+#
+# JIN-13 (Content Studio publishing) adds exactly three narrow reaches into
+# infra/content.tf's resources, all on this role -- still nothing in main.tf:
+#   - s3:GetObject on aws_s3_bucket.contentMedia content/* (read-only; the
+#     publisher presigns a GET for Meta at publish time),
+#   - ssm:GetParameter on /funkedupshift/content/*/*/access-token (per-user
+#     Content Studio tokens; decrypted with the aws/ssm key grant below),
+#   - lambda:InvokeFunction on the content Lambda (publish-result callback).
+# The content role, in turn, may only invoke aws_lambda_function.socialApi.
 # ------------------------------------------------------------------------------
 
 # ------------------------------------------------------------------------------
@@ -183,6 +192,8 @@ data "archive_file" "social" {
     "collector/**",
     "tools/**",
     "feeds/**",
+    "content/**",
+    "wevideo/**",
     "tests/**",
     "requirements-test.txt",
   ]
@@ -251,6 +262,31 @@ resource "aws_iam_role_policy" "lambdaSocial" {
         Effect   = "Allow"
         Action   = ["sns:Publish"]
         Resource = aws_sns_topic.socialAlerts.arn
+      },
+      {
+        # JIN-13: read-only access to Content Studio media so the publisher
+        # can presign a GET for Meta. Objects only (no List), content/* only.
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${aws_s3_bucket.contentMedia.arn}/content/*"
+      },
+      {
+        # JIN-13: per-user Content Studio access tokens
+        # (/funkedupshift/content/{ownerSub}/{accountId}/access-token). Only
+        # the access-token leaf, GetParameter only (no GetParametersByPath, so
+        # this role can't enumerate content accounts). Decryption uses the
+        # existing aws/ssm kms:Decrypt grant below (same key, ViaService ssm).
+        # The CONTENT role's explicit kms:Decrypt Deny is unchanged.
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.awsRegion}:${data.aws_caller_identity.current.account_id}:parameter/funkedupshift/content/*/*/access-token"
+      },
+      {
+        # JIN-13: report publish results back to the content Lambda
+        # (social/content_bridge.py, async invoke). That one function only.
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = local.contentApiArn
       },
       {
         Effect   = "Allow"
@@ -373,6 +409,9 @@ locals {
     SOCIAL_SCHEDULE_GROUP     = aws_scheduler_schedule_group.social.name
     SOCIAL_PUBLISHER_ARN      = local.socialPublisherArn
     SOCIAL_SCHEDULER_ROLE_ARN = aws_iam_role.socialScheduler.arn
+    # JIN-13 Content Studio publishing (see the header comment).
+    CONTENT_MEDIA_BUCKET = aws_s3_bucket.contentMedia.bucket
+    CONTENT_API_FUNCTION = local.contentApiFunctionName
   }
 }
 

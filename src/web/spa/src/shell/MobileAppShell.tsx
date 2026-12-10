@@ -14,6 +14,7 @@ import { ThemeToggle } from "./ThemeToggle";
 /* Eager-loaded */
 import HomePage from "../features/home/HomePage";
 import AuthPage from "../features/auth/AuthPage";
+import OAuthCallbackPage from "../features/auth/OAuthCallbackPage";
 import ProfilePage from "../features/profile/ProfilePage";
 import MobileSettingsPage from "./MobileSettingsPage";
 import MobileMorePage from "./MobileMorePage";
@@ -44,12 +45,18 @@ const SquashPage = lazy(() => import("../features/squash/SquashPage"));
 const FinancesPage = lazy(() => import("../features/finances/FinancesPage"));
 const VehiclesExpensesPage = lazy(() => import("../features/vehicles/VehiclesExpensesPage"));
 const GeneralExpensesPage = lazy(() => import("../features/expenses/GeneralExpensesPage"));
+const ContentAccountsPage = lazy(() => import("../features/content/ContentAccountsPage"));
+const ContentIdeasPage = lazy(() => import("../features/content/ContentIdeasPage"));
+const ContentSettingsPage = lazy(() => import("../features/content/ContentSettingsPage"));
+const ContentApprovalPage = lazy(() => import("../features/content/ContentApprovalPage"));
 const MemeBrowsePage = lazy(() => import("../features/memes/MemeBrowsePage"));
 const MemeGeneratorPage = lazy(() => import("../features/memes/MemeGeneratorPage"));
 const MemeDetailPage = lazy(() => import("../features/memes/MemeDetailPage"));
 const EditMemePage = lazy(() => import("../features/memes/EditMemePage"));
 const PrivacyPolicyPage = lazy(() => import("../features/legal/PrivacyPolicyPage"));
 const FeedsGate = lazy(() => import("../features/feeds/FeedsGate"));
+const WeVideoGate = lazy(() => import("../features/wevideo/WeVideoGate"));
+const WeVideoPage = lazy(() => import("../features/wevideo/WeVideoPage"));
 const FeedsLayout = lazy(() => import("../features/feeds/FeedsLayout"));
 const FeedsHomeView = lazy(() => import("../features/feeds/FeedsHomeView"));
 const FeedDayView = lazy(() => import("../features/feeds/FeedDayView"));
@@ -144,6 +151,10 @@ export function MobileAppShell() {
                     <Route path="/financial" element={<Navigate to="/finances" replace />} />
                     <Route path="/vehicles-expenses" element={<VehiclesExpensesPage />} />
                     <Route path="/general-expenses" element={<GeneralExpensesPage />} />
+                    <Route path="/content/accounts" element={<ContentAccountsPage />} />
+                    <Route path="/content/ideas" element={<ContentIdeasPage />} />
+                    <Route path="/content/settings" element={<ContentSettingsPage />} />
+                    <Route path="/content/approvals" element={<ContentApprovalPage />} />
                     <Route path="/admin" element={<AdminLayout />}>
                       <Route index element={<AdminDashboard />} />
                       <Route path="branding" element={<BrandingPage />} />
@@ -161,6 +172,10 @@ export function MobileAppShell() {
                     <Route path="/more" element={<MobileMorePage />} />
                     <Route path="/mobile-settings" element={<MobileSettingsPage />} />
                     <Route path="/auth" element={<AuthPage />} />
+                    <Route path="/auth/callback" element={<OAuthCallbackPage />} />
+                    <Route path="/wevideo" element={<WeVideoGate />}>
+                      <Route index element={<WeVideoPage />} />
+                    </Route>
                     <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
                     <Route path="/feeds" element={<FeedsGate />}>
                       <Route element={<FeedsLayout showMobileHeading />}>

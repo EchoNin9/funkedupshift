@@ -95,7 +95,7 @@ def _targetKey(postId, platform, accountId):
 # --- writes -------------------------------------------------------------------
 
 
-def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, scheduleName=None):
+def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, scheduleName=None, extra=None):
     """Write the parent META item plus one TARGET item per fan-out account.
 
     `targets` is a list of {"platform": str, "accountId": str, "overrides": dict}.
@@ -124,6 +124,10 @@ def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, 
         "createdBy": createdBy or "",
         "scheduleName": scheduleName or "",
     }
+    # Additional parent attributes (Content Studio posts: contentRef +
+    # mediaSource). Never allowed to override the fields above.
+    for k, v in (extra or {}).items():
+        parent.setdefault(k, v)
 
     table = _tbl()
     try:
@@ -152,6 +156,30 @@ def createPost(postId, text, mediaKeys, links, scheduledAt, createdBy, targets, 
         table.put_item(Item=targetItem)
 
     return getPost(postId)
+
+
+def putCancelTombstone(postId, createdBy="", extra=None):
+    """Content Studio cancel of a post that doesn't exist (yet): write a
+    cancelled parent so a createContentPost still in flight for the same
+    postId fails its attribute_not_exists put (PostAlreadyExistsError) and
+    can never schedule a post its owner already cancelled. No statusKey /
+    monthKey, so it stays out of both GSIs (sweeps, calendar). Returns True
+    if written, False if a post with that id appeared meanwhile."""
+    now = _isoNowUtc()
+    item = {
+        "PK": f"POST#{postId}", "SK": "META", "entityType": "socialPost", "postId": postId,
+        "status": STATUS_CANCELLED, "tombstone": True, "createdAt": now, "updatedAt": now,
+        "createdBy": createdBy or "", "scheduleName": "",
+    }
+    for k, v in (extra or {}).items():
+        item.setdefault(k, v)
+    try:
+        _tbl().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def getPost(postId):
@@ -248,13 +276,27 @@ def rollupParentStatus(postId):
     return derived
 
 
+def _statusNotIn(statuses):
+    """Condition: target status is none of `statuses` (a str or iterable)."""
+    if isinstance(statuses, str):
+        statuses = (statuses,)
+    elif isinstance(statuses, (set, frozenset)):
+        statuses = sorted(statuses)  # deterministic expression
+    cond = None
+    for st in statuses:
+        part = Attr("status").ne(st)
+        cond = part if cond is None else cond & part
+    return cond
+
+
 def updateTargetStatus(postId, platform, accountId, status, expectedNotStatus=None, **fields):
     """Set a target's status (+ any of lastError/permalink/platformPostId).
-    When `expectedNotStatus` is given, the write is conditional on the
-    target's current status NOT equal to it (idempotency guard against a
-    double-publish race between a live schedule and the reconciliation
-    sweep) -- returns False (no exception) if that condition fails, True on
-    success.
+    When `expectedNotStatus` is given (one status, or a tuple/list/set of
+    them), the write is conditional on the target's current status NOT being
+    any of them (idempotency guard against a double-publish race between a
+    live schedule and the reconciliation sweep, and against reviving a
+    target a concurrent cancel already marked cancelled) -- returns False
+    (no exception) if that condition fails, True on success.
     """
     table = _tbl()
     now = _isoNowUtc()
@@ -275,7 +317,7 @@ def updateTargetStatus(postId, platform, accountId, status, expectedNotStatus=No
         "ExpressionAttributeValues": values,
     }
     if expectedNotStatus is not None:
-        kwargs["ConditionExpression"] = Attr("status").ne(expectedNotStatus)
+        kwargs["ConditionExpression"] = _statusNotIn(expectedNotStatus)
 
     try:
         table.update_item(**kwargs)
@@ -306,19 +348,56 @@ def markTargetProcessing(postId, platform, accountId, containerId, checkCount):
     containerCheckCount. Does NOT set statusKey -- the sparse byStatusTime
     GSI is STATUS#pending only, and a processing target must never appear
     there (the maintenance sweep would otherwise republish a post whose
-    media is still mid-processing, duplicating it)."""
+    media is still mid-processing, duplicating it).
+
+    Conditional on the target NOT already being terminal, so a container
+    check that was polling while a cancel (or the expired-container sweep)
+    resolved the target can't flip it back to processing and keep the
+    check loop alive. Returns True if written, False if the target had
+    already reached a terminal status."""
     table = _tbl()
     now = _isoNowUtc()
-    table.update_item(
-        Key=_targetKey(postId, platform, accountId),
-        UpdateExpression=(
-            "SET #s = :s, containerId = :c, containerCheckCount = :cnt, updatedAt = :u"
-        ),
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={
-            ":s": STATUS_PROCESSING, ":c": containerId, ":cnt": checkCount, ":u": now,
-        },
-    )
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression=(
+                "SET #s = :s, containerId = :c, containerCheckCount = :cnt, updatedAt = :u"
+            ),
+            ConditionExpression=_statusNotIn(TARGET_TERMINAL_STATUSES),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":s": STATUS_PROCESSING, ":c": containerId, ":cnt": checkCount, ":u": now,
+            },
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def claimProcessingTarget(postId, platform, accountId):
+    """Atomically move a target processing -> publishing. checkContainer
+    takes this claim immediately before the call that makes an async-
+    container post live, so it serialises against the Content Studio cancel
+    (cancelTargetIfStatusIn only cancels pending/processing targets): either
+    the cancel lands first and this returns False (nothing is published), or
+    the claim lands first and the cancel reports 'too late (publishing)'.
+    Returns True if claimed, False if the target was no longer processing."""
+    table = _tbl()
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET #s = :s, updatedAt = :u",
+            ConditionExpression=Attr("status").eq(STATUS_PROCESSING),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": STATUS_PUBLISHING, ":u": _isoNowUtc()},
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def findStuckProcessingTargets(olderThanMinutes):
@@ -381,6 +460,62 @@ def findExpiredContainerTargets(olderThanHours):
     return found
 
 
+def findStalePublishingTargets(olderThanMinutes):
+    """Target items stuck in status == publishing (claimed by a publisher
+    invocation that then died or timed out before recording the outcome)
+    whose updatedAt is older than the cutoff. Full-Scan, same rationale as
+    findStuckProcessingTargets."""
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(minutes=olderThanMinutes)
+    ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    table = _tbl()
+    found = []
+    kwargs = {
+        "FilterExpression": (
+            Attr("entityType").eq("socialTarget")
+            & Attr("status").eq(STATUS_PUBLISHING)
+            & Attr("updatedAt").lt(cutoff)
+        )
+    }
+    while True:
+        resp = table.scan(**kwargs)
+        found.extend(resp.get("Items", []))
+        lastKey = resp.get("LastEvaluatedKey")
+        if not lastKey:
+            break
+        kwargs["ExclusiveStartKey"] = lastKey
+    return found
+
+
+def resolveStalePublishingTarget(postId, platform, accountId, status, expectedUpdatedAt, **fields):
+    """Recovery write for a stuck 'publishing' target: set `status`
+    (published/failed) + fields ONLY while the target is still 'publishing'
+    with the updatedAt the sweep read -- so a publisher invocation that is
+    in fact still alive (and writes its own outcome) always wins. Returns
+    True if written."""
+    names = {"#s": "status"}
+    values = {":s": status, ":u": _isoNowUtc(), ":pub": STATUS_PUBLISHING, ":seen": expectedUpdatedAt}
+    sets = ["#s = :s", "updatedAt = :u"]
+    for k in ("lastError", "permalink", "platformPostId"):
+        if k in fields:
+            sets.append(f"{k} = :{k}")
+            values[f":{k}"] = fields[k] or ""
+    try:
+        _tbl().update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET " + ", ".join(sets),
+            ConditionExpression="#s = :pub AND updatedAt = :seen",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
 def incrementAttempt(postId, platform, accountId):
     """ADD attemptCount 1; returns the new count."""
     table = _tbl()
@@ -391,6 +526,28 @@ def incrementAttempt(postId, platform, accountId):
         ReturnValues="UPDATED_NEW",
     )
     return int(resp.get("Attributes", {}).get("attemptCount", 0))
+
+
+def cancelTargetIfStatusIn(postId, platform, accountId, allowedStatuses):
+    """Conditionally cancel one target: only while its status is one of
+    `allowedStatuses`. Returns True if cancelled, False if the target had
+    already moved on (e.g. a publisher claimed it). Used by the Content
+    Studio cancel, which must also stop a 'processing' target (otherwise its
+    container-check schedule would still publish it)."""
+    table = _tbl()
+    try:
+        table.update_item(
+            Key=_targetKey(postId, platform, accountId),
+            UpdateExpression="SET #s = :s, updatedAt = :u",
+            ConditionExpression=Attr("status").is_in(list(allowedStatuses)),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":s": STATUS_CANCELLED, ":u": _isoNowUtc()},
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def cancelPost(postId):

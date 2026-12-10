@@ -124,7 +124,8 @@ a sandbox without it, run `npx vite build` in `src/web/spa` to check the build.
 - **Isolated feature modules:** some features live outside the main API with
   their own handler, table, bucket and `infra/<name>.tf` —
   `src/lambda/social/` (scheduling), `src/lambda/tools/` (shortener/DNS),
-  `src/lambda/lipsync/` (AI video & lip-sync, see `docs/lipsync-design.md`).
+  `src/lambda/lipsync/` (AI video & lip-sync, see `docs/lipsync-design.md`),
+  `src/lambda/content/` (Content Studio, see `docs/content/README.md`).
   Adding a route to any of them needs a matching `aws_apigatewayv2_route`;
   `tests/test_route_coverage.py` fails otherwise.
 - **Auth:** Cognito (JWT authorizer), groups `admin` / `manager` / `user`.

@@ -11,6 +11,7 @@ A module-level cache avoids re-hitting SSM on every call within one warm
 Lambda container (mirrors the era_client.py _cache pattern).
 """
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -31,15 +32,16 @@ def _client():
     return _ssm
 
 
-def getParameter(name, decrypt=True):
-    """Fetch an SSM parameter by name, cached for the life of the container.
+def getParameter(name, decrypt=True, useCache=True):
+    """Fetch an SSM parameter by name, cached for the life of the container
+    (unless useCache=False).
 
     Raises SecretNotFoundError (not a raw botocore exception) if the
     parameter does not exist, so callers get a clear, typed error instead
     of a leaking ParameterNotFound.
     """
     cacheKey = (name, decrypt)
-    if cacheKey in _cache:
+    if useCache and cacheKey in _cache:
         return _cache[cacheKey]
 
     from botocore.exceptions import ClientError
@@ -54,7 +56,8 @@ def getParameter(name, decrypt=True):
         raise
 
     value = resp["Parameter"]["Value"]
-    _cache[cacheKey] = value
+    if useCache:
+        _cache[cacheKey] = value
     return value
 
 
@@ -65,14 +68,70 @@ def getBlueskyCredentials(accountId):
     return handle, appPassword
 
 
-def getInstagramCredentials(accountId):
+# --- per-user Content Studio accounts (JIN-13) ---------------------------------
+#
+# A social target whose accountId is "content:{ownerSub}:{contentAccountId}"
+# publishes with a Content Studio account's OWN token:
+#
+#     /funkedupshift/content/{ownerSub}/{contentAccountId}/access-token  (SecureString)
+#
+# That is the only thing Content Studio (JIN-11) stores in SSM -- the IG user
+# id lives on the IGAccount item in the content table, which this module can
+# not read, so the content Lambda passes it in the post's target overrides
+# ("igUserId") and the publisher hands it to getInstagramCredentials.
+
+CONTENT_ACCOUNT_PREFIX = "content:"
+CONTENT_PARAMS_PREFIX = "/funkedupshift/content"
+_CONTENT_PART_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
+_IG_USER_ID_RE = re.compile(r"\d{1,32}")
+
+
+def contentAccountKey(ownerSub, contentAccountId):
+    """The social-side accountId for a Content Studio account."""
+    if not (_CONTENT_PART_RE.fullmatch(ownerSub or "") and _CONTENT_PART_RE.fullmatch(contentAccountId or "")):
+        raise ValueError("invalid content account reference")
+    return f"{CONTENT_ACCOUNT_PREFIX}{ownerSub}:{contentAccountId}"
+
+
+def parseContentAccountKey(accountId):
+    """(ownerSub, contentAccountId) for a content account key, else None.
+    Strict: both parts must be [0-9A-Za-z-] so nothing can traverse SSM
+    paths."""
+    if not isinstance(accountId, str) or not accountId.startswith(CONTENT_ACCOUNT_PREFIX):
+        return None
+    parts = accountId[len(CONTENT_ACCOUNT_PREFIX):].split(":")
+    if len(parts) != 2 or not all(_CONTENT_PART_RE.fullmatch(p) for p in parts):
+        return None
+    return parts[0], parts[1]
+
+
+def getInstagramCredentials(accountId, igUserId=None):
     """Return (igUserId, accessToken) for an Instagram account from SSM.
 
     accessToken is the Page access token used for publishing (see
     docs/social/instagram-api-notes.md §9) -- in the Facebook Login model
     this project uses, that token is effectively non-expiring, unlike the
     optional shared long-lived user token (see getInstagramUserToken).
+
+    Content Studio accounts ("content:{ownerSub}:{accountId}", see above)
+    read the token from /funkedupshift/content/... and take `igUserId` from
+    the caller. Their token is NOT cached: an owner who replaces an expired
+    token must not be stuck behind a warm container's stale copy.
     """
+    if isinstance(accountId, str) and accountId.startswith(CONTENT_ACCOUNT_PREFIX):
+        parsed = parseContentAccountKey(accountId)
+        if parsed is None:
+            raise SecretNotFoundError("invalid Content Studio account reference")
+        if not _IG_USER_ID_RE.fullmatch(str(igUserId or "")):
+            raise SecretNotFoundError(
+                "Content Studio account has no Instagram user id (igUserId) -- set it on the account"
+            )
+        ownerSub, contentAccountId = parsed
+        accessToken = getParameter(
+            f"{CONTENT_PARAMS_PREFIX}/{ownerSub}/{contentAccountId}/access-token", decrypt=True, useCache=False
+        )
+        return str(igUserId), accessToken
+
     igUserId = getParameter(f"/funkedupshift/social/instagram/{accountId}/ig-user-id", decrypt=False)
     accessToken = getParameter(f"/funkedupshift/social/instagram/{accountId}/access-token", decrypt=True)
     return igUserId, accessToken
