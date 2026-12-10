@@ -12,6 +12,7 @@ flags it `needsAttention`; see ledger.py.
 """
 import logging
 import random
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from . import ledger as L
 from . import selectors as S
 from .browser import READY, RENDERING
 from .config import resolve_credit_floor
-from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, RenderFailed, SelectorError
+from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, PromptNotTyped, RenderFailed, SelectorError
 from .video import validate_mp4
 
 log = logging.getLogger("sonovid_worker")
@@ -34,6 +35,20 @@ MAX_DOWNLOAD_ATTEMPTS = 3
 JOB_LEVEL_API = (400, 404, 409, 413)
 # ... of which these will not fix themselves: flag the job for the owner
 NEEDS_ATTENTION_API = (400, 404, 413)
+# Flags (ledger "flag") for failures that may hit every job, not just one. One such idea is
+# flagged and the queue moves on; with PAUSE_AFTER_FLAGS of them unresolved, no NEW idea is
+# submitted (credits) until the owner looks. In-flight jobs keep running.
+FLAG_NOT_FOUND, FLAG_PROMPT_NOT_TYPED = "not_found", "prompt_not_typed"
+PAUSING_FLAGS = (FLAG_NOT_FOUND, FLAG_PROMPT_NOT_TYPED)
+PAUSE_AFTER_FLAGS = 2
+
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def is_uuid(value):
+    """True for a canonical 8-4-4-4-12 hex UUID string (the Content API's ideaId)."""
+    return isinstance(value, str) and _UUID_RE.fullmatch(value) is not None
 
 
 def _fits(text):
@@ -94,6 +109,7 @@ class Worker:
         self.rng = rng or random.Random()
         self.validate = validate
         self._floor = None  # resolved once per run, on the first submission check
+        self._listed = None  # idea ids the API lists this run (flags on others are resolved)
 
     def _check_credits(self, site, credits):
         """Before any submission: keep the reserve (exit 5) or stop on an unknown allowance (exit 2)."""
@@ -110,6 +126,9 @@ class Worker:
         work = []
         for req in requests:
             idea = req["ideaId"]
+            if not is_uuid(idea):  # never takes a job slot, never reaches a path or a submission
+                log.warning("ideaId %r is not a UUID; skipped", str(idea)[:40])
+                continue
             action = self.ledger.next_action(idea)
             job = self.ledger.get(idea) or {}
             if action == L.SKIP_EXHAUSTED:
@@ -134,17 +153,60 @@ class Worker:
         self._floor = None
         requests = self.api.list_sonovid_requests(self.cfg.account_id or None)
         log.info("%d sonovid request(s) waiting", len(requests))
+        self._listed = {r["ideaId"] for r in requests}
         work = self._plan(requests, max_jobs, dry_run)
-        if not work:
+        held = []
+        if self._submissions_paused() and not dry_run:  # don't even open the browser just to hold every job
+            held = [r["ideaId"] for r, action in work if action == L.SUBMIT]
+            work = [w for w in work if w[1] != L.SUBMIT]
+        if not work and not held:
             log.info("nothing to do")
             return EXIT_OK
-        failures = []
+        failures, attempted = [], 0
+        if work:
+            attempted = self._run_jobs(work, dry_run, failures, held)
+        problems = []
+        if failures:
+            problems.append(f"{len(failures)} of {attempted} job(s) failed: " + " | ".join(failures))
+        if held:
+            problems.append(f"new submissions paused, {len(held)} idea(s) not submitted: " + self._pause_reason())
+            log.warning("%s", problems[-1])
+        if problems:
+            raise JobError(" || ".join(problems))
+        return EXIT_OK
+
+    def _pausing_flags(self):
+        """Listed ideas flagged for a failure that may hit EVERY job (not found / prompt not typed), unresolved.
+
+        An idea the API no longer lists (attached by hand) no longer counts."""
+        listed = getattr(self, "_listed", None)
+        return sorted(idea for idea, job in self.ledger.jobs.items()
+                      if job.get("needsAttention") and job.get("flag") in PAUSING_FLAGS
+                      and (listed is None or idea in listed))
+
+    def _submissions_paused(self):
+        return len(self._pausing_flags()) >= PAUSE_AFTER_FLAGS
+
+    def _pause_reason(self):
+        flagged = self._pausing_flags()
+        return (f"{len(flagged)} ideas are flagged as not found on /creations or prompt not typed "
+                f"({', '.join(flagged)}), so the matching or typing may be broken for every job. Check "
+                "/creations and selectors.py, then delete their needsAttention (and renderMisses for not "
+                "found) in ledger.json (README, 'Needs attention')")
+
+    def _run_jobs(self, work, dry_run, failures, held):
+        """Process `work` in one browser session; returns how many jobs were attempted (not held)."""
+        attempted = 0
         with self.site_factory() as site:
             site.ensure_session()
-            for i, (req, _) in enumerate(work):
-                if i:
-                    self.sleep(self.rng.uniform(*self.cfg.job_delay))
+            for req, action in work:
                 idea = req["ideaId"]
+                if action == L.SUBMIT and not dry_run and self._submissions_paused():  # tipped earlier this run
+                    held.append(idea)
+                    continue
+                if attempted:
+                    self.sleep(self.rng.uniform(*self.cfg.job_delay))
+                attempted += 1
                 try:
                     if dry_run:
                         self.preview(site, req)
@@ -158,9 +220,7 @@ class Worker:
                         raise
                     failures.append(f"{idea}: {e}")
                     log.warning("idea %s: API rejected the clip: %s", idea, e)
-        if failures:
-            raise JobError(f"{len(failures)} of {len(work)} job(s) failed: " + " | ".join(failures))
-        return EXIT_OK
+        return attempted
 
     # --- dry run: read-only -----------------------------------------------------
     def preview(self, site, req):
@@ -168,7 +228,10 @@ class Worker:
         idea = req["ideaId"]
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
-        if action == L.SUBMIT:
+        if action == L.SUBMIT and self._submissions_paused():
+            log.warning("[dry-run] idea %s: would NOT submit: new submissions paused (%s); credits %d",
+                        idea, self._pause_reason(), credits)
+        elif action == L.SUBMIT:
             self._check_credits(site, credits)
             attempt = int((self.ledger.get(idea) or {}).get("attempts", 0)) + 1
             log.info("[dry-run] idea %s: would submit a %d-char prompt (attempt %d/%d); credits %d",
@@ -179,6 +242,8 @@ class Worker:
     # --- one job -----------------------------------------------------------
     def process(self, site, req):
         idea = req["ideaId"]
+        if not is_uuid(idea):  # _plan skips these; it names the download file, so check again here
+            raise JobError(f"ideaId {str(idea)[:40]!r} is not a UUID; skipped, nothing submitted")
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
         log.info("idea %s: next step %s; credit balance %s", idea, action, credits)
@@ -205,8 +270,12 @@ class Worker:
     def _submit(self, site, req, credits):
         idea, prompt = req["ideaId"], req["sonovidPrompt"]
         self._check_credits(site, credits)
-        if len(prompt) > S.PROMPT_MAX_CHARS:
-            msg = f"sonovidPrompt is {len(prompt)} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}"
+        msg, typed = None, len(" ".join(prompt.split()))  # what submit() types: whitespace collapsed
+        if typed > S.PROMPT_MAX_CHARS:
+            msg = f"sonovidPrompt is {typed} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}"
+        elif typed < S.PROMPT_MIN_CHARS:
+            msg = f"sonovidPrompt is blank or under {S.PROMPT_MIN_CHARS} chars (sonovid.ai's minimum)"
+        if msg:
             self.ledger.update(idea, needsAttention=msg, lastError=msg)
             raise JobError(msg + " (nothing submitted)")
         exclude = site.matching_creations(prompt)
@@ -224,6 +293,11 @@ class Worker:
         except LowCreditsError:
             if clicked:  # sonovid refused after the click: no render, no credits spent
                 self.ledger.restore(idea, before)
+            raise
+        except PromptNotTyped as e:
+            # not clicked, nothing spent; the page rewrites or cuts the prompt (maxlength, auto-format?),
+            # so it would fail the same way every run: flag it instead of taking a job slot forever
+            self.ledger.update(idea, needsAttention=str(e), lastError=str(e), flag=FLAG_PROMPT_NOT_TYPED)
             raise
         if ref:
             self.ledger.update(idea, renderRef=ref)
@@ -253,11 +327,14 @@ class Worker:
             log.info("idea %s: still rendering (%d/%d); will check again next run", idea, waits, cap)
             return False
         misses = int(job.get("renderMisses") or 0) + 1
-        self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
         if misses >= cap:
-            raise SelectorError(f"idea {idea}: our creation was not found on /creations after {misses} runs "
-                                "(selectors.CREATION_CARD / CREATION_CARD_PROMPT / FULL_PROMPT_TEXT?). "
-                                "It stays 'submitted'; nothing will be resubmitted")
+            # Flag it (like a stuck render) so later runs skip it: in-flight jobs go first, so an
+            # unflagged miss would hold up every other idea forever.
+            msg = (f"our creation was not found on /creations after {misses} runs (selectors.CREATION_CARD / "
+                   "CREATION_CARD_PROMPT / FULL_PROMPT_TEXT?)")
+            self.ledger.update(idea, renderMisses=misses, needsAttention=msg, lastError=msg, flag=FLAG_NOT_FOUND)
+            raise JobError(msg + "; it stays 'submitted', not resubmitting. Check /creations by hand")
+        self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
         log.info("idea %s: our creation is not listed yet (%d/%d); will look again next run", idea, misses, cap)
         return False
 
