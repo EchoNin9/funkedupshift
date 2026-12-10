@@ -213,15 +213,35 @@ def test_queue_failure_marks_idea_failed(genEnv):
     assert jwtCall("POST", f"/content/ideas/{idea['ideaId']}/generate")[0] == 202
 
 
+def _putDraft(idea, draftId, mediaKeys):
+    storage.putItem({"PK": storage.ownerPk(ALICE), "SK": storage.draftSk(draftId), "entityType": "DRAFT",
+                     "draftId": draftId, "ideaId": idea["ideaId"], "accountId": idea["accountId"], "attempt": 1,
+                     "format": "STORIES", "status": "pending_approval", "mediaKeys": mediaKeys,
+                     "createdAt": "2026-12-01T00:00:00Z"})
+
+
 def test_detail_includes_drafts_with_urls(genEnv):
     idea = makeIdea()
-    storage.putItem({"PK": storage.ownerPk(ALICE), "SK": storage.draftSk("d1"), "entityType": "DRAFT",
-                     "draftId": "d1", "ideaId": idea["ideaId"], "accountId": idea["accountId"], "attempt": 1,
-                     "format": "STORIES", "status": "pending_approval", "mediaKeys": ["content/x/story.jpg"],
-                     "createdAt": "2026-12-01T00:00:00Z"})
+    key = f"content/{ALICE}/drafts/d1/story.jpg"
+    _putDraft(idea, "d1", [key])
     detail = jwtCall("GET", f"/content/ideas/{idea['ideaId']}/detail")[1]
-    assert detail["drafts"][0]["mediaUrls"] == ["https://signed/content/x/story.jpg?op=get_object"]
+    assert detail["drafts"][0]["mediaUrls"] == [f"https://signed/{key}?op=get_object"]
+    assert detail["drafts"][0]["mediaKeys"] == [key]
     assert "PK" not in detail["drafts"][0]
+
+
+def test_detail_media_urls_only_for_owned_key_lists(genEnv):
+    # JIN-90: a draft stored with mediaKeys="generating" must not be signed
+    # one character at a time; keys outside the owner's prefix are dropped
+    # from both lists so mediaUrls[i] still matches mediaKeys[i].
+    idea = makeIdea()
+    owned = f"content/{ALICE}/drafts/d2/story.jpg"
+    _putDraft(idea, "d1", "generating")
+    _putDraft(idea, "d2", ["content/someone-else/story.jpg", owned, f"content/{ALICE}/../x.jpg", 7])
+    drafts = {d["draftId"]: d for d in jwtCall("GET", f"/content/ideas/{idea['ideaId']}/detail")[1]["drafts"]}
+    assert drafts["d1"]["mediaUrls"] == [] and drafts["d1"]["mediaKeys"] == []
+    assert drafts["d2"]["mediaUrls"] == [f"https://signed/{owned}?op=get_object"]
+    assert drafts["d2"]["mediaKeys"] == [owned]
 
 
 def test_music_upload_list_delete(genEnv):

@@ -69,7 +69,14 @@ def ideaDetail(event, ctx, ideaId):
     drafts = []
     for d in ideas.draftsForIdea(owner, idea):
         pub = {k: v for k, v in d.items() if k not in ("PK", "SK", "entityType")}
-        pub["mediaUrls"] = [media.viewUrl(k) for k in d.get("mediaKeys") or []]
+        # Only a list of owner-scoped string keys is signed (a draft once
+        # stored mediaKeys="generating" and got one URL per character).
+        # mediaKeys is narrowed to match so the SPA's mediaUrls[i] still
+        # lines up with mediaKeys[i].
+        rawKeys = d.get("mediaKeys")
+        keys = [k for k in rawKeys if media.isOwnedKey(owner, k)] if isinstance(rawKeys, list) else []
+        pub["mediaKeys"] = keys
+        pub["mediaUrls"] = [media.viewUrl(k) for k in keys]
         drafts.append(pub)
     account = storage.getItem(owner, storage.accountSk(idea.get("accountId", ""))) or {}
     return _resp({

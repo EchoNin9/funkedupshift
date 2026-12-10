@@ -590,13 +590,22 @@ def _realTable(captured):
         captured.append(json.loads(request.body))
         return AWSResponse(request.url, 200, {}, _Body())
 
-    res = boto3.resource("dynamodb", region_name="us-east-1", aws_access_key_id="testing",
-                         aws_secret_access_key="testing")
+    # An isolated session with explicit credentials: the default session would
+    # resolve AWS_PROFILE from the environment and fail on a missing profile.
+    session = boto3.session.Session(aws_access_key_id="testing", aws_secret_access_key="testing",
+                                    region_name="us-east-1")
+    res = session.resource("dynamodb")
     res.meta.client.meta.events.register("before-send.dynamodb", send)
     return res.Table("fus-content-test")
 
 
-def test_finish_draft_sends_media_keys_list_through_real_boto3(monkeypatch):
+@pytest.fixture
+def _noAwsProfile(monkeypatch):
+    for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_finish_draft_sends_media_keys_list_through_real_boto3(monkeypatch, _noAwsProfile):
     captured = []
     monkeypatch.setattr(storage, "_tbl", lambda: _realTable(captured))
     keys = [f"content/{ALICE}/drafts/d1/reel.mp4"]
@@ -614,7 +623,7 @@ def test_finish_draft_sends_media_keys_list_through_real_boto3(monkeypatch):
     assert len(set(names)) == len(sets) + 1 and len(set(values)) == len(sets) + 1
 
 
-def test_update_item_refuses_placeholders_the_condition_builder_owns(monkeypatch):
+def test_update_item_refuses_placeholders_the_condition_builder_owns(monkeypatch, _noAwsProfile):
     from boto3.dynamodb.conditions import Attr
 
     captured = []
