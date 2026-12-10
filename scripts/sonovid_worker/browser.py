@@ -17,7 +17,8 @@ from pathlib import Path
 
 from . import challenge
 from . import selectors as S
-from .errors import AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, RenderFailed, SelectorError
+from .errors import (AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, PromptNotTyped, RenderFailed,
+                     SelectorError)
 from .state import ensure_dir
 
 log = logging.getLogger("sonovid_worker")
@@ -49,40 +50,38 @@ def _int(s):
     return int(s.replace(",", ""))
 
 
-def _ambiguous(text):
-    """True when the text may not be one plain balance, so nothing may be read from it (fail closed):
-    usage wording, plan / period wording, a minus sign before a number, or more than one "N credits"."""
-    return (re.search(S.CREDIT_USAGE_REGEX, text, re.I) is not None
-            or re.search(S.CREDIT_PLAN_REGEX, text, re.I) is not None
-            or re.search(S.CREDIT_NEGATIVE_REGEX, text, re.I) is not None
-            or len(re.findall(S.CREDIT_BALANCE_REGEX, text, re.I)) > 1)
+def _read_credits(text):
+    """(balance, total or None) when the text is exactly one plain balance, else None (fail closed).
+
+    Unreadable: usage wording, plan / period wording, a minus sign before a number, any number
+    besides the balance (and the total in "N / M credits"), or a balance above its total. A usage
+    count, a plan allowance, a debt or a second figure must never be read as the balance."""
+    text = text or ""
+    for rx in (S.CREDIT_USAGE_REGEX, S.CREDIT_PLAN_REGEX, S.CREDIT_NEGATIVE_REGEX):
+        if re.search(rx, text, re.I):
+            return None
+    numbers = len(re.findall(S.CREDIT_NUMBER_REGEX, text))
+    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
+    if m:
+        balance, total = _int(m.group(1)), _int(m.group(2))
+        # "7,500 / 750 credits" (total first?) would read a balance 10x too high
+        return (balance, total) if numbers == 2 and balance <= total else None
+    m = re.search(S.CREDIT_BALANCE_REGEX, text, re.I)
+    return (_int(m.group(1)), None) if m and numbers == 1 else None
 
 
 def parse_credits(text):
-    """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None unless the text has the "N credits" shape.
-
-    None (unreadable: the worker stops, nothing is submitted) whenever the text says "used", has
-    per / month / year / plan wording, a negative number, or more than one "N credits": a usage
-    count, a plan allowance or a debt must never be read as the balance."""
-    text = text or ""
-    if _ambiguous(text):
-        return None
-    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
-    if m:
-        return _int(m.group(1))
-    m = re.search(S.CREDIT_BALANCE_REGEX, text, re.I)
-    return _int(m.group(1)) if m else None
+    """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None (unreadable: the worker stops, nothing
+    is submitted) unless the text is exactly one plain balance (see _read_credits)."""
+    read = _read_credits(text)
+    return read[0] if read else None
 
 
 def parse_credit_allowance(text):
     """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total, or parse_credits() would
     call it unreadable."""
-    text = text or ""
-    if _ambiguous(text):
-        return None
-    m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
-    total = _int(m.group(2)) if m else 0
-    return total if total > 0 else None
+    read = _read_credits(text)
+    return read[1] if read and read[1] else None
 
 
 def normalize_prompt(text):
@@ -499,6 +498,24 @@ class SonovidSite:
     def _card_in_progress(self, card):
         return bool(re.search(S.RENDER_IN_PROGRESS_TEXT, self._card_status_text(card), re.IGNORECASE))
 
+    def _require_readable_cards(self):
+        """Before NOT_FOUND: /creations must show at least one card with an ID and a prompt preview.
+
+        We submitted a creation, so the page can't be empty. With no readable card a
+        selector broke: every render would look "not listed yet" while new ideas kept
+        being submitted (and paid for). Exit 6 instead, which stops the run.
+        Reads the CURRENT page: wait_for_render() is on /creations.
+        """
+        for card in self._cards():
+            try:
+                if self._card_id(card) and card.locator(S.CREATION_CARD_PROMPT).count():
+                    return
+            except self._PWError:
+                continue
+        raise self._ui_changed("our creation is not on /creations and no card there shows an ID and a prompt "
+                               "(selectors.CREATION_CARD / CREATION_CARD_ID / CREATION_CARD_PROMPT); "
+                               "nothing was resubmitted")
+
     def wait_for_render(self, prompt, render_ref, timeout, exclude_refs=()):
         """(READY | RENDERING | NOT_FOUND, our creation id or None).
 
@@ -531,6 +548,8 @@ class SonovidSite:
                     self._ready = (ref, card)
                     return READY, ref
             if now >= deadline:
+                if not seen:
+                    self._require_readable_cards()
                 return (RENDERING if seen else NOT_FOUND), ref
             poll = self.cfg.poll_interval
             self.sleep(poll + self.rng.uniform(0, poll / 2))
@@ -564,7 +583,7 @@ class SonovidSite:
             typed = None
         if typed != text:
             got = "is unreadable" if typed is None else f"holds {len(typed)} chars"
-            raise JobError(f"the prompt box {got} after typing, not exactly the {len(text)}-char prompt "
+            raise PromptNotTyped(f"the prompt box {got} after typing, not exactly the {len(text)}-char prompt "
                            "(selectors.PROMPT_INPUT?); Generate not clicked, nothing submitted")
         button = self._require("GENERATE_BUTTON")
         if not button.is_enabled():

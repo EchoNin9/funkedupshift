@@ -25,8 +25,8 @@ from scripts.sonovid_worker.api import ContentApi  # noqa: E402
 from scripts.sonovid_worker.browser import (  # noqa: E402
     NOT_FOUND, READY, RENDERING, parse_credit_allowance, parse_credits, session_expired_message)
 from scripts.sonovid_worker.errors import (  # noqa: E402
-    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, RenderFailed, SelectorError,
-    StateDecryptError)
+    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, PromptNotTyped, RenderFailed,
+    SelectorError, StateDecryptError)
 from scripts.sonovid_worker.redact import Redactor, setup_logging  # noqa: E402
 from scripts.sonovid_worker.state import RunLock, StateStore, write_private  # noqa: E402
 from scripts.sonovid_worker.worker import Worker, check_credit_floor, describe, is_uuid  # noqa: E402
@@ -170,7 +170,8 @@ def test_api_network_error_and_bad_shape():
         ContentApi(BASE, TOKEN, urlopen=FakeUrlopen(FakeResp(200, b'{"mediaId": "m"}'))).upload_url(IDEA1, 1, "a", "b")
 
 
-def test_api_never_follows_a_redirect_so_the_token_stays_put():
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_api_never_follows_a_redirect_so_the_token_stays_put(code):
     # urllib's default redirect handler copies Authorization onto the redirect target (any host).
     # A real local server and the default opener (no urlopen fake): the redirect target is never hit.
     import threading
@@ -182,7 +183,7 @@ def test_api_never_follows_a_redirect_so_the_token_stays_put():
         def _answer(self):
             seen.append((self.path, self.headers.get("Authorization")))
             if self.path.startswith("/content/"):
-                self.send_response(302)
+                self.send_response(code)
                 self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -205,10 +206,10 @@ def test_api_never_follows_a_redirect_so_the_token_stays_put():
         api = ContentApi(f"http://127.0.0.1:{srv.server_port}", TOKEN, timeout=5)
         with pytest.raises(ApiError) as e:
             api.list_sonovid_requests()
-        assert e.value.status == 302 and "redirect" in str(e.value) and TOKEN not in str(e.value)
+        assert e.value.status == code and "redirect" in str(e.value) and TOKEN not in str(e.value)
         with pytest.raises(ApiError) as e:
-            api.confirm(IDEA1, MEDIA1)
-        assert e.value.status == 302
+            api.confirm(IDEA1, MEDIA1)  # a POST
+        assert e.value.status == code and e.value.exit_code == 7
     finally:
         srv.shutdown()
         srv.server_close()
@@ -304,8 +305,10 @@ class FakeSite:
     """Same methods as browser.SonovidSite. `renders`: wait_for_render outcomes (tuples or exceptions)."""
 
     def __init__(self, credits=5000, crash_after_click=False, renders=(), session_error=None, missing=(),
-                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False, allowance=None):
+                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False, allowance=None,
+                 submit_error=None):
         self.credits = credits
+        self.submit_error = submit_error  # raised BEFORE before_click (e.g. PromptNotTyped)
         self.allowance = allowance
         self.crash_after_click = crash_after_click
         self.renders = list(renders)
@@ -344,6 +347,8 @@ class FakeSite:
 
     def submit(self, prompt, before_click=None):
         self.calls.append(("submit", prompt))
+        if self.submit_error:
+            raise self.submit_error
         before_click()
         if self.crash_after_click:
             raise RuntimeError("process killed right after clicking Generate")
@@ -531,6 +536,19 @@ def test_render_not_found_is_info_then_flags_never_resubmits(tmp_path):
     assert "wait" not in site.names()  # flagged: skipped, no render_timeout wait on /creations
 
 
+def test_unreadable_creations_page_stops_the_run_before_a_new_submission(tmp_path):
+    # browser.wait_for_render raises SelectorError when /creations shows no readable card (a selector
+    # broke): in-flight jobs go first, so no new idea is submitted (and paid for) while that lasts
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two")
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    for _ in range(3):
+        site = FakeSite(renders=[SelectorError("no card on /creations shows an ID and a prompt")])
+        with pytest.raises(SelectorError):
+            _worker(tmp_path, api, site).run()
+        assert "submit" not in site.names() and _job(tmp_path) is None
+    assert not _job(tmp_path, IDEA2).get("needsAttention")
+
+
 def test_render_not_found_at_the_cap_does_not_block_other_jobs(tmp_path):
     # in-flight jobs go first: an unflagged miss used to stop every run before any other idea ran
     L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two", renderMisses=2)
@@ -618,6 +636,32 @@ def test_nothing_to_do_never_opens_browser(tmp_path):
     assert site.calls == []
 
 
+@pytest.mark.parametrize("prompt", ["   ", "\n\t ", "ab", " a \n "])
+def test_blank_or_too_short_prompt_flags_without_submit(tmp_path, prompt):
+    site = FakeSite()
+    with pytest.raises(JobError, match="blank or under 3"):
+        _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": prompt}]), site).run()
+    assert "submit" not in site.names() and "matching" not in site.names()
+    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
+
+
+def test_prompt_box_mismatch_flags_the_idea_and_frees_the_queue(tmp_path):
+    site = FakeSite(submit_error=PromptNotTyped("the prompt box holds 50 chars; Generate not clicked"))
+    with pytest.raises(JobError) as e:
+        _worker(tmp_path, FakeApi(), site).run()
+    assert e.value.exit_code == 8
+    job = _job(tmp_path)
+    assert "Generate not clicked" in job["needsAttention"] and job["attempts"] == 0 and not job.get("status")
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0 and site.calls == []  # skipped, not retried every run
+    led = L.Ledger(tmp_path)  # the owner deletes needsAttention: a fresh submission, still attempt 1
+    led.jobs[IDEA1].pop("needsAttention")
+    led.save()
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert site.names().count("submit") == 1 and _job(tmp_path)["attempts"] == 1
+
+
 def test_prompt_too_long_flags_without_submit(tmp_path):
     site = FakeSite()
     with pytest.raises(JobError):
@@ -626,15 +670,31 @@ def test_prompt_too_long_flags_without_submit(tmp_path):
     assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
 
 
-@pytest.mark.parametrize("idea", ["../../etc/x", "a/b", "not-a-uuid", IDEA1 + "/..", IDEA1[:-1], 12345])
-def test_non_uuid_idea_id_is_skipped_before_anything_is_spent(tmp_path, idea):
+@pytest.mark.parametrize("idea", ["../../etc/x", "a/b", "not-a-uuid", IDEA1 + "/..", IDEA1[:-1], IDEA1 + "\n", 12345])
+def test_non_uuid_idea_id_is_skipped_and_never_takes_a_job_slot(tmp_path, caplog, idea):
     site = FakeSite()
     api = FakeApi(requests=[{"ideaId": idea, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    with caplog.at_level(logging.WARNING, logger="sonovid_worker"):
+        assert _worker(tmp_path, api, site).run(max_jobs=1) == 0  # --once: the bad id first still lets IDEA2 run
+    assert [c[1] for c in site.calls if c[0] == "submit"] == ["p two"]
+    assert set(L.Ledger(tmp_path).jobs) == {IDEA2} and _job(tmp_path, IDEA2)["status"] == L.ATTACHED
+    warnings = [r.getMessage() for r in caplog.records if "not a UUID" in r.getMessage()]
+    assert len(warnings) == 1 and "\n" not in warnings[0]
+
+
+def test_non_uuid_idea_id_dry_run_says_nothing_about_submitting(tmp_path, caplog):
+    api = FakeApi(requests=[{"ideaId": "../x", "sonovidPrompt": "p one"}])
+    site = FakeSite()
+    with caplog.at_level(logging.INFO, logger="sonovid_worker"):
+        assert _worker(tmp_path, api, site).run(dry_run=True) == 0
+    assert site.calls == [] and not any("would submit" in r.getMessage() for r in caplog.records)
+
+
+def test_process_refuses_a_non_uuid_idea_id_even_if_called_directly(tmp_path):
+    site = FakeSite()
     with pytest.raises(JobError, match="not a UUID"):
-        _worker(tmp_path, api, site).run()
-    assert [c[1] for c in site.calls if c[0] == "submit"] == ["p two"]  # only IDEA2 was submitted
-    assert set(L.Ledger(tmp_path).jobs) == {IDEA2}
-    assert _job(tmp_path, IDEA2)["status"] == L.ATTACHED
+        _worker(tmp_path, FakeApi(), site).process(site, {"ideaId": "../../x", "sonovidPrompt": "p"})
+    assert site.calls == [] and L.Ledger(tmp_path).jobs == {}
 
 
 def test_is_uuid():
@@ -719,8 +779,6 @@ def test_parse_credits_never_reads_used_as_the_balance(text):
     ("750 / 7,500 creditsUpgrade", 750, 7500), ("1 creditTop up", 1, None),
     # lowercase glued text: only the small allowlist (left, remaining) parses
     ("750 / 7,500 creditsremaining", 750, 7500), ("1 creditleft", 1, None),
-    # "credited" is not a credit balance: the real "750 credits" after it is read, not the 500
-    ("Bonus 500 credited · 750 credits", 750, None),
 ])
 def test_parse_credits_shapes(text, balance, allowance):
     assert parse_credits(text) == balance
@@ -758,7 +816,7 @@ def test_parse_credits_usage_words_and_lowercase_glue_are_unreadable(text):
     assert parse_credit_allowance(text) is None
 
 
-@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750),
+@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, reused", 750),
                                           ("1,250 credits, unspent", 1250), ("1,250 credits misusage", 1250),
                                           ("unused 1,250 credits", 1250), ("1,250 creditsTop up", 1250),
                                           ("1,250 creditsUpgrade", 1250), ("1,250 creditsSpend more", 1250),
@@ -780,7 +838,19 @@ def test_parse_credits_used_must_be_a_whole_word(text, balance):
     "750 / 7,500 credits \u00b7 300 credits", "1 credit 2 credits",
     # a minus sign before a number: a debt, never a balance (it used to read "-50 credits" as 50)
     "-50 credits", "- 50 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
-    "750 / -7,500 credits",
+    "750 / -7,500 credits", "\u201350 credits", "\u201150 credits", "\uff0d50 credits", "\u201450 credits",
+    # any number besides the balance (and the total in "N / M credits"): which one is the balance is a guess
+    "1,250 left of 7,500 credits", "1,250 out of 7,500 credits", "1,250 remaining / 7,500 credits",
+    "Balance 1,250 \u00b7 Allowance 7,500 credits", "Balance 1,250 \u00b7 7,500 credits", "Renews 2026-12-10 \u00b7 1,250 credits",
+    "Bonus 500 credited \u00b7 750 credits", "750 / 7,500 credits, 0 reused", "1,250.5 credits",
+    # more plan / period / quota wording, and rates written with a slash
+    "7,500 credits / week", "7,500 credits weekly", "7,500 credits daily", "7,500 credits/wk", "7,500 credits/day",
+    "7,500 credits/m", "7,500 credits p/m", "7,500 credits pm", "7,500 credits total", "7,500 credits included",
+    "Max 7,500 credits", "Up to 7,500 credits", "Allowance: 7,500 credits", "Quota 7,500 credits",
+    "Pro 7,500 credits", "Plus \u00b7 7,500 credits", "7,500 credits every 30 days", "7,500 creditsPERMONTH",
+    "7,500 creditspermonth", "7,500 CREDITSWEEKLY", "Starter tier: 7,500 credits",
+    # a total smaller than the balance: the numbers are the other way round, or not what they seem
+    "7,500 / 750 credits", "751 of 750 credits",
 ])
 def test_parse_credits_plan_wording_several_numbers_and_negatives_are_unreadable(text):
     assert parse_credits(text) is None
@@ -792,8 +862,8 @@ def test_parse_credits_plan_wording_several_numbers_and_negatives_are_unreadable
     ("1,250 credits", 1250, None), ("750 / 7,500 credits", 750, 7500), ("1,250 credits remaining", 1250, None),
     ("1,250 credits \u00b7 Top up", 1250, None), ("1,250 credits, more soon", 1250, None),
     ("1,250 credits \u00b7 Promo", 1250, None), ("1,250 credits \u00b7 Explanation", 1250, None),
-    ("1,250 credits \u00b7 Super", 1250, None), ("Renews 2026-12-10 \u00b7 1,250 credits", 1250, None),
-    ("1,250 credits \u2014 Upgrade", 1250, None), ("Bonus 500 credited \u00b7 750 credits", 750, None),
+    ("1,250 credits \u00b7 Super", 1250, None), ("1,250 credits \u2014 Upgrade", 1250, None),
+    ("1,250 creditsTop up", 1250, None), ("750 of 7,500 credits", 750, 7500), ("7,500 / 7,500 credits", 7500, 7500),
 ])
 def test_parse_credits_plain_balances_still_read(text, balance, allowance):
     assert parse_credits(text) == balance

@@ -66,16 +66,28 @@ CREDIT_ALLOWANCE_REGEX = r"([0-9][0-9,]*)\s*(?:/|of)\s*([0-9][0-9,]*)\s*" + _CRE
 # "MISUSAGE" are not usage words.
 CREDIT_USAGE_REGEX = (r"(?:(?<![a-z])" + _USAGE_WORD +
                       r"|(?<=(?-i:[a-z]))(?:(?-i:U)(?:sed|sage)|(?-i:S)pent|(?-i:C)onsumed))(?![a-z])")  # UNVERIFIED: no usage text seen in the app
-# Plan / period wording ("7,500 credits per month", "7,500 credits/mo", "Plus plan") means the element
-# may show the plan's allowance, not the balance. Fail closed: no balance, no allowance. Same word
-# boundaries as CREDIT_USAGE_REGEX: whole words, or capitalised at a camelCase join ("creditsMonthly").
-_PLAN_WORDS = ("per", "month", "months", "monthly", "mo", "year", "years", "yearly", "yr", "annual",
-               "annually", "plan", "plans")
-CREDIT_PLAN_REGEX = (r"(?:(?<![a-z])(?:" + "|".join(_PLAN_WORDS) + r")|(?<=(?-i:[a-z]))(?:" +
-                     "|".join(f"(?-i:{w[0].upper()}){w[1:]}" for w in _PLAN_WORDS) + r"))(?![a-z])")
-# A minus sign straight before a number ("-50 credits", "−50 credits"): a debt, never a balance.
-# Not after a digit or letter, so a date ("2026-12-10") or a range doesn't count.
-CREDIT_NEGATIVE_REGEX = r"(?<![0-9a-z])[-−]\s*[0-9]"
+# Plan / period / quota wording ("7,500 credits per month", "Plus plan", "Up to 7,500 credits total")
+# means the element may show the plan's allowance, not the balance. Fail closed: no balance, no
+# allowance. A denylist, so it can't be complete: parse_credits also rejects any second number.
+# Same word boundaries as CREDIT_USAGE_REGEX: whole words, or capitalised at a camelCase join
+# ("creditsMonthly"); also glued straight onto "credit(s)" in any case ("creditsPERMONTH"), and
+# a slash before a word ("credits/wk", "p/m"): a rate.
+_PLAN_WORDS = ("per", "month", "months", "monthly", "mo", "pm", "year", "years", "yearly", "yr", "annual",
+               "annually", "week", "weeks", "weekly", "wk", "day", "days", "daily", "every", "plan", "plans",
+               "tier", "subscription", "renews", "total", "included", "includes", "allowance", "quota", "max",
+               "maximum", "limit", "plus", "pro", "premium", "starter", "basic", "business", "enterprise")
+_PLAN_ALT = "|".join(_PLAN_WORDS)
+CREDIT_PLAN_REGEX = (r"(?:(?:(?<![a-z])(?:" + _PLAN_ALT + r")|(?<=(?-i:[a-z]))(?:" +
+                     "|".join(f"(?-i:{w[0].upper()}){w[1:]}" for w in _PLAN_WORDS) + r"))(?![a-z])"
+                     r"|(?:(?<=credit)|(?<=credits))(?:" + _PLAN_ALT + r")"
+                     r"|(?<![a-z])up\s+to(?![a-z])"
+                     r"|/\s*[a-z])")
+# A minus sign (any dash) straight before a number ("-50 credits", "−50", "–50"): a debt,
+# never a balance. Not after a digit or letter, so a date ("2026-12-10") or a range doesn't count.
+CREDIT_NEGATIVE_REGEX = r"(?<![0-9a-z])[-‐-―−﹣－]\s*[0-9]"
+# Every number in the balance element. Besides the balance (and the total in "N / M credits") there
+# may be none: "1,250 left of 7,500 credits" must not read 7500.
+CREDIT_NUMBER_REGEX = r"[0-9][0-9,]*"
 INSUFFICIENT_CREDITS = 'text="Insufficient credits"'  # UNVERIFIED (string verified)
 
 # --- generate --------------------------------------------------------------
@@ -84,6 +96,7 @@ VIDEO_MODE_TAB = '[role="tab"]:has-text("Video"), button:has-text("Video")'  # U
 PROMPT_INPUT = 'textarea'  # UNVERIFIED (a promptPlaceholder string exists; max 2000 chars, min 3)
 GENERATE_BUTTON = 'button:has-text("Generate")'  # UNVERIFIED (string "Generate" verified)
 PROMPT_MAX_CHARS = 2000  # verified: "Prompt must not exceed 2000 characters"
+PROMPT_MIN_CHARS = 3  # UNVERIFIED: "min 3" seen in the public bundle, not in the app
 
 # --- our creation on /creations ---------------------------------------------
 # Verified with the real login on 2026-12-10 (JIN-16): Generate does NOT open a

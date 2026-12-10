@@ -21,7 +21,7 @@ from . import ledger as L
 from . import selectors as S
 from .browser import READY, RENDERING
 from .config import resolve_credit_floor
-from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, RenderFailed, SelectorError
+from .errors import EXIT_OK, ApiError, JobError, LowCreditsError, PromptNotTyped, RenderFailed, SelectorError
 from .video import validate_mp4
 
 log = logging.getLogger("sonovid_worker")
@@ -119,6 +119,9 @@ class Worker:
         work = []
         for req in requests:
             idea = req["ideaId"]
+            if not is_uuid(idea):  # never takes a job slot, never reaches a path or a submission
+                log.warning("ideaId %r is not a UUID; skipped", str(idea)[:40])
+                continue
             action = self.ledger.next_action(idea)
             job = self.ledger.get(idea) or {}
             if action == L.SKIP_EXHAUSTED:
@@ -188,7 +191,7 @@ class Worker:
     # --- one job -----------------------------------------------------------
     def process(self, site, req):
         idea = req["ideaId"]
-        if not is_uuid(idea):  # it names the download file: never a path, and never spend credits on it
+        if not is_uuid(idea):  # _plan skips these; it names the download file, so check again here
             raise JobError(f"ideaId {str(idea)[:40]!r} is not a UUID; skipped, nothing submitted")
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
@@ -216,8 +219,12 @@ class Worker:
     def _submit(self, site, req, credits):
         idea, prompt = req["ideaId"], req["sonovidPrompt"]
         self._check_credits(site, credits)
+        msg = None
         if len(prompt) > S.PROMPT_MAX_CHARS:
             msg = f"sonovidPrompt is {len(prompt)} chars; sonovid.ai accepts at most {S.PROMPT_MAX_CHARS}"
+        elif len(" ".join(prompt.split())) < S.PROMPT_MIN_CHARS:
+            msg = f"sonovidPrompt is blank or under {S.PROMPT_MIN_CHARS} chars (sonovid.ai's minimum)"
+        if msg:
             self.ledger.update(idea, needsAttention=msg, lastError=msg)
             raise JobError(msg + " (nothing submitted)")
         exclude = site.matching_creations(prompt)
@@ -235,6 +242,11 @@ class Worker:
         except LowCreditsError:
             if clicked:  # sonovid refused after the click: no render, no credits spent
                 self.ledger.restore(idea, before)
+            raise
+        except PromptNotTyped as e:
+            # not clicked, nothing spent; the page rewrites or cuts the prompt (maxlength, auto-format?),
+            # so it would fail the same way every run: flag it instead of taking a job slot forever
+            self.ledger.update(idea, needsAttention=str(e), lastError=str(e))
             raise
         if ref:
             self.ledger.update(idea, renderRef=ref)

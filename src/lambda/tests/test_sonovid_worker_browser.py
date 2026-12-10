@@ -435,12 +435,6 @@ def test_unreadable_prompt_box_never_clicks_generate(tmp_path):
 
 
 # --- credit balance element --------------------------------------------------------------
-def test_credit_balance_never_uses_the_header_text_fallback():
-    # the header "N credits" fallback also matches a plan label ("7,500 credits per month")
-    assert "header" not in S.CREDIT_BALANCE and "text-matches" not in S.CREDIT_BALANCE
-    assert S.HEALTHCHECK_SELECTORS["CREDIT_BALANCE"] == S.CREDIT_BALANCE
-
-
 def test_read_credits_ignores_a_header_plan_label(tmp_path):
     # only LOGGED_IN_MARKER's header fallback matches (a plan label): logged in, but the balance is unreadable
     routes = {S.GENERATE_URL: {"dom": {(None, S.LOGGED_IN_MARKER): [FakeEl("Plus 7,500 credits per month")]}}}
@@ -454,7 +448,8 @@ def test_read_credits_ignores_a_header_plan_label(tmp_path):
 
 @pytest.mark.parametrize("text,value", [("1,250 credits", 1250), ("750 / 7,500 credits", 750),
                                         ("7,500 credits per month", None), ("-50 credits", None),
-                                        ("Plus 7,500 credits monthly \u00b7 300 credits", None)])
+                                        ("Plus 7,500 credits monthly \u00b7 300 credits", None),
+                                        ("1,250 left of 7,500 credits", None), ("7,500 / 750 credits", None)])
 def test_read_credits_from_the_balance_element(tmp_path, text, value):
     routes = {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl(text)]}}}
     site = _site(tmp_path, routes)
@@ -640,6 +635,26 @@ def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
 def test_wait_for_render_not_found(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT))}
     assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 300, exclude_refs=[OLD]) == (NOT_FOUND, None)
+
+
+def test_wait_for_render_not_found_by_id_with_other_readable_cards(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, "something else"))}
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, NEW, 300) == (NOT_FOUND, NEW)
+
+
+@pytest.mark.parametrize("break_it", [
+    lambda dom: dom.__setitem__((None, S.CREATION_CARD), []),                       # CREATION_CARD matches nothing
+    lambda dom: [c.children.__setitem__(S.CREATION_CARD_ID, []) for c in dom[(None, S.CREATION_CARD)]],
+    lambda dom: [c.children.__setitem__(S.CREATION_CARD_PROMPT, []) for c in dom[(None, S.CREATION_CARD)]],
+])
+@pytest.mark.parametrize("ref", [None, NEW])
+def test_no_readable_card_on_creations_is_ui_changed_not_not_found(tmp_path, break_it, ref):
+    # we submitted a creation, so an empty / unreadable /creations means a selector broke: "not found"
+    # would let every later idea be submitted (and paid for) with no render ever found
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, "something else"), (OLD, PROMPT))}
+    break_it(routes[S.CREATIONS_URL]["dom"])
+    with pytest.raises(SelectorError, match="no card there shows an ID and a prompt|cannot tell which creation"):
+        _site(tmp_path, routes).wait_for_render(PROMPT, ref, 300)
 
 
 # --- download ------------------------------------------------------------------------------
