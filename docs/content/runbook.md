@@ -6,7 +6,8 @@ reference (data model, API, state machine, render internals) is
 [README.md](README.md). This page links to it instead of repeating it.
 
 All AWS commands use `--profile echo9 --region us-east-1`. They are for the
-owner to run. Never paste a token into a task, comment, chat or file.
+owner to run. Never paste a token into a task, comment or chat, and keep any
+local token file private (`chmod 600`, outside the repo).
 
 | Page | What it is for |
 |---|---|
@@ -181,7 +182,7 @@ On `/content/approvals` (only the draft's owner can act; admins can view):
 | **Approve** (or **Save & approve**) | takes the account's next free slot (section 6), hands the post to the social publisher, draft becomes `scheduled` |
 | **Reject** (optional note, ≤ 1,000 chars) | draft becomes `rejected`; nothing is posted |
 | **Cancel (reject)** on an approved/scheduled post | cancels the social post and its schedule, frees the slot, draft becomes `rejected`. 409 if it is already publishing or published |
-| **Regenerate** | rejects the draft and sends the idea back to `idea` **with its script pack cleared**, so it waits for the next scriptwriter run to write a new pack, then renders again. Other drafts of the same idea are not touched. A scheduled draft must be cancelled first |
+| **Regenerate** | rejects the draft and sends the idea back to `idea` **with its script pack cleared**, so it waits for the next scriptwriter run to write a new pack, then renders again. A scheduled draft must be cancelled first. **Caution:** the new pack produces a new draft for *every* format in it, not just this one, and the idea's other drafts are not touched. Before regenerating, reject the other pending drafts you don't want duplicated and turn auto-publish off; otherwise formats that are already scheduled or published can be posted again (with auto-publish on, with no review) |
 
 Draft statuses:
 
@@ -192,7 +193,7 @@ Draft statuses:
 | `approved` | slot taken, hand-off to social in progress (or its outcome unknown; you can still cancel it) |
 | `scheduled` | social holds the post and an EventBridge schedule for the slot |
 | `published` | live; *View post* links to it |
-| `failed` | render failed, or publishing failed; see `error` |
+| `failed` | render failed: the reason (`failureReason`) is shown on the idea on `/content/ideas`, not on the approvals page. Publishing failed: `error` is shown under *Scheduled & published* |
 | `rejected` | rejected, cancelled or regenerated |
 
 **Publish failures.** The social publisher makes up to 3 attempts (the
@@ -339,7 +340,7 @@ assumed here.
 | Approve 409 "the account schedule has no posting windows / days" | empty schedule. Add windows and days |
 | Approve 409 "no free … slot in the next 400 days" | backlog is full. Add days/windows or cancel posts |
 | A carousel/image scheduled weeks out | not an error: the weekly cap pushed it to the next week with room |
-| Draft warning "pexels not configured: b-roll skipped" | create `/funkedupshift/content/pexels/api-key`, then regenerate if you want b-roll |
+| Draft warning "pexels not configured: b-roll skipped" | create `/funkedupshift/content/pexels/api-key`, then regenerate if you want b-roll. Regenerating renders every format in the new pack again, so first reject the drafts you don't want duplicated and turn auto-publish off (section 4) |
 | Draft warning "no music bed" | upload a track under Settings → *Music beds* |
 | Settings / poller "Google Drive: not configured" | `/funkedupshift/content/google-drive/service-account-json` doesn't exist. Create it, and share the folder with the service account |
 | Drive files not showing up | folder not shared with the service account, wrong `driveFolderId`, or file over the size limits. Wait one 15-minute run |
