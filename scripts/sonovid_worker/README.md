@@ -8,9 +8,11 @@ owner's own login, one job at a time:
    `sonovidPrompt` and no clip yet).
 2. Check the sonovid.ai credit balance. It keeps a **20% reserve** of the
    plan's credit allowance: if a job would dip into it, it stops (exit 5).
-3. Type the prompt, click **Generate**, and wait for the render (default 15 min).
-4. Download the MP4 and check it is a real video (ffprobe if installed,
-   else the MP4 `ftyp` magic bytes).
+3. Type the prompt, click **Generate**, find our creation's card on
+   `/creations` (by the full prompt, then by its creation ID) and wait for
+   the render (default 15 min).
+4. Download the card's MP4 and check it is a real video (ffprobe if
+   installed, else the MP4 `ftyp` magic bytes).
 5. `POST …/media/upload-url` (source `sonovid`, AI-generated), multipart
    POST to the presigned S3 URL, then `POST …/media/{mediaId}/confirm`.
    The confirm queues generation for the idea (see
@@ -183,7 +185,7 @@ Every failure also logs exactly one `ERROR sonovid-worker: … [exit N name]` li
 | 3 | auth | no saved session or it expired (SSO: only you can renew it), a login wall appeared mid-run (screenshot saved), or the legacy `SONOVID_LOGIN` login failed | `python -m scripts.sonovid_worker login --interactive`; check `SONOVID_STATE_DIR` if runs use another user / `$HOME` |
 | 4 | challenge | CAPTCHA / "verify you are human" / Cloudflare check / HTTP 403 or 429 | see below |
 | 5 | low-credits | a submission would dip into the credit reserve (balance below the floor, or below floor + `SONOVID_CREDITS_PER_RENDER` when set; floor = 20% of the allowance by default), or sonovid.ai said "Insufficient credits" (before or after Generate; the job is rolled back to not-submitted) | top up sonovid.ai, or wait for the next credit period; see below |
-| 6 | ui-changed | a selector didn't match, the credit balance is unreadable, our creation isn't found on `/creations` after `SONOVID_MAX_RENDER_WAITS` runs, or more than one new creation matches the prompt | see below; nothing is resubmitted |
+| 6 | ui-changed | a selector didn't match, the credit balance is unreadable, our creation isn't found on `/creations` after `SONOVID_MAX_RENDER_WAITS` runs, more than one new creation matches the prompt, a matching card shows no ID, or the "View full prompt" dialog didn't open / close | see below; nothing is resubmitted |
 | 7 | api | Content API error (401 bad or revoked token, 403 missing scope or owner lost Content access, 5xx, network) or S3 refused the upload (403: presigned URL expired / policy mismatch) | fix the token / scopes; retry later |
 | 8 | job-failed | at least one job failed or now needs manual action (sonovid.ai failed the render; bad download; API rejected the clip; render stuck). One ERROR line lists them; other jobs in the run may have succeeded | check `ledger.json` (`lastError`, `needsAttention`); see "Needs attention" |
 
@@ -287,11 +289,34 @@ the first unattended run.
   crash, the next run looks for the existing render instead of submitting
   again. If sonovid.ai answers "Insufficient credits" after the click, the
   entry is rolled back (nothing was rendered).
-- **Finding our render:** by the creation URL saved after Generate, else on
-  `/creations` by the **full** prompt (the one saved in the ledger, ignoring
-  whitespace and case). Creations that already matched before Generate was
-  clicked are ignored. If more than one new creation matches, the worker
-  stops with exit 6 instead of guessing.
+- **Finding our render:** sonovid.ai opens no page per creation.
+  `/creations` is a grid of cards, newest first (checked with the real
+  login, 2026-12-10). Each card shows:
+  - the prompt cut to about 60 characters plus "...";
+  - a **View full prompt** button that opens a dialog with the whole prompt;
+  - `ID: <creation id>`;
+  - an inline video once the render is done;
+  - a **Download** button.
+
+  The worker finds our card by the **full** prompt saved in the ledger,
+  ignoring whitespace and case. The preview only rules cards out; a cut
+  preview is always confirmed in the dialog. Creations that already matched
+  before Generate was clicked are ignored.
+
+  The creation ID then becomes the job's `renderRef`. From then on the card
+  is located by that ID, never by its place in the grid, so a new creation at
+  the top can't be mistaken for ours. Older ledgers that hold
+  `…/creations/<id>` URLs still work.
+
+  The worker stops with exit 6 instead of guessing when any of these happen:
+  - more than one new creation matches;
+  - a matching card shows no ID;
+  - the ledger excludes a creation it can't name.
+- **Ready / failed** are read from our card only. Ready means it has a video.
+  Failed means sonovid.ai's failure wording appears on the card, outside the
+  prompt preview, so a prompt that mentions "generation failed" doesn't count.
+- **Download:** the card's video URL (a plain MP4), or the card's Download
+  button if that request fails.
 - Everything that goes wrong **after** a paid render keeps the job at its
   step and never submits again:
   - still rendering → INFO, exit 0, checked next run; after

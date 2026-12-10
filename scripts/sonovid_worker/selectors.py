@@ -72,23 +72,34 @@ PROMPT_INPUT = 'textarea'  # UNVERIFIED (a promptPlaceholder string exists; max 
 GENERATE_BUTTON = 'button:has-text("Generate")'  # UNVERIFIED (string "Generate" verified)
 PROMPT_MAX_CHARS = 2000  # verified: "Prompt must not exceed 2000 characters"
 
-# --- render status ---------------------------------------------------------
-RENDER_IN_PROGRESS = ':text("Generating...")'  # UNVERIFIED (string verified)
-RENDER_FAILED = ':text-matches("generation failed|failed to generate", "i")'  # UNVERIFIED
-DOWNLOAD_BUTTON = 'a:has-text("Download Video"), button:has-text("Download Video"), a[download][href*=".mp4"]'  # UNVERIFIED (string verified)
-
-# Our creation. After Generate the worker saves the creation URL if the app
-# navigates to one; otherwise it finds the creation on /creations by the FULL
-# prompt (normalised whitespace/case), ignoring creations that already matched
-# before it clicked Generate. Zero matches = not found yet; more than one =
-# ambiguous -> exit 6 (never guess, never resubmit).
-CREATION_PATH_PREFIX = "/creations/"  # UNVERIFIED: assumes each creation has its own /creations/<id> page
-CREATION_ITEM = 'a[href^="/creations/"], [data-creation-id], [data-testid="creation-card"]'  # UNVERIFIED
-CREATION_ID_ATTR = "data-creation-id"  # UNVERIFIED
+# --- our creation on /creations ---------------------------------------------
+# Verified with the real login on 2026-12-10 (JIN-16): Generate does NOT open a
+# page per creation. /creations is a grid of cards, newest first. Each card
+# shows an inline <video src="https://mstream.app/….mp4"> once rendered, the
+# prompt cut to ~60 chars ending in "...", a "View full prompt" button (opens
+# a dialog with the whole prompt), "ID: <creation id>" in a monospace span,
+# and a Download button. The creation id is our render reference.
+#
+# The worker finds our card by the FULL prompt (normalised whitespace/case,
+# read from the dialog), ignoring cards that already matched before it clicked
+# Generate. Zero matches = not listed yet; more than one = ambiguous -> exit 6
+# (never guess, never resubmit). Status and download checks are scoped to our
+# card, so another creation on the page can't be mistaken for ours.
+CREATION_CARD = 'div.grid > div:has(span.font-mono)'  # verified: grid item holding the "ID:" span
+CREATION_CARD_ID = 'span.font-mono'  # verified: "ID:" label, then this span holds the id
+CREATION_CARD_PROMPT = 'p.line-clamp-2'  # verified: prompt preview, "..." when cut
+FULL_PROMPT_BUTTON = 'button:has-text("View full prompt")'  # verified
+FULL_PROMPT_TEXT = '[role="dialog"] p'  # verified: dialog "Full Prompt" -> <p>whole prompt</p> (all <p> are joined)
+FULL_PROMPT_CLOSE = '[role="dialog"] button:has-text("Close")'  # verified
+CREATION_CARD_VIDEO = 'video[src]'  # verified: present when the render is done (loads a moment after the card)
+CREATION_CARD_DOWNLOAD = 'button[title="Download"]'  # verified; fallback when the video src can't be fetched
 CREATIONS_SCAN_LIMIT = 30  # newest cards checked on /creations
-# Status and download checks are scoped to this element on our creation's page,
-# so another creation shown on the same page can't be mistaken for ours.
-CREATION_DETAIL_ROOT = "main"  # UNVERIFIED
+
+# --- render status (inside our card) ---------------------------------------
+# Regexes searched in OUR card's text with the prompt preview removed (a prompt may contain these words).
+# A card still showing the in-progress wording is never READY, even if it already shows a preview video.
+RENDER_IN_PROGRESS_TEXT = r"generating"  # UNVERIFIED (string "Generating..." verified on the site)
+RENDER_FAILED_TEXT = r"generation failed|failed to generate"  # UNVERIFIED
 
 # --- challenge / bot-check markers (pure detection, see challenge.py) ------
 CHALLENGE_IFRAME_SRC = (
