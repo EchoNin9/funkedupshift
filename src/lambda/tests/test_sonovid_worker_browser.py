@@ -383,8 +383,9 @@ def test_find_card_skips_preexisting_and_prefix_only_matches(tmp_path):
     site = _site(tmp_path, routes)
     cid, card = site._find_card(PROMPT, None, exclude_refs=[OLD])
     assert cid == NEW
-    # same 60-char preview: the full prompt is read from the dialog, which is closed again
-    assert _dialog_opens(site) == 3
+    # same 60-char preview: the full prompt is read from the dialog (closed again);
+    # the excluded OLD card is skipped without opening its dialog
+    assert _dialog_opens(site) == 2
     assert (None, S.FULL_PROMPT_TEXT) not in routes[S.CREATIONS_URL]["dom"]
 
 
@@ -501,6 +502,29 @@ def test_dialog_that_does_not_close_is_ui_changed(tmp_path):
     with pytest.raises(SelectorError) as e:
         _site(tmp_path, routes)._find_card(PROMPT, None)
     assert "View full prompt" in str(e.value)
+
+
+def test_two_elements_for_our_id_stop_instead_of_picking_one(tmp_path):
+    # e.g. a wrapper element that also matches CREATION_CARD: never guess
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (NEW, "a wrapper or a second card"))}
+    with pytest.raises(SelectorError) as e:
+        _site(tmp_path, routes).wait_for_render(PROMPT, NEW, timeout=60)
+    assert "2 elements" in str(e.value)
+
+
+def test_card_still_generating_with_a_preview_video_is_not_ready(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT))}
+    card = routes[S.CREATIONS_URL]["dom"][(None, S.CREATION_CARD)][0]
+    card.text += " Generating..."
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, NEW, timeout=60) == (RENDERING, NEW)
+
+
+def test_protocol_relative_video_src_is_fetched_over_https(tmp_path):
+    site = _ready_site(tmp_path)
+    card = site.page.routes[S.CREATIONS_URL]["dom"][(None, S.CREATION_CARD)][1]
+    card.children[S.CREATION_CARD_VIDEO][0].attrs["src"] = "//mstream.app/x.mp4"
+    site.context.request.responses["https://mstream.app/x.mp4"] = FakeAPIResponse(200, b"ok")
+    assert site.download(tmp_path / "v.mp4").read_bytes() == b"ok"
 
 
 def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):

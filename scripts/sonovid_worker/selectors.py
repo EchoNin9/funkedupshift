@@ -85,7 +85,7 @@ PROMPT_MAX_CHARS = 2000  # verified: "Prompt must not exceed 2000 characters"
 # Generate. Zero matches = not listed yet; more than one = ambiguous -> exit 6
 # (never guess, never resubmit). Status and download checks are scoped to our
 # card, so another creation on the page can't be mistaken for ours.
-CREATION_CARD = 'div.grid > div:has(button:has-text("View full prompt"))'  # verified
+CREATION_CARD = 'div.grid > div:has(span.font-mono)'  # verified: grid item holding the "ID:" span
 CREATION_CARD_ID = 'span.font-mono'  # verified: "ID:" label, then this span holds the id
 CREATION_CARD_PROMPT = 'p.line-clamp-2'  # verified: prompt preview, "..." when cut
 FULL_PROMPT_BUTTON = 'button:has-text("View full prompt")'  # verified
@@ -96,8 +96,9 @@ CREATION_CARD_DOWNLOAD = 'button[title="Download"]'  # verified; fallback when t
 CREATIONS_SCAN_LIMIT = 30  # newest cards checked on /creations
 
 # --- render status (inside our card) ---------------------------------------
-RENDER_IN_PROGRESS = ':text("Generating...")'  # UNVERIFIED (string verified); informational only
-# Regex searched in OUR card's text with the prompt preview removed (a prompt may contain these words).
+# Regexes searched in OUR card's text with the prompt preview removed (a prompt may contain these words).
+# A card still showing the in-progress wording is never READY, even if it already shows a preview video.
+RENDER_IN_PROGRESS_TEXT = r"generating"  # UNVERIFIED (string "Generating..." verified on the site)
 RENDER_FAILED_TEXT = r"generation failed|failed to generate"  # UNVERIFIED
 
 # --- challenge / bot-check markers (pure detection, see challenge.py) ------

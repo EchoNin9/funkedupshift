@@ -370,10 +370,22 @@ class SonovidSite:
         return cid if is_creation_id(cid) else None
 
     def _card_locator(self, cid):
-        """OUR card, anchored to its creation id, so a new card at the top of the grid can't shift it."""
+        """Card(s) anchored to creation id `cid`, so a new card at the top of the grid can't shift it.
+
+        No .first: use _single() before acting, so two matches (a wrapper
+        element, a wrong id span) stop the job instead of picking one.
+        """
         exact = re.compile(r"^\s*" + re.escape(cid) + r"\s*$")
         id_span = self.page.locator(S.CREATION_CARD_ID).filter(has_text=exact)
-        return self.page.locator(S.CREATION_CARD).filter(has=id_span).first
+        return self.page.locator(S.CREATION_CARD).filter(has=id_span)
+
+    def _single(self, card, cid):
+        """`card` narrowed to its one element; None if it isn't on the page; exit 6 if several match."""
+        n = card.count()
+        if n > 1:
+            raise SelectorError(f"{n} elements on /creations match creation {cid} (selectors.CREATION_CARD / "
+                                "CREATION_CARD_ID). Check the page by hand; nothing was resubmitted.")
+        return card.first if n == 1 else None
 
     def _full_prompt(self, card):
         """Open the card's "View full prompt" dialog, read the whole prompt, close it and wait until it's gone."""
@@ -392,8 +404,11 @@ class SonovidSite:
                                    f"{type(e).__name__}") from None
         return text
 
-    def _matching_cards(self, prompt):
-        """[creation id or None] of cards on the CURRENT page whose FULL prompt equals `prompt` (normalised)."""
+    def _matching_cards(self, prompt, skip_ids=()):
+        """[creation id or None] of cards on the CURRENT page whose FULL prompt equals `prompt` (normalised).
+
+        Cards whose id is in `skip_ids` are skipped without opening their dialog.
+        """
         want = normalize_prompt(prompt)
         out = []
         if not want:
@@ -408,9 +423,14 @@ class SonovidSite:
             may_match, cut = preview_match(preview, want)
             if not may_match:
                 continue
-            cid = self._card_id(card)  # read before the dialog, from the same card
-            if cut and normalize_prompt(self._full_prompt(card)) != want:
+            cid = self._card_id(card)
+            if cid and cid in skip_ids:
                 continue
+            if cut:
+                # open the dialog on the card with THIS id, not on a grid position that may have moved
+                target = self._single(self._card_locator(cid), cid) if cid else card
+                if target is None or normalize_prompt(self._full_prompt(target)) != want:
+                    continue
             out.append(cid)
         return out
 
@@ -426,10 +446,10 @@ class SonovidSite:
         if ref:
             self._wait_visible(S.CREATION_CARD, 15_000)
             card = self._card_locator(ref)
-            return (ref, card) if card.count() else None
+            return (ref, card) if self._single(card, ref) is not None else None
         exclude = {to_creation_id(r) for r in exclude_refs or ()} - {None}
         unknown = [r for r in exclude_refs or () if r and not to_creation_id(r)]
-        found = [cid for cid in self._matching_cards(prompt) if cid is None or cid not in exclude]
+        found = self._matching_cards(prompt, skip_ids=exclude)
         if not found:
             return None
         if len(found) > 1 or found[0] is None or unknown:
@@ -437,7 +457,10 @@ class SonovidSite:
                                 "match the prompt, a matching card shows no ID (selectors.CREATION_CARD_ID), or "
                                 "the ledger excludes creations it can't name. Check /creations by hand; "
                                 "nothing was resubmitted.")
-        return found[0], self._card_locator(found[0])
+        card = self._card_locator(found[0])
+        if self._single(card, found[0]) is None:
+            return None
+        return found[0], card
 
     def _card_video_src(self, card, wait_ms=0):
         video = card.locator(S.CREATION_CARD_VIDEO).first
@@ -451,16 +474,22 @@ class SonovidSite:
             return None
         return src or None
 
-    def _card_failed(self, card):
-        """sonovid.ai's failure wording on OUR card, outside the prompt preview (a prompt may contain the words)."""
+    def _card_status_text(self, card):
+        """OUR card's text without the prompt preview (a prompt may contain status words)."""
         try:
             text = card.inner_text() or ""
             preview_loc = card.locator(S.CREATION_CARD_PROMPT)
             if preview_loc.count():
                 text = text.replace(preview_loc.first.inner_text() or "", " ", 1)
         except self._PWError:
-            return False
-        return bool(re.search(S.RENDER_FAILED_TEXT, text, re.IGNORECASE))
+            return ""
+        return text
+
+    def _card_failed(self, card):
+        return bool(re.search(S.RENDER_FAILED_TEXT, self._card_status_text(card), re.IGNORECASE))
+
+    def _card_in_progress(self, card):
+        return bool(re.search(S.RENDER_IN_PROGRESS_TEXT, self._card_status_text(card), re.IGNORECASE))
 
     def wait_for_render(self, prompt, render_ref, timeout, exclude_refs=()):
         """(READY | RENDERING | NOT_FOUND, our creation id or None).
@@ -484,11 +513,13 @@ class SonovidSite:
             else:
                 wait_ms = 0
             self.check_challenge()
-            if card is not None and card.count():
+            one = self._single(card, ref) if card is not None else None
+            if one is not None:
                 seen = True
-                if self._card_failed(card):
+                if self._card_failed(one):
                     raise RenderFailed(f"sonovid.ai reported the render failed (creation {ref})")
-                if self._card_video_src(card, wait_ms):
+                # a card still saying "Generating" is never ready, even if it shows a preview video
+                if not self._card_in_progress(one) and self._card_video_src(one, wait_ms):
                     self._ready = (ref, card)
                     return READY, ref
             if now >= deadline:
@@ -539,13 +570,18 @@ class SonovidSite:
         if not getattr(self, "_ready", None):
             raise SelectorError("download() needs our card: call wait_for_render() first and get READY")
         ref, card = self._ready
+        card = self._single(card, ref)
+        if card is None:
+            raise SelectorError(f"our creation {ref} is no longer on /creations; download again next run")
         dest = Path(dest)
         ensure_dir(dest.parent)
         tmp = dest.with_name(dest.name + ".part")
         src = self._card_video_src(card)
         problem = None
+        if src and src.startswith("blob:"):
+            src = None  # an in-page stream, not fetchable: use the Download button
         if src:
-            url = src if src.startswith("http") else S.BASE_URL + src
+            url = src if src.startswith("http") else ("https:" + src if src.startswith("//") else S.BASE_URL + src)
             self.pause()
             try:
                 resp = self.context.request.get(url, timeout=300_000)
