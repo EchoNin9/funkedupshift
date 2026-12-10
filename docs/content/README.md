@@ -1,5 +1,9 @@
 # Content Studio (foundation)
 
+> **Operating Content Studio?** Start with the [runbook](runbook.md): access,
+> adding accounts and ideas, approvals, auto-publish, the posting schedule,
+> monthly cost and troubleshooting. This README is the engineering reference.
+
 Multi-user Instagram content module: each user manages their own Instagram
 accounts, the way Vehicles Expenses lets each user manage their own vehicles.
 Task 1 (JIN-11) built the foundation; JIN-13 adds the approval queue and
