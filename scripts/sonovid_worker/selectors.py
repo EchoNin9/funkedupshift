@@ -89,7 +89,7 @@ CREATION_CARD = 'div.grid > div:has(button:has-text("View full prompt"))'  # ver
 CREATION_CARD_ID = 'span.font-mono'  # verified: "ID:" label, then this span holds the id
 CREATION_CARD_PROMPT = 'p.line-clamp-2'  # verified: prompt preview, "..." when cut
 FULL_PROMPT_BUTTON = 'button:has-text("View full prompt")'  # verified
-FULL_PROMPT_TEXT = '[role="dialog"] p'  # verified: dialog "Full Prompt" -> <p>whole prompt</p>
+FULL_PROMPT_TEXT = '[role="dialog"] p'  # verified: dialog "Full Prompt" -> <p>whole prompt</p> (all <p> are joined)
 FULL_PROMPT_CLOSE = '[role="dialog"] button:has-text("Close")'  # verified
 CREATION_CARD_VIDEO = 'video[src]'  # verified: present when the render is done (loads a moment after the card)
 CREATION_CARD_DOWNLOAD = 'button[title="Download"]'  # verified; fallback when the video src can't be fetched
@@ -97,7 +97,8 @@ CREATIONS_SCAN_LIMIT = 30  # newest cards checked on /creations
 
 # --- render status (inside our card) ---------------------------------------
 RENDER_IN_PROGRESS = ':text("Generating...")'  # UNVERIFIED (string verified); informational only
-RENDER_FAILED = ':text-matches("generation failed|failed to generate", "i")'  # UNVERIFIED
+# Regex searched in OUR card's text with the prompt preview removed (a prompt may contain these words).
+RENDER_FAILED_TEXT = r"generation failed|failed to generate"  # UNVERIFIED
 
 # --- challenge / bot-check markers (pure detection, see challenge.py) ------
 CHALLENGE_IFRAME_SRC = (

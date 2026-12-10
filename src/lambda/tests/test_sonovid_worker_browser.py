@@ -39,33 +39,57 @@ class FakeEl:
 
 
 class FakeLocator:
-    def __init__(self, page, key, els):
-        self.page, self.key, self.els = page, key, els
+    """Lazy like Playwright: every use re-resolves (so nth(i) can point at another card after the grid changes)."""
+
+    def __init__(self, page, key, els, text_filter=None):
+        self.page, self.key, self._resolve, self.text_filter = page, key, els if callable(els) else (lambda: els), \
+            text_filter
+
+    @property
+    def els(self):
+        return list(self._resolve())
 
     @property
     def first(self):
-        return FakeLocator(self.page, self.key, self.els[:1])
+        return FakeLocator(self.page, self.key, lambda: self.els[:1])
 
     def nth(self, i):
-        return FakeLocator(self.page, self.key, self.els[i:i + 1])
+        return FakeLocator(self.page, self.key, lambda: self.els[i:i + 1])
+
+    def filter(self, has=None, has_text=None):
+        def text_ok(el, pattern):
+            return pattern is None or (pattern.search(el.text) if hasattr(pattern, "search") else pattern in el.text)
+
+        def keep(el):
+            if not text_ok(el, has_text):
+                return False
+            if has is not None:
+                kids = (el.children or {}).get(has.key[1], [])
+                return any(text_ok(k, has.text_filter) for k in kids)
+            return True
+        return FakeLocator(self.page, self.key, lambda: [e for e in self.els if keep(e)], text_filter=has_text)
 
     def count(self):
         return len(self.els)
 
     def is_visible(self):
-        return bool(self.els) and self.els[0].visible
+        els = self.els
+        return bool(els) and els[0].visible
 
     def is_enabled(self):
         return self.els[0].enabled
 
     def wait_for(self, state="visible", timeout=None):
-        if not self.is_visible():
-            raise FakePWError(f"timeout waiting for {self.key}")
+        ok = {"visible": self.is_visible, "attached": lambda: bool(self.els),
+              "hidden": lambda: not self.is_visible()}[state]()
+        if not ok:
+            raise FakePWError(f"timeout waiting for {self.key} to be {state}")
 
     def _el(self):
-        if not self.els:
+        els = self.els
+        if not els:
             raise FakePWError(f"no element for {self.key}")
-        return self.els[0]
+        return els[0]
 
     def click(self):
         el = self._el()
@@ -75,6 +99,9 @@ class FakeLocator:
 
     def inner_text(self):
         return self._el().text
+
+    def all_inner_texts(self):
+        return [e.text for e in self.els]
 
     def get_attribute(self, name):
         return self._el().attrs.get(name)
@@ -90,9 +117,12 @@ class FakeLocator:
         self.page.events.append(("press", key))
 
     def locator(self, selector):
-        if self.els and self.els[0].children is not None:
-            return FakeLocator(self.page, (self.key[1], selector), list(self.els[0].children.get(selector, [])))
-        return self.page._loc(selector, scope=self.key[1])
+        def resolve():
+            els = self.els
+            if els and els[0].children is not None:
+                return list(els[0].children.get(selector, []))
+            return self.page._loc(selector, scope=self.key[1]).els
+        return FakeLocator(self.page, (self.key[1], selector), resolve)
 
 
 class FakeResponse:
@@ -167,7 +197,7 @@ class FakePage:
         return self.routes.get(self.url, {})
 
     def _loc(self, selector, scope=None):
-        return FakeLocator(self, (scope, selector), list(self._route().get("dom", {}).get((scope, selector), [])))
+        return FakeLocator(self, (scope, selector), lambda: list(self._route().get("dom", {}).get((scope, selector), [])))
 
     def locator(self, selector):
         return self._loc(selector)
@@ -226,43 +256,49 @@ def video_url(cid):
     return f"https://mstream.app/seedance-{cid}.mp4"
 
 
-def _creations_list(*cards):
+def _card_el(cid, full, opts, opener):
+    preview = full if len(full) <= PREVIEW_CHARS else full[:PREVIEW_CHARS] + "..."
+    children = {
+        S.CREATION_CARD_ID: [FakeEl(cid)] if cid else [],
+        S.CREATION_CARD_PROMPT: [FakeEl(preview)],
+        S.FULL_PROMPT_BUTTON: [FakeEl("View full prompt", on_click=opener(full))],
+        S.CREATION_CARD_DOWNLOAD: [FakeEl()],
+    }
+    if opts.get("video", True):
+        children[S.CREATION_CARD_VIDEO] = [FakeEl(attrs={"src": video_url(cid)})]
+    status = " Generation failed" if opts.get("failed") else ""
+    return FakeEl(f"{preview} View full prompt Dec 10, 2026{status} ID: {cid or ''}", children=children)
+
+
+def _creations_list(*cards, close_works=True):
     """/creations with one card per (creation id or None, full prompt[, {"video": bool, "failed": bool}]).
 
     Like the real page: the card shows the prompt cut to PREVIEW_CHARS + "...";
     its "View full prompt" button opens a page-level dialog with the whole
-    prompt, which the dialog's Close button removes again.
+    prompt (one <p> per paragraph), which the dialog's Close button removes.
+    The card list is mutable: tests insert cards to shift the grid.
     """
     dom = _logged_in_dom()
 
     def close():
-        dom.pop((None, S.FULL_PROMPT_TEXT), None)
-        dom.pop((None, S.FULL_PROMPT_CLOSE), None)
+        if close_works:
+            dom.pop((None, S.FULL_PROMPT_TEXT), None)
+            dom.pop((None, S.FULL_PROMPT_CLOSE), None)
 
     def opener(full):
         def open_():
-            dom[(None, S.FULL_PROMPT_TEXT)] = [FakeEl(full)]
+            dom[(None, S.FULL_PROMPT_TEXT)] = [FakeEl(par) for par in full.split("\n\n")]
             dom[(None, S.FULL_PROMPT_CLOSE)] = [FakeEl("Close", on_click=close)]
         return open_
 
-    els = []
-    for card in cards:
-        cid, full = card[0], card[1]
-        opts = card[2] if len(card) > 2 else {}
-        preview = full if len(full) <= PREVIEW_CHARS else full[:PREVIEW_CHARS] + "..."
-        children = {
-            S.CREATION_CARD_ID: [FakeEl(cid)] if cid else [],
-            S.CREATION_CARD_PROMPT: [FakeEl(preview)],
-            S.FULL_PROMPT_BUTTON: [FakeEl("View full prompt", on_click=opener(full))],
-            S.CREATION_CARD_DOWNLOAD: [FakeEl()],
-        }
-        if opts.get("video", True):
-            children[S.CREATION_CARD_VIDEO] = [FakeEl(attrs={"src": video_url(cid)})]
-        if opts.get("failed"):
-            children[S.RENDER_FAILED] = [FakeEl("Generation failed")]
-        els.append(FakeEl(children=children))
-    dom[(None, S.CREATION_CARD)] = els
+    dom[(None, S.CREATION_CARD)] = [_card_el(c[0], c[1], c[2] if len(c) > 2 else {}, opener) for c in cards]
+    dom["opener"] = opener
     return {"dom": dom}
+
+
+def _insert_card(route, i, cid, full, **opts):
+    dom = route["dom"]
+    dom[(None, S.CREATION_CARD)].insert(i, _card_el(cid, full, opts, dom["opener"]))
 
 
 def _dialog_opens(site):
@@ -406,6 +442,65 @@ def test_status_checks_are_scoped_to_our_card(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list(
         (OTHER, "another prompt", {"failed": True}), (OLD, "an old one"), (NEW, PROMPT, {"video": False}))}
     assert _site(tmp_path, routes).wait_for_render(PROMPT, NEW, timeout=300) == (RENDERING, NEW)
+
+
+def test_failure_words_in_the_prompt_are_not_a_failed_render(tmp_path):
+    prompt = "An AI whose generation failed spectacularly, glitch art, 5 s"
+    routes = {S.CREATIONS_URL: _creations_list((NEW, prompt, {"video": False}))}
+    assert _site(tmp_path, routes).wait_for_render(prompt, NEW, timeout=60) == (RENDERING, NEW)
+
+
+def test_our_card_is_tracked_by_id_when_a_new_card_lands_on_top(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT, {"video": False}), (OLD, "old one"))}
+    site = _site(tmp_path, routes)
+    cid, card = site._find_card(PROMPT, None)
+    assert cid == NEW
+    _insert_card(routes[S.CREATIONS_URL], 0, OTHER, "someone else's", failed=True)  # grid shifts by one
+    assert site._card_id(card) == NEW
+    assert not site._card_failed(card)
+    assert site._card_video_src(card) is None
+
+
+def test_download_after_the_grid_shifts_still_fetches_our_video(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (OLD, "old one"))}
+    site = _site(tmp_path, routes)
+    assert site.wait_for_render(PROMPT, None, 60)[0] == READY
+    _insert_card(routes[S.CREATIONS_URL], 0, OTHER, "someone else's")
+    site.context.request.responses[video_url(NEW)] = FakeAPIResponse(200, b"ours")
+    site.context.request.responses[video_url(OTHER)] = FakeAPIResponse(200, b"NOT ours")
+    assert site.download(tmp_path / "v.mp4").read_bytes() == b"ours"
+
+
+def test_legacy_url_excludes_still_exclude(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), (OLD, PROMPT))}
+    site = _site(tmp_path, routes)
+    assert site._find_card(PROMPT, None, exclude_refs=[S.BASE_URL + "/creations/" + OLD])[0] == NEW
+
+
+def test_unnameable_legacy_exclude_with_a_match_is_ambiguous(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT))}
+    with pytest.raises(SelectorError):
+        _site(tmp_path, routes)._find_card(PROMPT, None, exclude_refs=[S.BASE_URL + "/creations/x"])
+
+
+def test_legacy_url_render_ref_resolves_to_its_id(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, PROMPT), (NEW, "anything"))}
+    site = _site(tmp_path, routes)
+    assert site.wait_for_render(PROMPT, S.BASE_URL + "/creations/" + NEW + "/", 60) == (READY, NEW)
+    assert _dialog_opens(site) == 0
+
+
+def test_multi_paragraph_full_prompt_is_read_whole(tmp_path):
+    prompt = PROMPT + "\n\nSecond paragraph: slow push-in."
+    routes = {S.CREATIONS_URL: _creations_list((NEW, prompt))}
+    assert _site(tmp_path, routes)._find_card(prompt, None)[0] == NEW
+
+
+def test_dialog_that_does_not_close_is_ui_changed(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((NEW, PROMPT), close_works=False)}
+    with pytest.raises(SelectorError) as e:
+        _site(tmp_path, routes)._find_card(PROMPT, None)
+    assert "View full prompt" in str(e.value)
 
 
 def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
