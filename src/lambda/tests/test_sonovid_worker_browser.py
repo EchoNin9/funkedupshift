@@ -196,16 +196,18 @@ def test_before_click_runs_before_generate_click_and_ref_is_returned(tmp_path):
 
 
 def test_long_prompt_typing_timeout_covers_the_typing_time(tmp_path):
-    # JIN-16: a 406-char prompt at up to 70 ms/key timed out at Playwright's default 30 s.
-    long_prompt = ("x" * 99 + " ") * 6
+    # JIN-16: a real 406-char prompt timed out at Playwright's default 30 s.
+    # Budget at least 50 ms/key of Playwright overhead on top of the delay,
+    # even at the lowest delay and the 2000-char prompt cap.
+    long_prompt = ("x" * 99 + " ") * 20  # 2000 chars
     site = _site(tmp_path, _generator())
     site.submit(long_prompt, before_click=lambda: None)
     (typed,) = site.page.typing
     assert typed["text"] == long_prompt
     assert 25 <= typed["delay"] <= 70
-    assert typed["timeout"] == typing_timeout_ms(long_prompt, typed["delay"])
-    assert typed["timeout"] > len(long_prompt) * typed["delay"] + 30_000
-    assert typing_timeout_ms("x" * 406, 70) > 30_000 + 406 * 70
+    assert typed["timeout"] >= len(long_prompt) * (typed["delay"] + 50) + 30_000
+    assert typing_timeout_ms("x" * 2000, 25) >= 2000 * (25 + 50) + 30_000
+    assert typing_timeout_ms("x" * 406, 70) >= 406 * (70 + 50) + 30_000
 
 
 def test_submit_without_creation_url_returns_none(tmp_path):

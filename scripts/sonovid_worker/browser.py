@@ -31,11 +31,12 @@ READY, RENDERING, NOT_FOUND = "ready", "rendering", "not_found"
 LOGIN_COMMAND = "python -m scripts.sonovid_worker login --interactive"
 
 TYPING_TIMEOUT_MARGIN_MS = 30_000
+TYPING_OVERHEAD_PER_KEY_MS = 50  # Playwright key round-trips + page re-render; does not shrink with the delay
 
 
 def typing_timeout_ms(text, delay_ms):
-    """Timeout for typing `text` at `delay_ms` per key: expected time + 50% + 30 s."""
-    return int(len(text) * delay_ms * 1.5) + TYPING_TIMEOUT_MARGIN_MS
+    """Timeout for typing `text` at `delay_ms` per key: (delay + overhead) per key, + 50%, + 30 s."""
+    return int(len(text) * (delay_ms + TYPING_OVERHEAD_PER_KEY_MS) * 1.5) + TYPING_TIMEOUT_MARGIN_MS
 
 
 def session_expired_message(state_dir):
@@ -156,8 +157,8 @@ class SonovidSite:
         """Type `text` key by key at a random human-like per-key delay.
 
         Playwright's default action timeout (30 s) covers the whole call, so a
-        long prompt typed at ~70 ms/key would time out half-way. Give it the
-        expected typing time plus 50% and a 30 s margin instead.
+        long prompt typed at ~70 ms/key would time out half-way. Budget the
+        delay plus a fixed per-key overhead, +50%, +30 s (typing_timeout_ms).
         """
         delay = self.rng.uniform(lo_ms, hi_ms)
         box.press_sequentially(text, delay=delay, timeout=typing_timeout_ms(text, delay))
