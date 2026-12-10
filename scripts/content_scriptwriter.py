@@ -347,7 +347,7 @@ def houseRules(pack, idea=None):
 
     reel = pack.get("reel")
     if reel:
-        vo =sum(x["durationSec"] for x in reel.get("voiceover") or [])
+        vo = sum(x["durationSec"] for x in reel.get("voiceover") or [])
         shots = sum(x["durationSec"] for x in reel.get("shots") or [])
         if abs(vo - shots) > 3:
             warnings.append(f"reel: voiceover totals {vo:g}s but shots total {shots:g}s; keep them within ~3s.")
