@@ -37,7 +37,10 @@ LOGIN_ERROR = '[role="alert"]'  # UNVERIFIED
 LOGGED_IN_MARKER = '[data-testid="credit-balance"], header :text-matches("[0-9][0-9,]* ?credits?", "i")'  # UNVERIFIED
 
 # --- credits ---------------------------------------------------------------
-CREDIT_BALANCE = LOGGED_IN_MARKER  # UNVERIFIED
+# The balance element ONLY. Never the header "N credits" fallback of LOGGED_IN_MARKER: that also
+# matches a plan label ("7,500 credits per month"), which would read as a balance far above the
+# reserve. If this doesn't match the real app, the balance is unreadable (exit 6): fix it here.
+CREDIT_BALANCE = '[data-testid="credit-balance"]'  # UNVERIFIED
 # "{credits} credits" string verified in the bundle. Never matches "N credits used" (a usage count,
 # not a balance). The word after "credit(s)" decides (case-sensitive, so the regexes still run re.I):
 # - an uppercase letter is the next UI label glued on ("1,250 creditsTop up"): parses;
@@ -63,6 +66,16 @@ CREDIT_ALLOWANCE_REGEX = r"([0-9][0-9,]*)\s*(?:/|of)\s*([0-9][0-9,]*)\s*" + _CRE
 # "MISUSAGE" are not usage words.
 CREDIT_USAGE_REGEX = (r"(?:(?<![a-z])" + _USAGE_WORD +
                       r"|(?<=(?-i:[a-z]))(?:(?-i:U)(?:sed|sage)|(?-i:S)pent|(?-i:C)onsumed))(?![a-z])")  # UNVERIFIED: no usage text seen in the app
+# Plan / period wording ("7,500 credits per month", "7,500 credits/mo", "Plus plan") means the element
+# may show the plan's allowance, not the balance. Fail closed: no balance, no allowance. Same word
+# boundaries as CREDIT_USAGE_REGEX: whole words, or capitalised at a camelCase join ("creditsMonthly").
+_PLAN_WORDS = ("per", "month", "months", "monthly", "mo", "year", "years", "yearly", "yr", "annual",
+               "annually", "plan", "plans")
+CREDIT_PLAN_REGEX = (r"(?:(?<![a-z])(?:" + "|".join(_PLAN_WORDS) + r")|(?<=(?-i:[a-z]))(?:" +
+                     "|".join(f"(?-i:{w[0].upper()}){w[1:]}" for w in _PLAN_WORDS) + r"))(?![a-z])")
+# A minus sign straight before a number ("-50 credits", "−50 credits"): a debt, never a balance.
+# Not after a digit or letter, so a date ("2026-12-10") or a range doesn't count.
+CREDIT_NEGATIVE_REGEX = r"(?<![0-9a-z])[-−]\s*[0-9]"
 INSUFFICIENT_CREDITS = 'text="Insufficient credits"'  # UNVERIFIED (string verified)
 
 # --- generate --------------------------------------------------------------

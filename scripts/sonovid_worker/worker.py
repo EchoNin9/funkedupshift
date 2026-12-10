@@ -12,6 +12,7 @@ flags it `needsAttention`; see ledger.py.
 """
 import logging
 import random
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -34,6 +35,14 @@ MAX_DOWNLOAD_ATTEMPTS = 3
 JOB_LEVEL_API = (400, 404, 409, 413)
 # ... of which these will not fix themselves: flag the job for the owner
 NEEDS_ATTENTION_API = (400, 404, 413)
+
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def is_uuid(value):
+    """True for a canonical 8-4-4-4-12 hex UUID string (the Content API's ideaId)."""
+    return isinstance(value, str) and _UUID_RE.fullmatch(value) is not None
 
 
 def _fits(text):
@@ -179,6 +188,8 @@ class Worker:
     # --- one job -----------------------------------------------------------
     def process(self, site, req):
         idea = req["ideaId"]
+        if not is_uuid(idea):  # it names the download file: never a path, and never spend credits on it
+            raise JobError(f"ideaId {str(idea)[:40]!r} is not a UUID; skipped, nothing submitted")
         action = self.ledger.next_action(idea)
         credits = site.read_credits()
         log.info("idea %s: next step %s; credit balance %s", idea, action, credits)
@@ -253,11 +264,14 @@ class Worker:
             log.info("idea %s: still rendering (%d/%d); will check again next run", idea, waits, cap)
             return False
         misses = int(job.get("renderMisses") or 0) + 1
-        self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
         if misses >= cap:
-            raise SelectorError(f"idea {idea}: our creation was not found on /creations after {misses} runs "
-                                "(selectors.CREATION_CARD / CREATION_CARD_PROMPT / FULL_PROMPT_TEXT?). "
-                                "It stays 'submitted'; nothing will be resubmitted")
+            # Flag it (like a stuck render) so later runs skip it: in-flight jobs go first, so an
+            # unflagged miss would hold up every other idea forever.
+            msg = (f"our creation was not found on /creations after {misses} runs (selectors.CREATION_CARD / "
+                   "CREATION_CARD_PROMPT / FULL_PROMPT_TEXT?)")
+            self.ledger.update(idea, renderMisses=misses, needsAttention=msg, lastError=msg)
+            raise JobError(msg + "; it stays 'submitted', not resubmitting. Check /creations by hand")
+        self.ledger.update(idea, renderMisses=misses, lastError="our creation is not listed on /creations yet")
         log.info("idea %s: our creation is not listed yet (%d/%d); will look again next run", idea, misses, cap)
         return False
 

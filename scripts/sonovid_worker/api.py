@@ -5,7 +5,7 @@
     POST <presigned upload.url>  (multipart: every field, then the file as `file`)
     POST /content/machine/ideas/{ideaId}/media/{mediaId}/confirm
 
-The Authorization header is never logged, and it is NOT sent to S3.
+The Authorization header is never logged, NOT sent to S3, and never follows a redirect.
 """
 import io
 import json
@@ -26,6 +26,8 @@ _HINTS = {
     401: "CONTENT_API_TOKEN missing, invalid or revoked (create a new one in Content -> Settings)",
     403: "token lacks a scope (needs ideas:read + media:write) or its owner lost Content access",
     404: "not found (the idea or media was deleted, or belongs to another owner)",
+    **{c: "the API answered with a redirect, which is never followed (the token would go with it); "
+          "check CONTENT_API_BASE" for c in (301, 302, 303, 307, 308)},
     409: "conflict (the idea changed state or hit a media limit)",
     413: "file too large",
     429: "rate limited by the API",
@@ -91,12 +93,25 @@ class _MultipartBody(io.RawIOBase):
         super().close()
 
 
+class _RefuseRedirects(request.HTTPRedirectHandler):
+    """urllib's default handler copies every header, Authorization included, onto the redirect target
+    (any host). The machine API never redirects, so a 3xx is answered as an error and not followed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError(code) for the 3xx itself
+
+
+_no_redirect_urlopen = request.build_opener(_RefuseRedirects).open
+
+
 class ContentApi:
     def __init__(self, base, token, timeout=30, urlopen=None):
         self.base = base.rstrip("/")
         self._token = token
         self.timeout = timeout
-        self._urlopen = urlopen or request.urlopen
+        # No call follows a redirect, so the Bearer token never leaves CONTENT_API_BASE. (The S3 POST
+        # carries no token; S3 answers it 204 with no redirect, and urllib never follows a POST 307.)
+        self._urlopen = urlopen or _no_redirect_urlopen
 
     def __repr__(self):
         return f"ContentApi(base={self.base!r})"

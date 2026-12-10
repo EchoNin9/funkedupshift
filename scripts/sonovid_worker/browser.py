@@ -49,16 +49,23 @@ def _int(s):
     return int(s.replace(",", ""))
 
 
-def _shows_usage(text):
-    return re.search(S.CREDIT_USAGE_REGEX, text, re.I) is not None
+def _ambiguous(text):
+    """True when the text may not be one plain balance, so nothing may be read from it (fail closed):
+    usage wording, plan / period wording, a minus sign before a number, or more than one "N credits"."""
+    return (re.search(S.CREDIT_USAGE_REGEX, text, re.I) is not None
+            or re.search(S.CREDIT_PLAN_REGEX, text, re.I) is not None
+            or re.search(S.CREDIT_NEGATIVE_REGEX, text, re.I) is not None
+            or len(re.findall(S.CREDIT_BALANCE_REGEX, text, re.I)) > 1)
 
 
 def parse_credits(text):
     """'1,250 credits' -> 1250; '750 / 7,500 credits' -> 750; None unless the text has the "N credits" shape.
 
-    None whenever the text says "used" anywhere: a usage count must never be read as the balance."""
+    None (unreadable: the worker stops, nothing is submitted) whenever the text says "used", has
+    per / month / year / plan wording, a negative number, or more than one "N credits": a usage
+    count, a plan allowance or a debt must never be read as the balance."""
     text = text or ""
-    if _shows_usage(text):
+    if _ambiguous(text):
         return None
     m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
     if m:
@@ -68,9 +75,10 @@ def parse_credits(text):
 
 
 def parse_credit_allowance(text):
-    """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total or says "used"."""
+    """'750 / 7,500 credits' -> 7500; None when the text shows no (positive) total, or parse_credits() would
+    call it unreadable."""
     text = text or ""
-    if _shows_usage(text):
+    if _ambiguous(text):
         return None
     m = re.search(S.CREDIT_ALLOWANCE_REGEX, text, re.I)
     total = _int(m.group(2)) if m else 0
@@ -541,11 +549,23 @@ class SonovidSite:
         if self._wait_visible(S.VIDEO_MODE_TAB, 3_000):
             self.pause()
             self.page.locator(S.VIDEO_MODE_TAB).first.click()
+        # One line, single spaces (the form _matching_cards compares): a typed "\n" is Enter, which may
+        # submit a partial prompt before the ledger records it, and a "\t" is Tab (focus moves away).
+        text = " ".join((prompt or "").split())
         box = self._require("PROMPT_INPUT")
         self.pause()
         box.click()
-        self._type(box, prompt, 25, 70)
+        box.fill("")  # leftover text (a draft, an earlier failed run) would be prepended to ours
+        self._type(box, text, 25, 70)
         self.pause()
+        try:
+            typed = box.input_value()
+        except self._PWError:
+            typed = None
+        if typed != text:
+            got = "is unreadable" if typed is None else f"holds {len(typed)} chars"
+            raise JobError(f"the prompt box {got} after typing, not exactly the {len(text)}-char prompt "
+                           "(selectors.PROMPT_INPUT?); Generate not clicked, nothing submitted")
         button = self._require("GENERATE_BUTTON")
         if not button.is_enabled():
             raise SelectorError("selectors.GENERATE_BUTTON is disabled after typing the prompt")
