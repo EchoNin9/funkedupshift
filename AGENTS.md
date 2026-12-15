@@ -2,8 +2,8 @@
 
 Notes for **every** agent working on this project: Claude Code (web, CLI,
 headless), Paperclip agents, Antigravity, Codex, Cursor, and any other tool.
-Read this first, then [`CLAUDE.md`](CLAUDE.md). It holds the detailed project
-rules and applies to all agents, not just Claude.
+Read this first, then [`CLAUDE.md`](CLAUDE.md). Despite its name, CLAUDE.md
+holds the detailed project rules for all agents, not just Claude.
 
 ---
 
@@ -75,7 +75,9 @@ reason) when:**
 - it would conflict with or duplicate a skill that's already vendored (update
   the existing one instead).
 
-When unsure, vendor it, then say what you weren't sure about in the PR body.
+When unsure about anything else, vendor it and say what you weren't sure
+about in the PR body. Unsure about the **license** is the exception: record
+the skill as not vendored and don't commit it.
 
 **Updating a vendored skill:** replace the folder from the upstream source,
 bump the version and date in the registry, and say so in the PR. Don't make
@@ -83,9 +85,11 @@ local edits to third-party skills unless the registry notes the fork.
 
 ## 4. Environment notes
 
-- **AWS:** on the `lin-home` host, pass `--profile echo9` on every `aws`
-  command. Don't put the profile into code or tests. The boto3 tests
-  deliberately ignore `AWS_PROFILE`.
+- **AWS:** on agent hosts and laptops with the `echo9` profile configured
+  (for example the Paperclip host), pass `--profile echo9` on every `aws`
+  command, as in `docs/content/runbook.md`. Cloud sessions have no AWS
+  access. Don't hard-code the profile in code or tests; tests must not
+  depend on `AWS_PROFILE`.
 - **Tests:** fast and full commands, and known baselines, are in CLAUDE.md
   ("Fast vs full test commands"). Treat any pytest failure as real.
 - **zsh:** inline flags rather than bundling them in a variable (CLAUDE.md

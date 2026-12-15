@@ -16,3 +16,8 @@ __pycache__/
 # sonovid worker (JIN-16) local state: defaults to ~/.config/funkedupshift/sonovid,
 # never inside the repo; this covers SONOVID_STATE_DIR pointed into the checkout.
 .sonovid-state/
+
+# Local secrets — never commit (AGENTS.md). Use a gitignored file or env vars.
+.env
+.env.*
+!.env.example
