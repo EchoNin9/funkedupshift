@@ -3,6 +3,10 @@
 Project instructions for Claude Code and Antigravity. Read automatically at session start in
 **both** Claude Code web and CLI sessions, as well as Antigravity sessions working in this repo.
 
+**All agents: read [`AGENTS.md`](AGENTS.md) too.** It covers the canonical repo
+(always <https://github.com/echonin9/funkedupshift>) and the skills rule (record
+every skill you use in `.claude/skills/README.md` and vendor it into the repo).
+
 ---
 
 ## /delegate — lead/sidekick delegation (default workflow)
@@ -135,7 +139,8 @@ a sandbox without it, run `npx vite build` in `src/web/spa` to check the build.
 - **Infra:** Terraform in `infra/`.
 - **Branches/deploy:** NEVER commit directly to `development` or `main`. Every
   piece of work gets its own branch off `development`, named for the ticket:
-  `feature/FUNK-<n>-<slug>` (or `fix/FUNK-<n>-<slug>`). Open a PR
+  `feature/FUNK-<n>-<slug>` (or `fix/FUNK-<n>-<slug>`; Paperclip tasks use
+  their `JIN-<n>` key the same way, e.g. `fix/JIN-<n>-<slug>`). Open a PR
   branch → `development`, wait for PR Check to pass, then merge. This keeps
   parallel agents/sessions from colliding. `development` auto-deploys staging
   (and the env-shared tools platform — i.e. LIVE tools.e9.cx); `main` is
