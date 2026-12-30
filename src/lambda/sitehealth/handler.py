@@ -80,35 +80,73 @@ def _remaining_ms(context):
         return 10 ** 9
 
 
-def run_checks(batch, context, concurrency):
-    """Check every site in batch with a thread pool. Returns (results, stoppedEarly, errors);
-    results = [(site, result)]. Stops submitting new checks when < 90 s of Lambda time remain."""
+def _abandoned_result(site):
+    return {"status": "fail", "reason": "check did not finish within the run's time budget",
+            "httpStatus": None, "finalUrl": site.get("url") or "", "latencyMs": CHECK_DEADLINE_S * 1000,
+            "failure": True, "networkFailure": True, "attempts": 1}
+
+
+def run_checks(batch, context, concurrency, on_result=None):
+    """Check every site in batch on a thread pool, calling on_result(site, result) in this thread as
+    each check completes. Returns (results, stoppedEarly, errors); results = [(site, result)].
+
+    Bounded by the Lambda clock, not by the checks: no new check starts, and we stop waiting for
+    running ones, once less than STOP_MARGIN_MS of Lambda time remains. Hung checks are abandoned
+    (pool.shutdown(wait=False)) and recorded as a network failure so the run can still finish and
+    write its summary, and the site does not stay first in line forever."""
+    on_result = on_result or (lambda site, result: None)
     results, errors, stopped = [], 0, False
     queue = list(batch)
-    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        inflight = {}
+    inflight = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+
+    def budget_s():
+        return (_remaining_ms(context) - STOP_MARGIN_MS) / 1000.0
+
+    try:
         while queue or inflight:
             while queue and len(inflight) < concurrency:
-                if _remaining_ms(context) < STOP_MARGIN_MS:
-                    stopped = True
-                    queue = []
+                if budget_s() <= 0:
+                    stopped, queue = True, []
                     break
                 site = queue.pop(0)
                 inflight[pool.submit(sitehealth.check_url, site["url"], CHECK_DEADLINE_S)] = site
             if not inflight:
                 break
-            done, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
+            budget = budget_s()
+            done = set()
+            if budget > 0:
+                done, _ = wait(list(inflight), timeout=budget, return_when=FIRST_COMPLETED)
+            if not done:  # out of time with checks still running: abandon them
+                stopped = True
+                for site in inflight.values():
+                    logger.warning("site health check abandoned (run out of time) for %s", site["pk"])
+                    r = _abandoned_result(site)
+                    results.append((site, r))
+                    on_result(site, r)
+                inflight, queue = {}, []
+                break
             for fut in done:
                 site = inflight.pop(fut)
                 try:
-                    results.append((site, fut.result()))
+                    r = fut.result()
                 except Exception:
                     errors += 1
                     logger.exception("site health check raised for %s", site["pk"])
+                    continue
+                results.append((site, r))
+                on_result(site, r)
+    finally:
+        # Never block on a hung worker: it would hold the Lambda until its timeout and skip the summary.
+        pool.shutdown(wait=False, cancel_futures=True)
     return results, stopped, errors
 
 
 def handler(event, context):
+    """Durability vs. suspect detection: ok/warn results are written as soon as each check completes
+    (a suspect run cannot change their outcome). Failures are buffered and written after all checks,
+    once the run's suspect flag is known, so a broken checker never escalates a site. run_checks is
+    bounded by the Lambda clock, so the buffered writes and the summary always get their 90 s."""
     import boto3
 
     table = os.environ.get("TABLE_NAME", "")
@@ -122,34 +160,48 @@ def handler(event, context):
     summary = {"startedAt": sitehealth.iso_z(now), "checked": 0, "ok": 0, "warn": 0, "offline": 0,
                "batchSize": 0, "totalSites": 0, "suspect": False, "stoppedEarly": False, "errors": 0}
     ddb = boto3.client("dynamodb")
+    health = {}
+
+    def record(site, result, suspect):
+        new = sitehealth.apply_result(health.get(site["pk"]), result, site["url"], now, suspect)
+        logger.info(json.dumps({"site": site["pk"], "url": site["url"], "result": result,
+                                "status": new["status"], "failCount": new["failCount"]}))
+        if not dry_run:
+            try:
+                if not sitehealth.write_health(ddb, table, site["pk"], new):
+                    logger.info("site %s deleted mid-run; health discarded", site["pk"])
+                    return
+            except Exception:
+                summary["errors"] += 1
+                logger.exception("site health write failed for %s", site["pk"])
+                return
+        summary["checked"] += 1
+        summary[new["status"]] = summary.get(new["status"], 0) + 1
+
+    deferred = []
+
+    def on_result(site, result):
+        if result.get("failure"):
+            deferred.append((site, result))
+        else:
+            record(site, result, False)
+
     try:
         sites = sitehealth.load_sites(ddb, table)
-        health = sitehealth.load_health(ddb, table)
+        health.update(sitehealth.load_health(ddb, table))
         size = batch_size(len(sites), max_batch, min_batch, target_days)
         summary["totalSites"], summary["batchSize"] = len(sites), size
         batch = select_batch(sites, health, now, size)
-        results, stopped, errors = run_checks(batch, context, concurrency)
-        summary["stoppedEarly"], summary["errors"] = stopped, errors
+        results, stopped, errors = run_checks(batch, context, concurrency, on_result)
+        summary["stoppedEarly"] = stopped
+        summary["errors"] += errors
         suspect = is_suspect(results)
         summary["suspect"] = suspect
         if suspect:
             logger.warning("site health run suspect: %d network failures of %d checks",
                            sum(1 for _, r in results if r.get("networkFailure")), len(results))
-        for site, result in results:
-            new = sitehealth.apply_result(health.get(site["pk"]), result, site["url"], now, suspect)
-            logger.info(json.dumps({"site": site["pk"], "url": site["url"], "result": result,
-                                    "status": new["status"], "failCount": new["failCount"]}))
-            if not dry_run:
-                try:
-                    if not sitehealth.write_health(ddb, table, site["pk"], new):
-                        logger.info("site %s deleted mid-run; health discarded", site["pk"])
-                        continue
-                except Exception:
-                    summary["errors"] += 1
-                    logger.exception("site health write failed for %s", site["pk"])
-                    continue
-            summary["checked"] += 1
-            summary[new["status"]] = summary.get(new["status"], 0) + 1
+        for site, result in deferred:
+            record(site, result, suspect)
     finally:
         summary["finishedAt"] = sitehealth.iso_z(datetime.datetime.now(datetime.timezone.utc))
         logger.info("site health summary %s", json.dumps(summary))

@@ -69,6 +69,13 @@ resource "aws_lambda_function" "siteHealth" {
   }
 }
 
+# Async (EventBridge) invokes: no automatic retries. A failed or timed-out run must not be re-run
+# twice more back to back; the next day's run picks up where it left off.
+resource "aws_lambda_function_event_invoke_config" "siteHealth" {
+  function_name          = aws_lambda_function.siteHealth.function_name
+  maximum_retry_attempts = 0
+}
+
 resource "aws_cloudwatch_event_rule" "siteHealthDaily" {
   name                = "site-health-daily"
   description         = "Trigger the site health checker daily (07:00 UTC)"

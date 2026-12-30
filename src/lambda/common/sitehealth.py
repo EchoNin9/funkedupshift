@@ -21,11 +21,13 @@ import datetime
 import http.client
 import socket
 import ssl
+import threading
 import time
 from decimal import Decimal
 from urllib.parse import urljoin
 
-from common.netguard import PinnedHTTPConnection, PinnedHTTPSConnection, is_public_ip
+from common import netguard
+from common.netguard import PinnedHTTPConnection, PinnedHTTPSConnection, is_public_ip, pinned_socket
 from common.urlcheck import DEFAULT_PORTS, parseUrl
 
 MAX_HOPS = 5
@@ -33,6 +35,8 @@ BODY_LIMIT = 64 * 1024
 SLOW_MS = 8000
 RETRY_DELAY_S = 2.0
 RETRY_MIN_REMAINING_S = 1.0  # need this much left AFTER the retry delay to bother retrying
+DNS_EXTRA_MIN_S = 1.0  # extra lookups (AAAA, NXDOMAIN confirmation) only with at least this much budget left
+READ_CHUNK = 4096
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -49,6 +53,10 @@ OK, WARN, FAIL = "ok", "warn", "fail"
 
 class _DnsTempError(Exception):
     """Resolver failure that is not an authoritative 'no such host' (SERVFAIL, timeout)."""
+
+
+class _DeadlineExceeded(Exception):
+    """The check's wall-clock deadline passed mid-request."""
 
 
 # ---------------------------------------------------------------------------
@@ -76,31 +84,140 @@ def _has_aaaa(host):
         return False
 
 
-def _http_get(scheme, host, port, target, timeout, deadline):
-    """One GET on a fresh netguard-pinned connection. Returns (status, {lower-name: value}, body<=64KB)."""
-    cls = PinnedHTTPSConnection if scheme == "https" else PinnedHTTPConnection
-    conn = cls(host, port, timeout=timeout)
+def _left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineExceeded()
+    return remaining
+
+
+def _arm(sock, hop_timeout, deadline):
+    """Per-operation socket timeout, never longer than what is left of the check's deadline.
+
+    http.client closes the socket itself once a Connection: close / Content-Length response is
+    fully read; settimeout on that closed socket raises EBADF, which is not a site failure."""
     try:
+        sock.settimeout(max(0.1, min(hop_timeout, _left(deadline))))
+    except OSError:
+        pass
+
+
+class _Watchdog:
+    """Shuts the connection's socket down at the deadline, unblocking a recv stuck on a trickling
+    peer in any phase (TLS handshake, headers, body). Works on the fd number captured right after
+    the TCP connect (the TLS socket reuses it), through a dup, under a lock so it can never touch
+    a descriptor that was closed and reused after the request finished."""
+
+    def __init__(self, seconds):
+        self._lock = threading.Lock()
+        self._fd = None
+        self._fired = self._finished = False
+        self._timer = threading.Timer(max(0.0, seconds), self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _shutdown(self):
+        try:
+            s = socket.fromfd(self._fd, socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.shutdown(socket.SHUT_RDWR)  # affects the connection, not just this dup
+            finally:
+                s.close()
+        except OSError:
+            pass
+
+    def set_fd(self, fd):
+        with self._lock:
+            self._fd = fd
+            if self._fired and not self._finished:
+                self._shutdown()
+
+    def _fire(self):
+        with self._lock:
+            self._fired = True
+            if self._fd is not None and not self._finished:
+                self._shutdown()
+
+    def finish(self):
+        self._timer.cancel()
+        with self._lock:
+            self._finished = True
+
+
+class _WatchedHTTPConnection(PinnedHTTPConnection):
+    watchdog = None
+
+    def connect(self):
+        self.sock = pinned_socket(self)
+        self.watchdog.set_fd(self.sock.fileno())
+
+
+class _WatchedHTTPSConnection(PinnedHTTPSConnection):
+    watchdog = None
+
+    def connect(self):
+        raw = pinned_socket(self)
+        self.watchdog.set_fd(raw.fileno())  # before the handshake, which can trickle too
+        # Same as netguard.PinnedHTTPSConnection: verify against the real hostname, pinned IP.
+        self.sock = netguard._TLS.wrap_socket(raw, server_hostname=self.host)
+
+
+def _open_connection(scheme, host, port, timeout, watchdog):
+    """Unconnected netguard-pinned connection reporting its socket to watchdog (tests replace this)."""
+    cls = _WatchedHTTPSConnection if scheme == "https" else _WatchedHTTPConnection
+    conn = cls(host, port, timeout=timeout)
+    conn.watchdog = watchdog
+    return conn
+
+
+def _http_get(scheme, host, port, target, hop_timeout, deadline):
+    """One GET on a fresh netguard-pinned connection. Returns (status, {lower-name: value}, body<=64KB).
+
+    Hard wall-clock deadline: socket timeouts are per operation and reset on every received byte,
+    so a trickling server could otherwise hold us forever. We (1) re-arm the timeout to
+    min(hop_timeout, remaining) before connect, before getresponse() and before every body read,
+    (2) read the body in small read1() chunks checking the deadline in between, and (3) run a
+    watchdog that shuts the socket down at the deadline (bounds handshake/header trickles).
+    Raises _DeadlineExceeded when the deadline is what stopped us. Not bounded: the pinned
+    connect's own DNS lookup (a repeat of the lookup _attempt just did)."""
+    watchdog = _Watchdog(_left(deadline))
+    conn = _open_connection(scheme, host, port, max(0.1, min(hop_timeout, _left(deadline))), watchdog)
+    try:
+        conn.connect()
+        sock = conn.sock
         headers = dict(_REQUEST_HEADERS)
         headers["Host"] = host if port == DEFAULT_PORTS[scheme] else f"{host}:{port}"
+        _arm(sock, hop_timeout, deadline)
         conn.request("GET", target, headers=headers)
+        _arm(sock, hop_timeout, deadline)
         resp = conn.getresponse()
         hdrs = {}
         for k, v in resp.getheaders():
             k = k.lower()
             hdrs[k] = (hdrs[k] + ", " + v) if k in hdrs else v
-        body = b""
-        # Chunked read so a trickling server cannot hold us past the wall-clock deadline.
-        while len(body) < BODY_LIMIT and time.monotonic() < deadline:
+        body = bytearray()
+        while len(body) < BODY_LIMIT and not resp.isclosed():
+            _arm(sock, hop_timeout, deadline)
             try:
-                chunk = resp.read(min(8192, BODY_LIMIT - len(body)))
+                chunk = resp.read1(min(READ_CHUNK, BODY_LIMIT - len(body)))
             except (OSError, http.client.HTTPException):
+                if time.monotonic() >= deadline:
+                    raise _DeadlineExceeded() from None
                 break  # status and headers are what matter; a broken body is not a failure
             if not chunk:
+                if time.monotonic() >= deadline:  # EOF caused by the watchdog's shutdown
+                    raise _DeadlineExceeded()
                 break
             body += chunk
-        return resp.status, hdrs, body
+        return resp.status, hdrs, bytes(body)
+    except _DeadlineExceeded:
+        raise
+    except Exception:
+        if time.monotonic() >= deadline:  # the watchdog (or a re-armed timeout) fired at the deadline
+            raise _DeadlineExceeded() from None
+        raise
     finally:
+        watchdog.finish()
         conn.close()
 
 
@@ -121,12 +238,16 @@ def _site_domain(host):
     return ".".join(labels[-2:]) if len(labels) >= 2 else host
 
 
+_BOT_WALL_MARKERS = ("captcha", "cf-challenge", "challenge-platform", "cf_chl_", "/cdn-cgi/challenge")
+
+
 def _is_bot_wall(headers, body):
+    """Header signals or specific challenge-page markers; not the bare word "challenge"."""
     server = (headers.get("server") or "").lower()
-    if "cloudflare" in server or "cf-ray" in headers or "cf-mitigated" in headers:
+    if "cf-mitigated" in headers or ("cloudflare" in server and "cf-ray" in headers):
         return True
     text = body[:BODY_LIMIT].decode("utf-8", "replace").lower()
-    return "captcha" in text or "challenge" in text
+    return any(m in text for m in _BOT_WALL_MARKERS)
 
 
 def _res(status, reason, http_status=None, final_url=None, transient=False, network=False):
@@ -135,6 +256,8 @@ def _res(status, reason, http_status=None, final_url=None, transient=False, netw
 
 
 def _classify_exception(e, url):
+    if isinstance(e, _DeadlineExceeded):
+        return _res(FAIL, "timed out (check deadline)", final_url=url, network=True)
     if isinstance(e, ssl.SSLCertVerificationError):
         return _res(WARN, "TLS certificate error", final_url=url)
     if isinstance(e, ssl.SSLError):
@@ -168,9 +291,12 @@ def _attempt(url, deadline, hop_timeout_s):
         try:
             ips = _resolve_a(host)
             if not ips:
+                if deadline - time.monotonic() < DNS_EXTRA_MIN_S:  # no budget to classify further
+                    return _res(FAIL, "DNS: host not found (unconfirmed)", final_url=cur_url, network=True)
                 if _has_aaaa(host):
                     return _res(WARN, "IPv6-only, not checkable", final_url=cur_url)
-                ips = _resolve_a(host)  # confirm NXDOMAIN once before calling it a failure
+                if deadline - time.monotonic() >= DNS_EXTRA_MIN_S:
+                    ips = _resolve_a(host)  # confirm NXDOMAIN once before calling it a failure
                 if not ips:
                     return _res(FAIL, "DNS: host not found", final_url=cur_url, network=True)
         except _DnsTempError:
@@ -179,8 +305,7 @@ def _attempt(url, deadline, hop_timeout_s):
             return _res(WARN, "blocked/private address", final_url=cur_url)
 
         try:
-            status, headers, body = _http_get(scheme, host, port, target,
-                                              max(0.1, min(hop_timeout_s, deadline - time.monotonic())), deadline)
+            status, headers, body = _http_get(scheme, host, port, target, hop_timeout_s, deadline)
         except Exception as e:  # every network failure mode is data, never an exception
             return _classify_exception(e, cur_url)
 
@@ -253,6 +378,9 @@ def check_url(url, deadline_s, hop_timeout_s=5, allow_retry=True):
 # ---------------------------------------------------------------------------
 # State transition
 # ---------------------------------------------------------------------------
+NEXT_DUE_AFTER = datetime.timedelta(hours=20)
+
+
 def iso_z(dt):
     return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -268,7 +396,7 @@ def apply_result(prev, result, site_url, now, suspect):
       reason prefixed "(checker run suspect)".
     - fail: failCount += 1. "offline" once failCount >= 2 AND the previous check was on a different
       UTC day (or the site was already offline); otherwise "warn" "failing (Nth time): ...",
-      with nextDue = now + 1 day set on the FIRST failure (kept as-is on later same-day failures).
+      with nextDue = now + 20 h set on the FIRST failure (kept as-is on later same-day failures).
       Offline has no nextDue (back to the normal cadence).
     - ok / warn: failCount 0, nextDue removed.
     changedAt moves only when status changes. Every number is an int.
@@ -293,7 +421,8 @@ def apply_result(prev, result, site_url, now, suspect):
                 status = WARN
                 reason = f"failing ({_ordinal(fail_count)} time): {reason}"
                 if fail_count == 1:
-                    next_due = iso_z(now + datetime.timedelta(days=1))
+                    # 20 h, not 24: tomorrow's scheduled run may start a few seconds earlier than today's.
+                    next_due = iso_z(now + NEXT_DUE_AFTER)
                 else:
                     next_due = prev.get("nextDue")
     else:

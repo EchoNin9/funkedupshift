@@ -31,7 +31,7 @@ export function SiteTile({ site }: { site: LatestSite }) {
   return (
     <Link
       to={`/websites/${encodeURIComponent(site.PK)}`}
-      aria-label={`${title}${domain ? `, ${domain}` : ""}${rating ? `, rated ${rating.toFixed(1)} out of 5` : ""}, ${checkedAgo(site.healthCheckedAt)}`}
+      aria-label={`${title}${domain ? `, ${domain}` : ""}${rating ? `, rated ${rating.toFixed(1)} out of 5` : ""}${site.healthCheckedAt ? `, ${checkedAgo(site.healthCheckedAt)}` : ""}`}
       className={
         "relative flex min-w-0 items-center gap-3.5 rounded-ds-lg border border-divider bg-surface-2 p-3.5 text-left " +
         "motion-safe:transition-[transform,border-color] motion-safe:duration-150 hover:border-border-strong motion-safe:hover:-translate-y-0.5 " +

@@ -176,7 +176,7 @@ const SiteHealthAdminPage: React.FC = () => {
       });
       if (resp.status === 403) throw new Error("Superadmin only");
       if (!resp.ok) throw new Error(await errorText(resp));
-      const row = (await resp.json()) as HealthSite;
+      const { site: row } = (await resp.json()) as { site: HealthSite };
       setSites((prev) => prev.map((s) => (s.id === siteId ? { ...s, ...row, id: siteId } : s)));
     } catch (e: any) {
       setRowErrors((prev) => ({ ...prev, [siteId]: e?.message ?? "Recheck failed." }));

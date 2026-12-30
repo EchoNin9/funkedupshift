@@ -16,7 +16,7 @@ from common.response import jsonResponse
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-RECHECK_DEADLINE_S = 20  # API Gateway's integration timeout is 30 s
+RECHECK_DEADLINE_S = 15  # hard wall-clock bound (see check_url); API Gateway's integration timeout is 30 s
 _ORDER = {"offline": 0, "warn": 1, None: 2, "ok": 3}
 
 

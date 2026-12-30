@@ -26,8 +26,38 @@ re-check a single site on demand. Health status is admin-only: the only public t
   1. never checked, or the site URL changed since the last check;
   2. confirmation re-checks that are due (`nextDue <= now`), capped at ceil(20%) of the batch;
   3. everything else, oldest `checkedAt` first.
-- Checks run on 10 threads, each with a 25 s wall-clock deadline. No new checks are started once
-  less than 90 s of Lambda time remains (`stoppedEarly` in the run summary).
+- Checks run on 10 threads, each with a 25 s wall-clock deadline. No new checks are started, and
+  the run stops waiting for running ones, once less than 90 s of Lambda time remains
+  (`stoppedEarly` in the run summary). See "Time bounds" below.
+- EventBridge invokes asynchronously; `aws_lambda_function_event_invoke_config` sets
+  `maximum_retry_attempts = 0` so a failed run is not re-run twice more. The next day's run
+  simply continues the cycle.
+
+## Time bounds (a trickling site must not hang a run)
+
+Socket timeouts in `http.client` are per operation and reset on every byte received, so a server
+that trickles a byte every few seconds could otherwise hold a check, and through it the whole
+Lambda, indefinitely. Three layers prevent that:
+
+1. **Per check** (`common/sitehealth.py`): the socket timeout is re-armed to
+   `min(hop timeout 5 s, time left)` before connect, before `getresponse()` and before every body
+   read; the body is read in 4 KB `read1()` chunks with the deadline checked in between; and a
+   watchdog timer shuts the socket down at the deadline (this is what stops a trickle during the
+   TLS handshake or the headers). The extra DNS lookups (AAAA, NXDOMAIN confirmation) only run with
+   at least 1 s of budget left. A deadline hit is a network-level `fail`
+   ("timed out (check deadline)"). Not bounded: the pinned connection's own repeat DNS lookup.
+2. **Per run** (`sitehealth/handler.py`): `run_checks` waits on futures with a timeout derived from
+   the Lambda's remaining time minus the 90 s margin, never with a blocking `with ThreadPoolExecutor`.
+   When the budget runs out, still-running checks are abandoned
+   (`shutdown(wait=False, cancel_futures=True)`) and recorded as a network-level failure
+   ("check did not finish within the run's time budget"), so the site moves off the front of the
+   queue and the summary is always written.
+3. **Durability:** ok/warn results are written as soon as each check completes; a suspect run
+   cannot change their outcome. **Failures are buffered and written after all checks**, once the
+   run's suspect flag is known, so a broken checker never escalates a site. Because layer 2 always
+   leaves the run 90 s, the buffered writes and the summary get done. If the Lambda dies anyway,
+   only the buffered failures are lost; those sites keep their old `checkedAt` and come up again
+   in the next run.
 
 ## Classification
 
@@ -39,7 +69,7 @@ real hostname. Redirects are followed by hand, at most 5 hops, http/https only, 
 | Result | Signal |
 |--------|--------|
 | **fail** (strong signals only) | DNS host not found (re-resolved once to confirm); TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted mid-chain |
-| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`server: cloudflare`, `cf-ray`, `cf-mitigated`, or body mentions captcha/challenge); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
+| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`cf-mitigated` header, or `server: cloudflare` together with `cf-ray`, or the body contains a specific marker: `captcha`, `cf-challenge`, `challenge-platform`, `cf_chl_`, `/cdn-cgi/challenge`; the bare word "challenge" is not enough); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
 | **ok** | final response 2xx (directly or via redirects) and no warn condition |
 
 Transient failures (timeouts, connection errors, temporary DNS errors, 5xx) get **one** retry after
@@ -51,7 +81,8 @@ Transient failures (timeouts, connection errors, temporary DNS errors, 5xx) get 
 
 - **fail:** `failCount += 1`. A site becomes `offline` only when `failCount >= 2` **and** the previous
   check was on a different UTC day (or it was already offline). Otherwise it is `warn` with reason
-  "failing (1st time): …"; the first failure schedules a confirmation check (`nextDue` = now + 1 day).
+  "failing (1st time): …"; the first failure schedules a confirmation check (`nextDue` = now + 20 h,
+  so it is due at the next daily run even if that run starts a few seconds earlier than today's).
   Confirmed offline sites drop `nextDue` and go back to the normal cadence.
 - **ok / warn:** `failCount` resets to 0, `nextDue` is removed.
 - `changedAt` moves only when the status changes. `checkedUrl` records the URL that was checked;
@@ -71,6 +102,8 @@ See `docs/data-model.md` §2b.
 - `SITE#<id> / METADATA`: `healthCheckedAt` is stamped with a conditional update
   (`attribute_exists(PK)`); `updatedAt` is not touched. If the site was deleted mid-run the
   condition fails and the just-written HEALTH item is deleted again.
+- In a cron run, ok/warn HEALTH items are written as each check completes and failures at the end
+  of the run (see "Time bounds").
 - `SITEHEALTH / LASTRUN`: startedAt, finishedAt, checked, ok, warn, offline, errors, batchSize,
   totalSites, suspect, stoppedEarly. Written in a `finally`, so a crashed run still leaves a summary.
 - All numbers are written as ints (the store refuses floats).
@@ -94,7 +127,7 @@ Both routes require the SuperAdmin (`admin` Cognito group) and use the JWT autho
 then title. `unchecked` counts sites with no record or with `urlChanged`.
 
 `POST /admin/site-health/check` body `{"siteId": "SITE#<uuid>"}` (the bare uuid is accepted too):
-400 without `siteId`, 404 for an unknown site, otherwise a single-attempt check (20 s deadline,
+400 without `siteId`, 404 for an unknown site, otherwise a single-attempt check (15 s hard deadline,
 under API Gateway's 30 s limit), recorded exactly like the cron, returning `{"site": <row>}`.
 
 Public `GET /sites`, `GET /sites?id=`, `GET /sites/latest` include `healthCheckedAt` only.
