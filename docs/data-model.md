@@ -27,10 +27,24 @@ One item per site. Only admins create/update; everyone can read.
 
 | PK          | SK       | Attributes (examples) |
 |-------------|----------|------------------------|
-| SITE#\<id\> | METADATA | url, title, description, scrapedContent, tags (list), createdAt, updatedAt, **entityType**=SITE, **entitySk**=SITE#\<id\> |
+| SITE#\<id\> | METADATA | url, title, description, scrapedContent, tags (list), createdAt, updatedAt, healthCheckedAt, **entityType**=SITE, **entitySk**=SITE#\<id\> |
 
 - **Get site:** `GetItem(PK=SITE#\<id\>, SK=METADATA)`.
 - **List all sites:** Query GSI **byEntity** with `entityType=SITE`, sort by `entitySk` (or add createdAt to entitySk for ordering).
+
+- `healthCheckedAt` (ISO Z): when the site health checker last checked this site (see 2b). It is the
+  only health field on METADATA and the only one public responses expose; it never bumps `updatedAt`.
+
+### 2b. Site health (JIN-599, see [site-health.md](site-health.md))
+
+| PK          | SK      | Attributes |
+|-------------|---------|------------|
+| SITE#\<id\> | HEALTH  | status (ok\|warn\|offline), reason, httpStatus (N, optional), finalUrl, latencyMs (N), checkedAt, checkedUrl, failCount (N), changedAt, nextDue (optional), suspectRun (BOOL), **entityType**=SITEHEALTH, **entitySk**=SITE#\<id\> |
+| SITEHEALTH  | LASTRUN | startedAt, finishedAt, checked, ok, warn, offline, errors, batchSize, totalSites (N), suspect, stoppedEarly (BOOL) |
+
+- **All health records:** Query GSI **byEntity** with `entityType=SITEHEALTH` (join to sites by PK).
+- Written only by the `fus-site-health` cron and the superadmin recheck route; superadmin-only to read.
+  `deleteSite` removes the HEALTH item with the rest of the site's PK.
 
 ### 2. Site–tag (for query by tag)
 
@@ -149,7 +163,7 @@ One item per user per site. Logged-in users write their own.
 
 ## Summary
 
-- **PK/SK:** Generic (USER#..., SITE#..., TAG#..., GROUP#..., SQUASH#PLAYER#..., SQUASH#MATCH#...).
+- **PK/SK:** Generic (USER#..., SITE#..., TAG#..., GROUP#..., SQUASH#PLAYER#..., SQUASH#MATCH#..., SITEHEALTH).
 - **GSIs:** byEntity (list sites/groups/squash players/matches), byTag (sites by tag), byStars (ratings by 1–5), byGroup (users in custom group), bySquashDate (squash matches by date).
 - **Roles:** Admins create/update sites; any logged-in user creates/updates their own ratings and comments.
 - **Squash section:** Visible only to users in the Squash custom group or SuperAdmin. SuperAdmin and managers (when in Squash group) can add/edit/delete players and matches.

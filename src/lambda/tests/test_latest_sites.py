@@ -83,7 +83,7 @@ def test_rating_omitted_when_unrated_and_rounded():
     a, b = body["sites"]
     assert "averageRating" not in a
     assert b["averageRating"] == 3.3
-    assert set(b) == {"PK", "title", "url", "logoUrl", "averageRating", "createdAt"}
+    assert set(b) == {"PK", "title", "url", "logoUrl", "averageRating", "createdAt", "healthCheckedAt"}
 
 
 def test_projection_includes_created_at_and_sites_list_too():

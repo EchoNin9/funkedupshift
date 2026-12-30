@@ -48,6 +48,7 @@ const EditSitePage = lazy(() => import("../features/admin/EditSitePage"));
 const EditMediaPage = lazy(() => import("../features/admin/EditMediaPage"));
 const EditUserPage = lazy(() => import("../features/admin/EditUserPage"));
 const StatsAdminPage = lazy(() => import("../features/admin/StatsAdminPage"));
+const SiteHealthAdminPage = lazy(() => import("../features/admin/SiteHealthAdminPage"));
 const SquashPage = lazy(() => import("../features/squash/SquashPage"));
 const FinancesPage = lazy(() => import("../features/finances/FinancesPage"));
 const InvestingPage = lazy(() => import("../features/investing/InvestingPage"));
@@ -206,6 +207,7 @@ const AppLayoutContent: React.FC = () => {
                 <Route path="media" element={<MediaAdminPage />} />
                 <Route path="media/edit/:id" element={<EditMediaPage />} />
                 <Route path="stats" element={<StatsAdminPage />} />
+                <Route path="site-health" element={<SiteHealthAdminPage />} />
                 <Route path="lipsync-budgets" element={<LipsyncBudgetsPage />} />
                 </Route>
                 <Route path="*" element={<Navigate to="/admin" replace />} />

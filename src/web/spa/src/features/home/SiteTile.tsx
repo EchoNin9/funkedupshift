@@ -1,6 +1,7 @@
 import React from "react";
 import { Link } from "react-router-dom";
 import { Globe, Star } from "@phosphor-icons/react";
+import { checkedAgo } from "../../utils/relativeDays";
 
 export interface LatestSite {
   PK: string;
@@ -9,6 +10,7 @@ export interface LatestSite {
   logoUrl?: string;
   averageRating?: number;
   createdAt?: string;
+  healthCheckedAt?: string;
 }
 
 function domainOf(url?: string): string {
@@ -29,7 +31,7 @@ export function SiteTile({ site }: { site: LatestSite }) {
   return (
     <Link
       to={`/websites/${encodeURIComponent(site.PK)}`}
-      aria-label={`${title}${domain ? `, ${domain}` : ""}${rating ? `, rated ${rating.toFixed(1)} out of 5` : ""}`}
+      aria-label={`${title}${domain ? `, ${domain}` : ""}${rating ? `, rated ${rating.toFixed(1)} out of 5` : ""}, ${checkedAgo(site.healthCheckedAt)}`}
       className={
         "relative flex min-w-0 items-center gap-3.5 rounded-ds-lg border border-divider bg-surface-2 p-3.5 text-left " +
         "motion-safe:transition-[transform,border-color] motion-safe:duration-150 hover:border-border-strong motion-safe:hover:-translate-y-0.5 " +
@@ -58,6 +60,7 @@ export function SiteTile({ site }: { site: LatestSite }) {
             </span>
           )}
         </span>
+        <span className="mt-0.5 block truncate text-[11px] text-text-tertiary">{checkedAgo(site.healthCheckedAt)}</span>
       </span>
     </Link>
   );

@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, PencilSimple } from "@phosphor-icons/react";
 import { useAuth, hasRole } from "../../shell/AuthContext";
 import { fetchWithAuth, fetchWithAuthOptional } from "../../utils/api";
+import { checkedAgo } from "../../utils/relativeDays";
 
 interface SiteCategory {
   id: string;
@@ -21,6 +22,7 @@ interface Site {
   categoryIds?: string[];
   tags?: string[];
   scrapedContent?: string;
+  healthCheckedAt?: string;
 }
 
 function getApiBaseUrl(): string | null {
@@ -195,6 +197,7 @@ const SiteDetailPage: React.FC = () => {
                 {site.url}
               </a>
             )}
+            <p className="text-xs text-text-tertiary">{checkedAgo(site.healthCheckedAt)}</p>
           </div>
         </header>
 

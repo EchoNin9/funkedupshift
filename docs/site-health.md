@@ -1,0 +1,141 @@
+# Site health checker (JIN-599)
+
+A scheduled Lambda checks every site URL in the sites catalog in small daily batches and records
+an `ok` / `warn` / `offline` status per site. Superadmins see the results on an admin page and can
+re-check a single site on demand. Health status is admin-only: the only public trace is
+`healthCheckedAt` on site responses.
+
+## Pieces
+
+| Piece | Where |
+|-------|-------|
+| Checker core + state transition + DynamoDB helpers | `src/lambda/common/sitehealth.py` |
+| Cron handler (`fus-site-health`) | `src/lambda/sitehealth/handler.py` |
+| Admin routes | `src/lambda/api/site_health_admin.py`, dispatched from `api/handler.py` |
+| Infra (role, Lambda, schedule, routes) | `infra/sitehealth.tf`; log group in `infra/logs.tf` |
+| Local baseline / dry run | `scripts/site_health_dryrun.py urls.txt` |
+| Shared URL validation | `src/lambda/common/urlcheck.py` (also used by `tools/httptrace.py`) |
+
+## Schedule and batching
+
+- EventBridge rule `site-health-daily`, `cron(0 7 * * ? *)` (07:00 UTC daily).
+- Batch size = `min(MAX_BATCH, max(MIN_BATCH, ceil(N / TARGET_DAYS)))`, never more than N sites.
+  With the defaults every site is checked roughly weekly: N=10 → 10, N=133 → 25, N=2000 → 150
+  (at 2000 sites the cycle stretches to ~13 days; raise `MAX_BATCH` if that matters).
+- Selection order (deterministic, ties by site PK):
+  1. never checked, or the site URL changed since the last check;
+  2. confirmation re-checks that are due (`nextDue <= now`), capped at ceil(20%) of the batch;
+  3. everything else, oldest `checkedAt` first.
+- Checks run on 10 threads, each with a 25 s wall-clock deadline. No new checks are started once
+  less than 90 s of Lambda time remains (`stoppedEarly` in the run summary).
+
+## Classification
+
+Each check is a GET (browser-like User-Agent, body read capped at 64 KB) through
+`common.netguard`'s pinned connections: IPv4 only, public addresses only, TLS verified against the
+real hostname. Redirects are followed by hand, at most 5 hops, http/https only, ports
+80/443/8080/8443 only.
+
+| Result | Signal |
+|--------|--------|
+| **fail** (strong signals only) | DNS host not found (re-resolved once to confirm); TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted mid-chain |
+| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`server: cloudflare`, `cf-ray`, `cf-mitigated`, or body mentions captcha/challenge); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
+| **ok** | final response 2xx (directly or via redirects) and no warn condition |
+
+Transient failures (timeouts, connection errors, temporary DNS errors, 5xx) get **one** retry after
+2 s, only if the deadline still leaves room. The recheck route never retries.
+
+## State machine
+
+`apply_result(prev, result, site_url, now, suspect)` turns a check into the stored record:
+
+- **fail:** `failCount += 1`. A site becomes `offline` only when `failCount >= 2` **and** the previous
+  check was on a different UTC day (or it was already offline). Otherwise it is `warn` with reason
+  "failing (1st time): …"; the first failure schedules a confirmation check (`nextDue` = now + 1 day).
+  Confirmed offline sites drop `nextDue` and go back to the normal cadence.
+- **ok / warn:** `failCount` resets to 0, `nextDue` is removed.
+- `changedAt` moves only when the status changes. `checkedUrl` records the URL that was checked;
+  if the site's URL is edited later, the admin view flags `urlChanged` and counts it as unchecked
+  until the next check.
+- **Suspect runs:** if a run has at least 8 network-level failures (DNS/TCP) and they are at least
+  40% of the checks, the checker itself is assumed to be broken. Failures in that run do not
+  increment `failCount`; the site keeps its previous status (or `warn` if new) with the reason
+  prefixed "(checker run suspect)", and the run summary has `suspect: true`.
+
+## Data model
+
+See `docs/data-model.md` §2b.
+
+- `SITE#<id> / HEALTH` (`entityType=SITEHEALTH`, `entitySk=SITE#<id>`): status, reason, httpStatus,
+  finalUrl, latencyMs, checkedAt, checkedUrl, failCount, changedAt, nextDue, suspectRun.
+- `SITE#<id> / METADATA`: `healthCheckedAt` is stamped with a conditional update
+  (`attribute_exists(PK)`); `updatedAt` is not touched. If the site was deleted mid-run the
+  condition fails and the just-written HEALTH item is deleted again.
+- `SITEHEALTH / LASTRUN`: startedAt, finishedAt, checked, ok, warn, offline, errors, batchSize,
+  totalSites, suspect, stoppedEarly. Written in a `finally`, so a crashed run still leaves a summary.
+- All numbers are written as ints (the store refuses floats).
+
+## API
+
+Both routes require the SuperAdmin (`admin` Cognito group) and use the JWT authorizer.
+
+`GET /admin/site-health`
+
+```json
+{"summary": {"ok": 0, "warn": 0, "offline": 0, "unchecked": 0, "total": 0},
+ "lastRun": {"startedAt": "...", "finishedAt": "...", "checked": 0, "ok": 0, "warn": 0, "offline": 0,
+             "errors": 0, "batchSize": 0, "totalSites": 0, "suspect": false, "stoppedEarly": false} ,
+ "sites": [{"id": "SITE#<uuid>", "title": "", "url": "", "status": "ok|warn|offline|null",
+            "reason": "", "httpStatus": 200, "finalUrl": "", "latencyMs": 0, "checkedAt": "",
+            "changedAt": "", "failCount": 0, "urlChanged": false}]}
+```
+
+`lastRun` is `null` before the first run. Rows are sorted offline, warn, unchecked/URL-changed, ok,
+then title. `unchecked` counts sites with no record or with `urlChanged`.
+
+`POST /admin/site-health/check` body `{"siteId": "SITE#<uuid>"}` (the bare uuid is accepted too):
+400 without `siteId`, 404 for an unknown site, otherwise a single-attempt check (20 s deadline,
+under API Gateway's 30 s limit), recorded exactly like the cron, returning `{"site": <row>}`.
+
+Public `GET /sites`, `GET /sites?id=`, `GET /sites/latest` include `healthCheckedAt` only.
+
+## Environment knobs (`fus-site-health`)
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `TABLE_NAME` | (set by Terraform) | main table |
+| `MAX_BATCH` | 150 | upper bound on sites per run |
+| `MIN_BATCH` | 25 | lower bound on sites per run (unless fewer sites exist) |
+| `TARGET_DAYS` | 7 | target cycle length used for the batch size |
+| `CONCURRENCY` | 10 | parallel checks |
+| `DRY_RUN` | unset | `1` = check and log results, write nothing (no HEALTH, METADATA or LASTRUN writes) |
+
+Lambda: python3.12, 256 MB, 900 s timeout, code from the shared api zip.
+
+## Cost
+
+Negligible. One run is at most 150 checks on 10 threads, typically well under a minute and bounded
+by the 900 s timeout: worst case 0.25 GB × 900 s ≈ 225 GB-s/day (≈ $0.11/month). DynamoDB: one
+`byEntity` query over SITE items per run (the projection keeps the payload small, but read capacity
+is still billed on full item size, including `scrapedContent`), one over SITEHEALTH, and three small
+writes per checked site; cents per month at the current catalog size.
+
+## Caveats
+
+- **No staging isolation.** Staging and production share one Terraform state and one table setup
+  (see CLAUDE.md), so the scheduled rule and the Lambda go live as soon as the infra is applied on a
+  merge to `development`. Use `DRY_RUN=1` on the function (or the local dry-run script) for a
+  baseline before trusting the statuses.
+- Outbound checks come from AWS Lambda IPs; some sites bot-block datacenter ranges. Those land in
+  `warn`, never `offline`.
+- The registrable-domain comparison is the last two labels, so `a.co.uk` → `b.co.uk` is not flagged.
+- Lambda has no IPv6 egress: IPv6-only hosts are `warn`, not checked.
+
+## Local baseline
+
+```
+python3 scripts/site_health_dryrun.py urls.txt            # table, worst first
+python3 scripts/site_health_dryrun.py urls.txt --json     # one JSON object per URL
+```
+
+Uses the same checker code; makes real network requests, no AWS calls.

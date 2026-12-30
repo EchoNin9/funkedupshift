@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { useAuth, hasRole } from "../../shell/AuthContext";
 import { fetchWithAuthOptional } from "../../utils/api";
+import { checkedAgo } from "../../utils/relativeDays";
 import { Alert, SkeletonGrid, Pager, useMediaQuery } from "../../components";
 
 /* ── Domain from a URL (host without www), falls back to the raw string ── */
@@ -45,6 +46,7 @@ interface Site {
   categories?: SiteCategory[];
   categoryIds?: string[];
   createdAt?: string;
+  healthCheckedAt?: string;
 }
 
 type SortKey = "avgDesc" | "avgAsc" | "alphaAsc" | "alphaDesc" | "newDesc" | "newAsc";
@@ -474,9 +476,12 @@ const WebsitesPage: React.FC = () => {
 
                   {/* Divider + footer: stars + Open */}
                   <div className="mt-auto pt-4 border-t-2 border-border-subtle flex items-center justify-between gap-2">
-                    {typeof site.averageRating === "number"
-                      ? <Stars avg={site.averageRating} />
-                      : <span className="text-xs text-text-tertiary">Unrated</span>}
+                    <span className="flex min-w-0 flex-col gap-1">
+                      {typeof site.averageRating === "number"
+                        ? <Stars avg={site.averageRating} />
+                        : <span className="text-xs text-text-tertiary">Unrated</span>}
+                      <span className="truncate text-[11px] text-text-tertiary">{checkedAgo(site.healthCheckedAt)}</span>
+                    </span>
                     <span className="inline-flex items-center gap-1 font-sans text-xs font-semibold text-accent-text transition-all group-hover:gap-2">
                       Open →
                     </span>
