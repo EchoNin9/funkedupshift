@@ -12,6 +12,13 @@ import urllib.request
 PAGE_UA = "Mozilla/5.0 (compatible; Funkedupshift/1.0; +https://github.com)"
 
 
+def is_public_ip(ip):
+    """True if ip (string) is globally routable and not multicast."""
+    a = ipaddress.ip_address(ip)
+    # not is_global also covers CGNAT 100.64/10 and other special-purpose ranges
+    return a.is_global and not a.is_multicast
+
+
 def public_ip(host, port):
     """Resolve host and return its first IPv4 address, refusing if ANY answer is non-public."""
     try:
@@ -23,9 +30,7 @@ def public_ip(host, port):
         raise ValueError("Could not resolve host")
     ips = [i[4][0] for i in infos]
     for ip in ips:
-        a = ipaddress.ip_address(ip)
-        # not is_global also covers CGNAT 100.64/10 and other special-purpose ranges
-        if not a.is_global or a.is_multicast:
+        if not is_public_ip(ip):
             raise ValueError("URL points to a non-public address")
     return ips[0]
 

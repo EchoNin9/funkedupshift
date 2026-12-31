@@ -1,5 +1,7 @@
 # funkedupshift Project Rules
 
+> All agents: read `AGENTS.md` and `CLAUDE.md` first. They are the current rules and override anything stale below. Always use https://github.com/echonin9/funkedupshift.
+
 ## 1. Project Context & Architecture
 - **Description:** A serverless web app to maintain a shared database of websites with metadata: stars (1–5), tags, notes, photos/videos, and scraped content (e.g. GitHub README, about page). All sites and metadata are viewable by everyone; only admins add sites; logged-in users add their own metadata/comments.
 - **Frontend:** React SPA (Vite + React + TailwindCSS) hosted as static assets on S3 Website buckets. New UI work belongs in `src/web/spa` and should use the shared layout shell so that navigation, footer, and theming stay consistent.

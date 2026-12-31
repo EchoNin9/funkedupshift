@@ -33,8 +33,11 @@ class FakePWError(Exception):
 
 
 class FakeEl:
-    def __init__(self, text="", attrs=None, visible=True, enabled=True, on_click=None, children=None):
+    def __init__(self, text="", attrs=None, visible=True, enabled=True, on_click=None, children=None, value="",
+                 on_key=None):
         self.text, self.attrs, self.visible, self.enabled, self.on_click = text, attrs or {}, visible, enabled, on_click
+        self.value = value  # an input/textarea's current value (fill / press_sequentially / input_value)
+        self.on_key = on_key  # on_key(el, ch) -> the text a typed key adds (a page that eats or rewrites keys)
         self.children = children  # {selector: [FakeEl]} for elements found INSIDE this one (a creation card)
 
 
@@ -109,9 +112,16 @@ class FakeLocator:
     def press_sequentially(self, text, delay=None, timeout=None):
         self.page.typing.append({"text": text, "delay": delay, "timeout": timeout})
         self.page.events.append(("type", self.key[1], text))
+        el = self._el()
+        for ch in text:  # appends key by key, like real typing (no clear)
+            el.value += el.on_key(el, ch) if el.on_key else ch
 
     def fill(self, text):
         self.page.events.append(("fill", self.key[1]))
+        self._el().value = text
+
+    def input_value(self):
+        return self._el().value
 
     def press(self, key):
         self.page.events.append(("press", key))
@@ -332,7 +342,7 @@ def test_long_prompt_typing_timeout_covers_the_typing_time(tmp_path):
     site = _site(tmp_path, _generator())
     site.submit(long_prompt, before_click=lambda: None)
     (typed,) = site.page.typing
-    assert typed["text"] == long_prompt
+    assert typed["text"] == long_prompt.strip()  # whitespace normalised: the trailing space is dropped
     assert 25 <= typed["delay"] <= 70
     assert typed["timeout"] >= len(long_prompt) * (typed["delay"] + 50) + 30_000
     assert typing_timeout_ms("x" * 2000, 25) >= 2000 * (25 + 50) + 30_000
@@ -362,6 +372,93 @@ def test_missing_generate_button_is_ui_changed_and_before_click_never_runs(tmp_p
     with pytest.raises(SelectorError):
         _site(tmp_path, routes).submit(PROMPT, before_click=lambda: ran.append(1))
     assert ran == []
+
+
+def _prompt_box(routes):
+    return routes[S.GENERATE_URL]["dom"][(None, S.PROMPT_INPUT)][0]
+
+
+def test_prompt_box_is_cleared_first_and_leftover_text_is_not_kept(tmp_path):
+    routes = _generator()
+    _prompt_box(routes).value = "a half-typed draft from an earlier run "
+    site = _site(tmp_path, routes)
+    clicked = []
+    site.submit(PROMPT, before_click=lambda: clicked.append(1))
+    assert _prompt_box(routes).value == PROMPT and clicked == [1]
+    kinds = [e[0] for e in site.page.events if e[1:2] == (S.PROMPT_INPUT,)]
+    assert kinds == ["click", "fill", "type"]  # focused, cleared, then typed
+
+
+@pytest.mark.parametrize("raw", [PROMPT.replace(", ", ",\n"), PROMPT.replace(" ", "\t"),
+                                 "  " + PROMPT.replace(" ", "  \n ") + "\n", PROMPT + "\r\n"])
+def test_newlines_and_tabs_are_never_typed(tmp_path, raw):
+    # a typed "\n" is Enter (may submit a partial prompt before the ledger records it), "\t" is Tab
+    routes = _generator()
+    site = _site(tmp_path, routes)
+    site.submit(raw, before_click=lambda: None)
+    (typed,) = site.page.typing
+    assert typed["text"] == " ".join(raw.split()) == PROMPT
+    assert not any(c in typed["text"] for c in "\n\r\t")
+    assert _prompt_box(routes).value == PROMPT
+
+
+@pytest.mark.parametrize("on_key", [
+    lambda el, ch: "" if ch == "q" else ch,               # the page dropped keys
+    lambda el, ch: ch.upper() if ch == "a" else ch,       # ... or rewrote them
+    lambda el, ch: ch if len(el.value) < 50 else "",      # ... or cut the prompt (a maxlength)
+])
+def test_prompt_box_not_holding_the_exact_prompt_never_clicks_generate(tmp_path, on_key):
+    routes = _generator()
+    _prompt_box(routes).on_key = on_key
+    site = _site(tmp_path, routes)
+    ran = []
+    with pytest.raises(JobError, match="Generate not clicked"):
+        site.submit(PROMPT + " quiet", before_click=lambda: ran.append(1))
+    assert ran == [] and ("click", S.GENERATE_BUTTON) not in site.page.events
+
+
+def test_unreadable_prompt_box_never_clicks_generate(tmp_path):
+    routes = _generator()
+    site = _site(tmp_path, routes)
+
+    def broken(self):
+        raise FakePWError("detached")
+    ran = []
+    original = FakeLocator.input_value
+    FakeLocator.input_value = broken
+    try:
+        with pytest.raises(JobError, match="unreadable"):
+            site.submit(PROMPT, before_click=lambda: ran.append(1))
+    finally:
+        FakeLocator.input_value = original
+    assert ran == [] and ("click", S.GENERATE_BUTTON) not in site.page.events
+
+
+# --- credit balance element --------------------------------------------------------------
+def test_read_credits_ignores_a_header_plan_label(tmp_path):
+    # only LOGGED_IN_MARKER's header fallback matches (a plan label): logged in, but the balance is unreadable
+    routes = {S.GENERATE_URL: {"dom": {(None, S.LOGGED_IN_MARKER): [FakeEl("Plus 7,500 credits per month")]}}}
+    site = _site(tmp_path, routes)
+    site.page.url = S.GENERATE_URL
+    assert site.is_logged_in()
+    with pytest.raises(SelectorError, match="CREDIT_BALANCE"):
+        site.read_credits()
+    assert site.read_credit_allowance() is None
+
+
+@pytest.mark.parametrize("text,value", [("1,250 credits", 1250), ("750 / 7,500 credits", 750),
+                                        ("7,500 credits per month", None), ("-50 credits", None),
+                                        ("Plus 7,500 credits monthly \u00b7 300 credits", None),
+                                        ("1,250 left of 7,500 credits", None), ("7,500 / 750 credits", None)])
+def test_read_credits_from_the_balance_element(tmp_path, text, value):
+    routes = {S.GENERATE_URL: {"dom": {(None, S.CREDIT_BALANCE): [FakeEl(text)]}}}
+    site = _site(tmp_path, routes)
+    site.page.url = S.GENERATE_URL
+    if value is None:
+        with pytest.raises(SelectorError, match="unreadable"):
+            site.read_credits()
+    else:
+        assert site.read_credits() == value
 
 
 # --- finding OUR render (cards on /creations) --------------------------------------------
@@ -538,6 +635,26 @@ def test_wait_for_render_times_out_rendering_and_polls_politely(tmp_path):
 def test_wait_for_render_not_found(tmp_path):
     routes = {S.CREATIONS_URL: _creations_list((OLD, PROMPT))}
     assert _site(tmp_path, routes).wait_for_render(PROMPT, None, 300, exclude_refs=[OLD]) == (NOT_FOUND, None)
+
+
+def test_wait_for_render_not_found_by_id_with_other_readable_cards(tmp_path):
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, "something else"))}
+    assert _site(tmp_path, routes).wait_for_render(PROMPT, NEW, 300) == (NOT_FOUND, NEW)
+
+
+@pytest.mark.parametrize("break_it", [
+    lambda dom: dom.__setitem__((None, S.CREATION_CARD), []),                       # CREATION_CARD matches nothing
+    lambda dom: [c.children.__setitem__(S.CREATION_CARD_ID, []) for c in dom[(None, S.CREATION_CARD)]],
+    lambda dom: [c.children.__setitem__(S.CREATION_CARD_PROMPT, []) for c in dom[(None, S.CREATION_CARD)]],
+])
+@pytest.mark.parametrize("ref", [None, NEW])
+def test_no_readable_card_on_creations_is_ui_changed_not_not_found(tmp_path, break_it, ref):
+    # we submitted a creation, so an empty / unreadable /creations means a selector broke: "not found"
+    # would let every later idea be submitted (and paid for) with no render ever found
+    routes = {S.CREATIONS_URL: _creations_list((OTHER, "something else"), (OLD, PROMPT))}
+    break_it(routes[S.CREATIONS_URL]["dom"])
+    with pytest.raises(SelectorError, match="no card there shows an ID and a prompt|cannot tell which creation"):
+        _site(tmp_path, routes).wait_for_render(PROMPT, ref, 300)
 
 
 # --- download ------------------------------------------------------------------------------

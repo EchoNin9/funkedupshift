@@ -146,6 +146,7 @@ export const ADMIN_MODULES: AdminModule[] = [
   { id: "branding", label: "Branding", path: "/admin/branding", description: "Set global logo and branding assets.", icon: Gear, minRole: "superadmin" },
   { id: "themes", label: "Themes", path: "/admin/themes", description: "Colour themes and the site-wide default theme and mode.", icon: Palette, minRole: "superadmin" },
   { id: "stats", label: "Stats", path: "/admin/stats", description: "View app statistics and per-user click paths.", icon: ChartBar, minRole: "superadmin" },
+  { id: "site-health", label: "Site health", path: "/admin/site-health", description: "Uptime checks for every site URL.", icon: Pulse, minRole: "superadmin" },
   { id: "social", label: "Social Scheduler", path: "/social", description: "Schedule and publish posts to connected social accounts.", icon: Megaphone, minRole: "superadmin" },
   { id: "lipsync-budgets", label: "Lipsync Budgets", path: "/admin/lipsync-budgets", description: "Review the fal balance and manage each user's lipsync spend budget.", icon: Money, minRole: "superadmin" },
 ];
@@ -222,7 +223,7 @@ export interface ModuleLink {
 }
 
 /** Admin Home sidebar modules (Branding, Membership, Websites, etc.) – excludes Squash/Financial which live under Modules. */
-const ADMIN_HOME_IDS = ["branding", "themes", "membership", "websites", "media", "internet-dashboard", "recommended", "stats", "social", "lipsync-budgets"] as const;
+const ADMIN_HOME_IDS = ["branding", "themes", "membership", "websites", "media", "internet-dashboard", "recommended", "stats", "site-health", "social", "lipsync-budgets"] as const;
 
 /** Admin modules for the Admin Home sidebar section, in display order. */
 export function getAdminHomeModules(user: AuthUser | null): AdminModule[] {

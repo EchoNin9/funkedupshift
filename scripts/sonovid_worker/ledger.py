@@ -51,6 +51,8 @@ class Ledger:
         job = self.jobs.setdefault(idea_id, {"ideaId": idea_id, "attempts": 0, "createdAt": _now()})
         if status:
             job["status"] = status
+        if "needsAttention" in fields and "flag" not in fields:
+            fields["flag"] = None  # a flag describes ITS needsAttention: never let it outlive it
         job.update(fields)
         job["updatedAt"] = _now()
         self.save()

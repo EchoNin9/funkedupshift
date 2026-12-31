@@ -74,3 +74,7 @@ class JobError(WorkerError):
 
 class RenderFailed(JobError):
     """sonovid.ai itself reported that OUR render failed: the only case that allows a new submission."""
+
+
+class PromptNotTyped(JobError):
+    """The prompt box didn't hold exactly our prompt after typing: Generate was NOT clicked, nothing spent."""

@@ -25,11 +25,11 @@ from scripts.sonovid_worker.api import ContentApi  # noqa: E402
 from scripts.sonovid_worker.browser import (  # noqa: E402
     NOT_FOUND, READY, RENDERING, parse_credit_allowance, parse_credits, session_expired_message)
 from scripts.sonovid_worker.errors import (  # noqa: E402
-    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, RenderFailed, SelectorError,
-    StateDecryptError)
+    ApiError, AuthError, ChallengeError, ConfigError, JobError, LowCreditsError, PromptNotTyped, RenderFailed,
+    SelectorError, StateDecryptError)
 from scripts.sonovid_worker.redact import Redactor, setup_logging  # noqa: E402
 from scripts.sonovid_worker.state import RunLock, StateStore, write_private  # noqa: E402
-from scripts.sonovid_worker.worker import Worker, check_credit_floor, describe  # noqa: E402
+from scripts.sonovid_worker.worker import Worker, check_credit_floor, describe, is_uuid  # noqa: E402
 
 # Built by concatenation so a `git diff | grep fus_ct_` secret scan stays clean.
 TOKEN = "fus" + "_ct_" + "T0kenValueForTestsOnly_abcdefghijklmnopqrstu"
@@ -37,6 +37,8 @@ PASSWORD = "Sup3r-Secret-Pw!"
 IDEA1 = "11111111-1111-4111-8111-111111111111"
 IDEA2 = "22222222-2222-4222-8222-222222222222"
 MEDIA1 = "33333333-3333-4333-8333-333333333333"
+IDEA3 = "55555555-5555-4555-8555-555555555555"
+IDEA4 = "66666666-6666-4666-8666-666666666666"
 MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 4096
 NEW_REF = "https://sonovid.ai/creations/new1"
 JAPANESE = "東京の夜景、ネオンが輝く街並み、ゆっくりとしたドリー撮影、雨上がりの路面に映る光。" * 4
@@ -170,6 +172,55 @@ def test_api_network_error_and_bad_shape():
         ContentApi(BASE, TOKEN, urlopen=FakeUrlopen(FakeResp(200, b'{"mediaId": "m"}'))).upload_url(IDEA1, 1, "a", "b")
 
 
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_api_never_follows_a_redirect_so_the_token_stays_put(code):
+    # urllib's default redirect handler copies Authorization onto the redirect target (any host).
+    # A real local server and the default opener (no urlopen fake): the redirect target is never hit.
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/content/"):
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                body = b'{"requests": [], "generationQueued": false}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        do_GET = do_POST = _answer  # noqa: N815
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        api = ContentApi(f"http://127.0.0.1:{srv.server_port}", TOKEN, timeout=5)
+        with pytest.raises(ApiError) as e:
+            api.list_sonovid_requests()
+        assert e.value.status == code and "redirect" in str(e.value) and TOKEN not in str(e.value)
+        with pytest.raises(ApiError) as e:
+            api.confirm(IDEA1, MEDIA1)  # a POST
+        assert e.value.status == code and e.value.exit_code == 7
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert [p for p, _ in seen] == ["/content/machine/sonovid-requests",
+                                    f"/content/machine/ideas/{IDEA1}/media/{MEDIA1}/confirm"]  # /elsewhere never hit
+    assert all(auth == "Bearer " + TOKEN for _, auth in seen)
+
+
+
 # --- contract: the worker's requests against the REAL server code (CLAUDE.md lipsync gotcha #2) -------
 def _server_route(req):
     parts = urlsplit(req["url"])
@@ -256,8 +307,10 @@ class FakeSite:
     """Same methods as browser.SonovidSite. `renders`: wait_for_render outcomes (tuples or exceptions)."""
 
     def __init__(self, credits=5000, crash_after_click=False, renders=(), session_error=None, missing=(),
-                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False, allowance=None):
+                 downloads=(MP4,), existing=(), submit_ref=NEW_REF, low_after_click=False, allowance=None,
+                 submit_error=None):
         self.credits = credits
+        self.submit_error = submit_error  # raised BEFORE before_click (e.g. PromptNotTyped)
         self.allowance = allowance
         self.crash_after_click = crash_after_click
         self.renders = list(renders)
@@ -296,6 +349,8 @@ class FakeSite:
 
     def submit(self, prompt, before_click=None):
         self.calls.append(("submit", prompt))
+        if self.submit_error:
+            raise self.submit_error
         before_click()
         if self.crash_after_click:
             raise RuntimeError("process killed right after clicking Generate")
@@ -464,17 +519,170 @@ def test_bad_download_then_good_download_attaches(tmp_path):
     assert "submit" not in site.names() and _job(tmp_path)["status"] == L.ATTACHED
 
 
-def test_render_not_found_is_info_then_exit_6_never_resubmits(tmp_path):
+def test_render_not_found_is_info_then_flags_never_resubmits(tmp_path):
     with pytest.raises(RuntimeError):
         _worker(tmp_path, FakeApi(), FakeSite(crash_after_click=True, submit_ref=None)).run()
     for n in (1, 2):
         site = FakeSite(renders=[(NOT_FOUND, None)])
         assert _worker(tmp_path, FakeApi(), site).run() == 0
         assert "submit" not in site.names() and _job(tmp_path)["renderMisses"] == n
-    with pytest.raises(SelectorError):
+        assert not _job(tmp_path).get("needsAttention")
+    with pytest.raises(JobError, match="not found on /creations after 3 runs") as e:
         _worker(tmp_path, FakeApi(), FakeSite(renders=[(NOT_FOUND, None)])).run()
-    assert _job(tmp_path)["status"] == L.SUBMITTED and _job(tmp_path)["attempts"] == 1
-    _next_run_does_not_submit(tmp_path, renders=[(NOT_FOUND, None)])
+    assert e.value.exit_code == 8
+    job = _job(tmp_path)
+    assert job["status"] == L.SUBMITTED and job["attempts"] == 1 and job["renderMisses"] == 3
+    assert "/creations" in job["needsAttention"] and job["flag"] == "not_found"
+    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
+    site = _next_run_does_not_submit(tmp_path, renders=[(NOT_FOUND, None)])
+    assert "wait" not in site.names()  # flagged: skipped, no render_timeout wait on /creations
+
+
+def _flag(tmp_path, idea, flag):
+    L.Ledger(tmp_path).update(idea, L.SUBMITTED if flag == "not_found" else None, attempts=1, prompt="p",
+                              needsAttention="flagged", flag=flag)
+
+
+def _listing(*ideas):
+    return FakeApi(requests=[{"ideaId": i, "sonovidPrompt": f"p {i[:4]}"} for i in ideas])
+
+
+@pytest.mark.parametrize("flags", [("not_found", "not_found"), ("not_found", "prompt_not_typed"),
+                                   ("prompt_not_typed", "prompt_not_typed")])
+def test_two_unresolved_systemic_flags_pause_new_submissions(tmp_path, flags):
+    # matching (or typing) may be broken for every job: no new paid submission until the owner looks
+    _flag(tmp_path, IDEA2, flags[0])
+    _flag(tmp_path, IDEA3, flags[1])
+    site = FakeSite()
+    with pytest.raises(JobError, match="new submissions paused") as e:
+        _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run()
+    assert e.value.exit_code == 8 and IDEA2 in str(e.value) and IDEA3 in str(e.value)
+    assert site.calls == [] and _job(tmp_path) is None  # browser never opened, IDEA1 not submitted
+
+
+def test_paused_submissions_still_finish_in_flight_jobs(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA4, L.SUBMITTED, attempts=1, prompt="p four")
+    site = FakeSite()
+    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted") as e:
+        _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run()
+    assert "submit" not in site.names() and _job(tmp_path, IDEA4)["status"] == L.ATTACHED
+    assert site.names().count("session") == 1 and "job(s) failed" not in str(e.value)
+
+
+def test_one_flag_does_not_pause_and_other_kinds_never_do(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    L.Ledger(tmp_path).update(IDEA3, L.RENDERED, attempts=1, prompt="p", needsAttention="bad download x3")
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
+def test_second_flag_in_the_same_run_holds_the_new_idea(tmp_path):
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two", renderMisses=2)
+    site = FakeSite(renders=[(NOT_FOUND, None)])
+    with pytest.raises(JobError, match="new submissions paused") as e:
+        _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run()
+    assert "not found on /creations after 3 runs" in str(e.value)
+    assert "1 of 1 job(s) failed" in str(e.value)  # IDEA2 ran (and was flagged); IDEA1 was held, not "failed"
+    assert "submit" not in site.names() and _job(tmp_path) is None
+
+
+def test_clearing_the_flags_resumes_submissions(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "prompt_not_typed")
+    led = L.Ledger(tmp_path)
+    led.jobs[IDEA3].pop("needsAttention")
+    led.save()
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
+    # IDEA1, and IDEA3 again (its prompt-not-typed flag was cleared: never clicked, so a fresh attempt)
+    assert sorted(c[1] for c in site.calls if c[0] == "submit") == sorted([f"p {IDEA1[:4]}", f"p {IDEA3[:4]}"])
+
+
+def test_flags_on_ideas_no_longer_listed_do_not_pause(tmp_path):
+    # e.g. the owner found both clips on /creations and attached them by hand: the API stops listing them
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
+def test_a_flag_never_outlives_its_needs_attention(tmp_path):
+    # IDEA2: prompt not typed -> owner clears needsAttention -> resubmitted -> later 3 bad downloads.
+    # That is not a "systemic" flag: with one real not-found idea, the queue must not pause.
+    _flag(tmp_path, IDEA3, "not_found")
+    _flag(tmp_path, IDEA2, "prompt_not_typed")
+    led = L.Ledger(tmp_path)
+    led.jobs[IDEA2].pop("needsAttention")
+    led.save()
+    led.mark_submitted(IDEA2, "p two")
+    assert L.Ledger(tmp_path).get(IDEA2)["flag"] is None
+    led.update(IDEA2, L.RENDERED, needsAttention="download was not a valid MP4 3 times")
+    assert L.Ledger(tmp_path).get(IDEA2)["flag"] is None
+    site = FakeSite()
+    assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
+def test_dry_run_while_paused_still_checks_session_and_credits(tmp_path, caplog):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    before = (tmp_path / "ledger.json").read_bytes()
+    site = FakeSite()
+    with caplog.at_level(logging.INFO, logger="sonovid_worker"):
+        assert _worker(tmp_path, _listing(IDEA1, IDEA2, IDEA3), site).run(dry_run=True) == 0
+    assert site.names() == ["session", "credits"]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("would NOT submit" in m and "paused" in m for m in msgs)
+    assert not any("would submit" in m for m in msgs)
+    assert (tmp_path / "ledger.json").read_bytes() == before
+
+
+def test_paused_with_max_jobs_holds_only_planned_ideas(tmp_path):
+    _flag(tmp_path, IDEA2, "not_found")
+    _flag(tmp_path, IDEA3, "not_found")
+    L.Ledger(tmp_path).update(IDEA4, L.SUBMITTED, attempts=1, prompt="p four")
+    site = FakeSite()
+    # max_jobs=1: in-flight IDEA4 goes first and fills the slot; IDEA1 isn't planned, so nothing is held
+    assert _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run(max_jobs=1) == 0
+    assert _job(tmp_path, IDEA4)["status"] == L.ATTACHED and "submit" not in site.names()
+    site = FakeSite()
+    with pytest.raises(JobError, match="1 idea\\(s\\) not submitted"):  # next run: IDEA1 planned and held
+        _worker(tmp_path, _listing(IDEA1, IDEA4, IDEA2, IDEA3), site).run(max_jobs=1)
+    assert site.calls == []
+
+
+def test_unreadable_creations_page_stops_the_run_before_a_new_submission(tmp_path):
+    # browser.wait_for_render raises SelectorError when /creations shows no readable card (a selector
+    # broke): in-flight jobs go first, so no new idea is submitted (and paid for) while that lasts
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two")
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    for _ in range(3):
+        site = FakeSite(renders=[SelectorError("no card on /creations shows an ID and a prompt")])
+        with pytest.raises(SelectorError):
+            _worker(tmp_path, api, site).run()
+        assert "submit" not in site.names() and _job(tmp_path) is None
+    assert not _job(tmp_path, IDEA2).get("needsAttention")
+
+
+def test_render_not_found_at_the_cap_does_not_block_other_jobs(tmp_path):
+    # in-flight jobs go first: an unflagged miss used to stop every run before any other idea ran
+    L.Ledger(tmp_path).update(IDEA2, L.SUBMITTED, attempts=1, prompt="p two", renderMisses=2)
+    api = FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    site = FakeSite(renders=[(NOT_FOUND, None), (READY, NEW_REF)])
+    with pytest.raises(JobError) as e:
+        _worker(tmp_path, api, site).run()
+    assert e.value.exit_code == 8 and IDEA2 in str(e.value) and "1 of 2" in str(e.value)
+    assert _job(tmp_path, IDEA2)["needsAttention"] and _job(tmp_path, IDEA2)["status"] == L.SUBMITTED
+    assert _job(tmp_path)["status"] == L.ATTACHED  # the other idea was processed in the same run
+    # next run: IDEA2 is skipped, nothing waits on it
+    site = FakeSite()
+    api = FakeApi(requests=[{"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    assert _worker(tmp_path, api, site).run() == 0 and site.calls == []
 
 
 def test_still_rendering_is_exit_0_then_flags_never_resubmits(tmp_path):
@@ -548,12 +756,80 @@ def test_nothing_to_do_never_opens_browser(tmp_path):
     assert site.calls == []
 
 
+@pytest.mark.parametrize("prompt", ["   ", "\n\t ", "ab", " a \n "])
+def test_blank_or_too_short_prompt_flags_without_submit(tmp_path, prompt):
+    site = FakeSite()
+    with pytest.raises(JobError, match="blank or under 3"):
+        _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": prompt}]), site).run()
+    assert "submit" not in site.names() and "matching" not in site.names()
+    assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
+
+
+def test_prompt_box_mismatch_flags_the_idea_and_frees_the_queue(tmp_path):
+    site = FakeSite(submit_error=PromptNotTyped("the prompt box holds 50 chars; Generate not clicked"))
+    with pytest.raises(JobError) as e:
+        _worker(tmp_path, FakeApi(), site).run()
+    assert e.value.exit_code == 8
+    job = _job(tmp_path)
+    assert "Generate not clicked" in job["needsAttention"] and job["attempts"] == 0 and not job.get("status")
+    assert job["flag"] == "prompt_not_typed"
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0 and site.calls == []  # skipped, not retried every run
+    led = L.Ledger(tmp_path)  # the owner deletes needsAttention: a fresh submission, still attempt 1
+    led.jobs[IDEA1].pop("needsAttention")
+    led.save()
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(), site).run() == 0
+    assert site.names().count("submit") == 1 and _job(tmp_path)["attempts"] == 1
+
+
+def test_prompt_length_is_checked_on_what_is_typed(tmp_path):
+    # 2,050 chars raw, 1,950 once whitespace is collapsed (what submit() types): fits
+    prompt = ("x" * 38 + "\n\n\n") * 50
+    assert len(prompt) > 2000 and len(" ".join(prompt.split())) <= 2000
+    site = FakeSite()
+    assert _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": prompt}]), site).run() == 0
+    assert site.names().count("submit") == 1
+
+
 def test_prompt_too_long_flags_without_submit(tmp_path):
     site = FakeSite()
     with pytest.raises(JobError):
         _worker(tmp_path, FakeApi(requests=[{"ideaId": IDEA1, "sonovidPrompt": "x" * 2001}]), site).run()
     assert "submit" not in site.names() and "matching" not in site.names()
     assert L.Ledger(tmp_path, 2).next_action(IDEA1) == L.SKIP_ATTENTION
+
+
+@pytest.mark.parametrize("idea", ["../../etc/x", "a/b", "not-a-uuid", IDEA1 + "/..", IDEA1[:-1], IDEA1 + "\n", 12345])
+def test_non_uuid_idea_id_is_skipped_and_never_takes_a_job_slot(tmp_path, caplog, idea):
+    site = FakeSite()
+    api = FakeApi(requests=[{"ideaId": idea, "sonovidPrompt": "p one"}, {"ideaId": IDEA2, "sonovidPrompt": "p two"}])
+    with caplog.at_level(logging.WARNING, logger="sonovid_worker"):
+        assert _worker(tmp_path, api, site).run(max_jobs=1) == 0  # --once: the bad id first still lets IDEA2 run
+    assert [c[1] for c in site.calls if c[0] == "submit"] == ["p two"]
+    assert set(L.Ledger(tmp_path).jobs) == {IDEA2} and _job(tmp_path, IDEA2)["status"] == L.ATTACHED
+    warnings = [r.getMessage() for r in caplog.records if "not a UUID" in r.getMessage()]
+    assert len(warnings) == 1 and "\n" not in warnings[0]
+
+
+def test_non_uuid_idea_id_dry_run_says_nothing_about_submitting(tmp_path, caplog):
+    api = FakeApi(requests=[{"ideaId": "../x", "sonovidPrompt": "p one"}])
+    site = FakeSite()
+    with caplog.at_level(logging.INFO, logger="sonovid_worker"):
+        assert _worker(tmp_path, api, site).run(dry_run=True) == 0
+    assert site.calls == [] and not any("would submit" in r.getMessage() for r in caplog.records)
+
+
+def test_process_refuses_a_non_uuid_idea_id_even_if_called_directly(tmp_path):
+    site = FakeSite()
+    with pytest.raises(JobError, match="not a UUID"):
+        _worker(tmp_path, FakeApi(), site).process(site, {"ideaId": "../../x", "sonovidPrompt": "p"})
+    assert site.calls == [] and L.Ledger(tmp_path).jobs == {}
+
+
+def test_is_uuid():
+    assert is_uuid(IDEA1) and is_uuid(IDEA1.upper())
+    assert not any(is_uuid(v) for v in (None, 1, "", IDEA1 + "\n", " " + IDEA1, IDEA1.replace("-", ""), "../x"))
 
 
 def test_ledger_file_is_private_and_writes_leave_no_temp_files(tmp_path):
@@ -633,8 +909,6 @@ def test_parse_credits_never_reads_used_as_the_balance(text):
     ("750 / 7,500 creditsUpgrade", 750, 7500), ("1 creditTop up", 1, None),
     # lowercase glued text: only the small allowlist (left, remaining) parses
     ("750 / 7,500 creditsremaining", 750, 7500), ("1 creditleft", 1, None),
-    # "credited" is not a credit balance: the real "750 credits" after it is read, not the 500
-    ("Bonus 500 credited · 750 credits", 750, None),
 ])
 def test_parse_credits_shapes(text, balance, allowance):
     assert parse_credits(text) == balance
@@ -672,13 +946,64 @@ def test_parse_credits_usage_words_and_lowercase_glue_are_unreadable(text):
     assert parse_credit_allowance(text) is None
 
 
-@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, 0 reused", 750),
+@pytest.mark.parametrize("text,balance", [("1,250 credits unused", 1250), ("750 / 7,500 credits, reused", 750),
                                           ("1,250 credits, unspent", 1250), ("1,250 credits misusage", 1250),
                                           ("unused 1,250 credits", 1250), ("1,250 creditsTop up", 1250),
                                           ("1,250 creditsUpgrade", 1250), ("1,250 creditsSpend more", 1250),
                                           ("MISUSAGE 1,250 credits", 1250)])
 def test_parse_credits_used_must_be_a_whole_word(text, balance):
     assert parse_credits(text) == balance
+
+
+# --- plan labels, several numbers, negatives (JIN-95) -----------------------------------
+@pytest.mark.parametrize("text", [
+    # a plan allowance is not a balance: per / month / year / plan wording fails closed
+    "7,500 credits per month", "7,500 credits/month", "7,500 credits / mo", "7,500 credits/mo",
+    "7,500 credits monthly", "Monthly: 7,500 credits", "90,000 credits per year", "90,000 credits/yr",
+    "90,000 credits yearly", "Plus plan 7,500 credits", "PLUS PLAN \u00b7 7,500 CREDITS", "7,500 creditsMonthly",
+    "7,500 creditsPer month", "750 / 7,500 credits per month", "750 of 7,500 credits this month",
+    "7,500 credits annually",
+    # more than one "N credits": which one is the balance is a guess (the first one used to win)
+    "Plus 7,500 credits monthly \u00b7 300 credits", "7,500 credits \u00b7 300 credits", "300 credits\n1,250 credits",
+    "750 / 7,500 credits \u00b7 300 credits", "1 credit 2 credits",
+    # a minus sign before a number: a debt, never a balance (it used to read "-50 credits" as 50)
+    "-50 credits", "- 50 credits", "Balance: - 1,250 credits", "\u2212\u00a01,250 credits", "\u221250 credits", "Balance: -1,250 credits", "-750 / 7,500 credits",
+    "750 / -7,500 credits", "\u201350 credits", "\u201150 credits", "\uff0d50 credits", "\u201450 credits",
+    # any number besides the balance (and the total in "N / M credits"): which one is the balance is a guess
+    "1,250 left of 7,500 credits", "1,250 out of 7,500 credits", "1,250 remaining / 7,500 credits",
+    "Balance 1,250 \u00b7 Allowance 7,500 credits", "Balance 1,250 \u00b7 7,500 credits", "Renews 2026-12-10 \u00b7 1,250 credits",
+    "Bonus 500 credited \u00b7 750 credits", "750 / 7,500 credits, 0 reused", "1,250.5 credits",
+    # more plan / period / quota wording, and rates written with a slash
+    "7,500 credits / week", "7,500 credits weekly", "7,500 credits daily", "7,500 credits/wk", "7,500 credits/day",
+    "7,500 credits/m", "7,500 credits p/m", "7,500 credits pm", "7,500 credits total", "7,500 credits included",
+    "Max 7,500 credits", "Up to 7,500 credits", "Allowance: 7,500 credits", "Quota 7,500 credits",
+    "Pro 7,500 credits", "Plus \u00b7 7,500 credits", "7,500 credits every 30 days", "7,500 creditsPERMONTH",
+    "7,500 creditspermonth", "7,500 CREDITSWEEKLY", "Starter tier: 7,500 credits", "7,500 creditsPerMonth",
+    "7,500 creditsPro", "1,250 creditsPermonth",
+    # a total smaller than the balance: the numbers are the other way round, or not what they seem
+    "7,500 / 750 credits", "751 of 750 credits",
+])
+def test_parse_credits_plan_wording_several_numbers_and_negatives_are_unreadable(text):
+    assert parse_credits(text) is None
+    assert parse_credit_allowance(text) is None
+
+
+@pytest.mark.parametrize("text,balance,allowance", [
+    # still read: no plan word, one "N credits", no minus (words that merely contain a plan word)
+    ("1,250 credits", 1250, None), ("750 / 7,500 credits", 750, 7500), ("1,250 credits remaining", 1250, None),
+    ("1,250 credits \u00b7 Top up", 1250, None), ("1,250 credits, more soon", 1250, None),
+    ("1,250 credits \u00b7 Promo", 1250, None), ("1,250 credits \u00b7 Explanation", 1250, None),
+    ("1,250 credits \u00b7 Super", 1250, None), ("1,250 credits \u2014 Upgrade", 1250, None),
+    ("1,250 creditsTop up", 1250, None), ("750 of 7,500 credits", 750, 7500), ("7,500 / 7,500 credits", 7500, 7500),
+    # a dash with a space before the number is a separator, not a minus sign
+    ("Balance \u2014 1,250 credits", 1250, None), ("Balance - 1,250 credits", 1250, None),
+    ("Balance \u2013 750 / 7,500 credits", 750, 7500),
+    # a glued UI label that merely starts like a plan word ("Mo-re", "Pro-file") is still a label
+    ("1,250 creditsMore", 1250, None), ("1,250 creditsProfile", 1250, None), ("1,250 creditsPersonal", 1250, None),
+])
+def test_parse_credits_plain_balances_still_read(text, balance, allowance):
+    assert parse_credits(text) == balance
+    assert parse_credit_allowance(text) == allowance
 
 
 # --- 20% credit reserve (owner decision 2026-12-07) -----------------------------------
@@ -1052,7 +1377,7 @@ def test_cli_login_without_credentials_exit_2(env):
     (None, FakeApi(list_error=ApiError("HTTP 401: revoked " + TOKEN, status=401)), {}, 7),
     (FakeSite(renders=[RenderFailed("render failed")]), None, {}, 8),
     (FakeSite(renders=[(RENDERING, NEW_REF)]), None, {}, 0),
-    (FakeSite(renders=[(NOT_FOUND, None)]), None, {"SONOVID_MAX_RENDER_WAITS": "1"}, 6),
+    (FakeSite(renders=[(NOT_FOUND, None)]), None, {"SONOVID_MAX_RENDER_WAITS": "1"}, 8),
     (FakeSite(crash_after_click=True), None, {}, 1),
 ])
 def test_cli_exit_codes_and_one_error_line(env, fast, site, api, extra_env, code):
