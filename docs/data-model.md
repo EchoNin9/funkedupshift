@@ -40,7 +40,7 @@ One item per site. Only admins create/update; everyone can read.
 | PK          | SK      | Attributes |
 |-------------|---------|------------|
 | SITE#\<id\> | HEALTH  | status (ok\|warn\|offline), reason, httpStatus (N, optional), finalUrl, latencyMs (N), checkedAt, checkedUrl, failCount (N), changedAt, nextDue (optional), suspectRun (BOOL), **entityType**=SITEHEALTH, **entitySk**=SITE#\<id\> |
-| SITEHEALTH  | LASTRUN | startedAt, finishedAt, checked, ok, warn, offline, errors, batchSize, totalSites (N), suspect, stoppedEarly (BOOL) |
+| SITEHEALTH  | LASTRUN | startedAt, finishedAt, checked, ok, warn, offline, abandoned, errors, batchSize, totalSites (N), suspect, stoppedEarly (BOOL) |
 
 - **All health records:** Query GSI **byEntity** with `entityType=SITEHEALTH` (join to sites by PK).
 - Written only by the `fus-site-health` cron and the superadmin recheck route; superadmin-only to read.

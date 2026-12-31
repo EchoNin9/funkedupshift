@@ -46,27 +46,32 @@ Lambda, indefinitely. Three layers prevent that:
    when the request finishes). Only a deadline hit **before the response headers are complete** is
    a failure: network-level `fail`, "timed out (check deadline)". After the headers, the body is
    only read for a 503 (bot-wall markers), best effort in 4 KB `read1()` chunks, stopping at the
-   deadline with whatever arrived; for every other status the connection is closed right after
+   deadline or after 3 s (whichever is first) with whatever arrived; for every other status the connection is closed right after
    the headers. A slow body therefore never turns a working site into a failure.
    **DNS is not hard-bounded:** no lookup (the checker's own A lookup, the AAAA and
    NXDOMAIN-confirmation lookups, or the pinned connection's repeat lookup at connect time) can be
    interrupted once started, so every deadline is approximate by up to one resolver timeout. The
    extra AAAA and confirmation lookups only start with at least 1 s of budget left; an NXDOMAIN
-   that could not be confirmed is a *transient* fail, "DNS: host not found (unconfirmed)".
+   that could not be confirmed is retried like a transient failure, and if it is still
+   unconfirmed after that it is a `warn`, "DNS: host not found (unconfirmed)", never a `fail`.
 2. **Per run** (`sitehealth/handler.py`): `run_checks` waits on futures with a timeout derived from
    the Lambda's remaining time minus the 90 s margin, never with a blocking `with ThreadPoolExecutor`.
    A check is only started if its whole deadline + 5 s still fits in that budget. If the budget
    runs out anyway, still-running checks are abandoned (`shutdown(wait=False, cancel_futures=True)`)
    and recorded as "check did not finish within the run's time budget". An abandoned check never
    counts against the site: `failCount` is unchanged and the status is kept (or `warn` if new),
-   whatever the run's suspect flag. It does get a fresh `checkedAt`, so it moves off the front of
-   the queue, and the summary is always written.
+   whatever the run's suspect flag, and the previous `httpStatus` / `latencyMs` / `finalUrl` are
+   kept (it measured nothing). It does get a fresh `checkedAt`, so it moves off the front of
+   the queue. Abandoned checks are counted in the summary's `abandoned`, not in `checked` or the
+   status counts.
 3. **Durability:** ok/warn results are written as soon as each check completes; a suspect run
    cannot change their outcome. **Failures are buffered and written after all checks**, once the
    run's suspect flag is known, so a broken checker never escalates a site. Because layer 2 always
-   leaves the run 90 s, the buffered writes and the summary get done. If the Lambda dies anyway,
-   only the buffered failures are lost; those sites keep their old `checkedAt` and come up again
-   in the next run.
+   leaves the run 90 s, the buffered writes and the summary get done. DynamoDB calls are bounded
+   too (botocore `connect_timeout=3`, `read_timeout=5`, `max_attempts=3`), and the buffered-write
+   loop stops once less than 15 s remain (the skipped writes are counted in `errors`), so
+   `write_summary` always runs. Sites whose failure was not written, or whose run died, keep
+   their old `checkedAt` and come up again in the next run.
 
 ## Classification
 
@@ -77,8 +82,8 @@ real hostname. Redirects are followed by hand, at most 5 hops, http/https only, 
 
 | Result | Signal |
 |--------|--------|
-| **fail** (strong signals only) | DNS host not found (re-resolved once to confirm; unconfirmed counts as transient); TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted before a response's headers arrived |
-| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`cf-mitigated` header, or the body contains a specific marker: `captcha`, `cf-challenge`, `challenge-platform`, `cf_chl_`, `/cdn-cgi/challenge`; not `server: cloudflare` / `cf-ray`, which Cloudflare adds to every proxied response, and not the bare word "challenge"); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
+| **fail** (strong signals only) | DNS host not found, confirmed by a second lookup; TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted before a response's headers arrived |
+| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`cf-mitigated` header, or the body contains a specific marker: `captcha`, `cf-challenge`, `challenge-platform`, `cf_chl_`, `/cdn-cgi/challenge`; not `server: cloudflare` / `cf-ray`, which Cloudflare adds to every proxied response, and not the bare word "challenge"); IPv6-only host (Lambda has no IPv6 egress); DNS host not found but unconfirmed (no budget left for the confirming lookup, even after the retry); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
 | **ok** | final response 2xx (directly or via redirects) and no warn condition |
 
 Transient failures (timeouts, connection errors, temporary or unconfirmed DNS errors, 5xx) get **one** retry after
@@ -97,6 +102,10 @@ Transient failures (timeouts, connection errors, temporary or unconfirmed DNS er
 - `changedAt` moves only when the status changes. `checkedUrl` records the URL that was checked;
   if the site's URL is edited later, the admin view flags `urlChanged` and counts it as unchecked
   until the next check.
+- **URL changed:** the old record's history belongs to the old URL, so the first check of the new
+  URL starts fresh (`failCount` 0, no previous status; an old `offline` does not carry over). If
+  that check is itself in doubt (abandoned, or a failure in a suspect run) the record keeps the
+  OLD `checkedUrl`, so the site stays "URL changed" in the panel and first in line in the batch.
 - **Suspect runs:** if a run has at least 8 network-level failures (DNS/TCP) and they are at least
   40% of the checks, the checker itself is assumed to be broken. Failures in that run do not
   increment `failCount`; the site keeps its previous status (or `warn` if new) with the reason
@@ -113,8 +122,8 @@ See `docs/data-model.md` §2b.
   condition fails and the just-written HEALTH item is deleted again.
 - In a cron run, ok/warn HEALTH items are written as each check completes and failures at the end
   of the run (see "Time bounds").
-- `SITEHEALTH / LASTRUN`: startedAt, finishedAt, checked, ok, warn, offline, errors, batchSize,
-  totalSites, suspect, stoppedEarly. Written in a `finally`, so a crashed run still leaves a summary.
+- `SITEHEALTH / LASTRUN`: startedAt, finishedAt, checked, ok, warn, offline, abandoned, errors,
+  batchSize, totalSites, suspect, stoppedEarly (`abandoned` is not included in `checked`). Written in a `finally`, so a crashed run still leaves a summary.
 - All numbers are written as ints (the store refuses floats).
 
 ## API
@@ -126,7 +135,7 @@ Both routes require the SuperAdmin (`admin` Cognito group) and use the JWT autho
 ```json
 {"summary": {"ok": 0, "warn": 0, "offline": 0, "unchecked": 0, "total": 0},
  "lastRun": {"startedAt": "...", "finishedAt": "...", "checked": 0, "ok": 0, "warn": 0, "offline": 0,
-             "errors": 0, "batchSize": 0, "totalSites": 0, "suspect": false, "stoppedEarly": false} ,
+             "errors": 0, "abandoned": 0, "batchSize": 0, "totalSites": 0, "suspect": false, "stoppedEarly": false} ,
  "sites": [{"id": "SITE#<uuid>", "title": "", "url": "", "status": "ok|warn|offline|null",
             "reason": "", "httpStatus": 200, "finalUrl": "", "latencyMs": 0, "checkedAt": "",
             "changedAt": "", "failCount": 0, "urlChanged": false}]}

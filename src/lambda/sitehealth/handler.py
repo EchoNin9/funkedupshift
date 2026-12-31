@@ -21,6 +21,8 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 CHECK_DEADLINE_S = 25
+WRITE_STOP_MS = 15_000  # deferred failure writes stop here so write_summary always runs
+DDB_CONFIG = dict(connect_timeout=3, read_timeout=5, retries={"max_attempts": 3})
 SUBMIT_HEADROOM_S = 5  # a check starts only if a full deadline + this fits in the run's budget
 STOP_MARGIN_MS = 90_000
 DUE_SHARE = 0.2
@@ -162,8 +164,11 @@ def handler(event, context):
 
     now = datetime.datetime.now(datetime.timezone.utc)
     summary = {"startedAt": sitehealth.iso_z(now), "checked": 0, "ok": 0, "warn": 0, "offline": 0,
-               "batchSize": 0, "totalSites": 0, "suspect": False, "stoppedEarly": False, "errors": 0}
-    ddb = boto3.client("dynamodb")
+               "batchSize": 0, "totalSites": 0, "suspect": False, "stoppedEarly": False, "errors": 0, "abandoned": 0}
+    from botocore.config import Config
+
+    # Bounded DynamoDB calls: a stalled request must not eat the time reserved for the summary.
+    ddb = boto3.client("dynamodb", config=Config(**DDB_CONFIG))
     health = {}
 
     def record(site, result, suspect):
@@ -179,6 +184,9 @@ def handler(event, context):
                 summary["errors"] += 1
                 logger.exception("site health write failed for %s", site["pk"])
                 return
+        if result.get("abandoned"):
+            summary["abandoned"] += 1  # recorded (fresh checkedAt) but not a real check
+            return
         summary["checked"] += 1
         summary[new["status"]] = summary.get(new["status"], 0) + 1
 
@@ -211,7 +219,12 @@ def handler(event, context):
         if suspect:
             logger.warning("site health run suspect: %d network failures of %d checks",
                            sum(1 for _, r in results if r.get("networkFailure")), len(results))
-        for site, result in deferred:
+        for i, (site, result) in enumerate(deferred):
+            if _remaining_ms(context) < WRITE_STOP_MS:
+                left = len(deferred) - i
+                summary["errors"] += left
+                logger.error("site health: out of time, %d deferred failure writes skipped", left)
+                break
             safe_record(site, result, suspect)
     finally:
         summary["finishedAt"] = sitehealth.iso_z(datetime.datetime.now(datetime.timezone.utc))

@@ -37,6 +37,8 @@ RETRY_DELAY_S = 2.0
 RETRY_MIN_REMAINING_S = 1.0  # need this much left AFTER the retry delay to bother retrying
 DNS_EXTRA_MIN_S = 1.0  # extra lookups (AAAA, NXDOMAIN confirmation) only with at least this much budget left
 READ_CHUNK = 4096
+BODY_READ_MAX_S = 3.0  # the best-effort 503 body read never takes longer than this
+UNCONFIRMED_NXDOMAIN = "DNS: host not found (unconfirmed)"
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -150,8 +152,13 @@ class _WatchedHTTPConnection(PinnedHTTPConnection):
     watchdog = None
 
     def connect(self):
-        self.sock = pinned_socket(self)
-        self.watchdog.set_socket(self.sock)
+        raw = pinned_socket(self)
+        try:
+            self.watchdog.set_socket(raw)
+        except Exception:
+            raw.close()
+            raise
+        self.sock = raw
 
 
 class _WatchedHTTPSConnection(PinnedHTTPSConnection):
@@ -159,7 +166,11 @@ class _WatchedHTTPSConnection(PinnedHTTPSConnection):
 
     def connect(self):
         raw = pinned_socket(self)
-        self.watchdog.set_socket(raw)  # before the handshake, which can trickle too
+        try:
+            self.watchdog.set_socket(raw)  # before the handshake, which can trickle too
+        except Exception:
+            raw.close()
+            raise
         # Same as netguard.PinnedHTTPSConnection: verify against the real hostname, pinned IP.
         self.sock = netguard._TLS.wrap_socket(raw, server_hostname=self.host)
 
@@ -174,7 +185,9 @@ def _open_connection(scheme, host, port, timeout, watchdog):
 
 def _read_partial_body(resp, sock, hop_timeout, deadline):
     """Up to BODY_LIMIT bytes in small read1() chunks; stops (never raises) at the deadline, EOF or
-    any read error and returns what it has. Only used for 503s (bot-wall markers)."""
+    any read error and returns what it has, and never spends more than BODY_READ_MAX_S on it.
+    Only used for 503s (bot-wall markers)."""
+    deadline = min(deadline, time.monotonic() + BODY_READ_MAX_S)
     body = bytearray()
     while len(body) < BODY_LIMIT and not resp.isclosed():
         if time.monotonic() >= deadline:
@@ -202,10 +215,11 @@ def _http_get(scheme, host, port, target, hop_timeout, deadline):
     The body is only read for a 503 (its one use is bot-wall detection), best effort: a slow body
     after the headers never turns a working site into a failure. Every other status returns right
     after the headers with an empty body. Not bounded: the pinned connect's own DNS lookup."""
-    watchdog = _Watchdog(_left(deadline))
-    conn = _open_connection(scheme, host, port, max(0.1, min(hop_timeout, _left(deadline))), watchdog)
+    watchdog = conn = resp = None
     try:
         try:
+            watchdog = _Watchdog(_left(deadline))
+            conn = _open_connection(scheme, host, port, max(0.1, min(hop_timeout, _left(deadline))), watchdog)
             conn.connect()
             sock = conn.sock
             headers = dict(_REQUEST_HEADERS)
@@ -231,8 +245,12 @@ def _http_get(scheme, host, port, target, hop_timeout, deadline):
         body = _read_partial_body(resp, sock, hop_timeout, deadline) if resp.status == 503 else b""
         return resp.status, hdrs, body
     finally:
-        watchdog.finish()
-        conn.close()
+        if resp is not None:
+            resp.close()
+        if watchdog is not None:
+            watchdog.finish()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -306,7 +324,7 @@ def _attempt(url, deadline, hop_timeout_s):
             ips = _resolve_a(host)
             if not ips:
                 # Extra lookups only with budget left; an unconfirmed NXDOMAIN is transient.
-                unconfirmed = _res(FAIL, "DNS: host not found (unconfirmed)", final_url=cur_url,
+                unconfirmed = _res(FAIL, UNCONFIRMED_NXDOMAIN, final_url=cur_url,
                                    transient=True, network=True)
                 if deadline - time.monotonic() < DNS_EXTRA_MIN_S:
                     return unconfirmed
@@ -377,6 +395,9 @@ def check_url(url, deadline_s, hop_timeout_s=5, allow_retry=True):
         t0 = time.monotonic()
         r = _attempt(url, deadline, hop_timeout_s)
     latency = int((time.monotonic() - t0) * 1000)
+    if r["status"] == FAIL and r["reason"] == UNCONFIRMED_NXDOMAIN:
+        # Still unconfirmed after any retry: not a strong enough signal to count as a failure.
+        r["status"], r["networkFailure"] = WARN, False
     if r["status"] == OK and latency > SLOW_MS:
         r["status"], r["reason"] = WARN, f"slow ({latency / 1000:.1f}s)"
     elif r["status"] == WARN and r["httpStatus"] is not None and 200 <= r["httpStatus"] < 300 and latency > SLOW_MS:
@@ -418,18 +439,28 @@ def apply_result(prev, result, site_url, now, suspect):
       Offline has no nextDue (back to the normal cadence).
     - ok / warn: failCount 0, nextDue removed.
     changedAt moves only when status changes. Every number is an int.
+
+    URL changed since the last check (prev.checkedUrl != site_url): the history belongs to the old
+    URL, so prev is ignored (failCount 0, no previous status). If this result is itself in doubt
+    (abandoned, or a failure in a suspect run) the record keeps the OLD checkedUrl, so the site
+    stays "URL changed" / first in line for a real check. An abandoned check also keeps the
+    previous finalUrl / latencyMs / httpStatus (it measured nothing).
     """
-    prev = prev or {}
+    orig = prev or {}
+    url_changed = bool(prev) and (orig.get("checkedUrl") or "") != (site_url or "")
+    prev = {} if url_changed else orig
+    abandoned = bool(result.get("abandoned"))
+    in_doubt = bool(result.get("failure")) and (suspect or abandoned)
     prev_status = prev.get("status")
     fail_count = int(prev.get("failCount") or 0)
     now_s = iso_z(now)
     next_due = None
     reason = result.get("reason") or ""
     if result.get("failure"):
-        if suspect or result.get("abandoned"):
+        if in_doubt:
             # The checker, not the site, is in doubt: never count it against the site.
             status = prev_status or WARN
-            if not result.get("abandoned"):
+            if not abandoned:
                 reason = "(checker run suspect) " + reason
             next_due = prev.get("nextDue")
         else:
@@ -449,19 +480,20 @@ def apply_result(prev, result, site_url, now, suspect):
         status = result.get("status") if result.get("status") in (OK, WARN) else WARN
         fail_count = 0
 
+    measured = orig if abandoned else result
     out = {
         "status": status,
         "reason": reason,
-        "finalUrl": result.get("finalUrl") or "",
-        "latencyMs": int(result.get("latencyMs") or 0),
+        "finalUrl": measured.get("finalUrl") or "",
+        "latencyMs": int(measured.get("latencyMs") or 0),
         "checkedAt": now_s,
-        "checkedUrl": site_url or "",
+        "checkedUrl": (orig.get("checkedUrl") or "") if (url_changed and in_doubt) else (site_url or ""),
         "failCount": int(fail_count),
         "changedAt": now_s if status != prev_status else (prev.get("changedAt") or now_s),
         "suspectRun": bool(suspect),
     }
-    if result.get("httpStatus") is not None:
-        out["httpStatus"] = int(result["httpStatus"])
+    if measured.get("httpStatus") is not None:
+        out["httpStatus"] = int(measured["httpStatus"])
     if next_due:
         out["nextDue"] = next_due
     return out
