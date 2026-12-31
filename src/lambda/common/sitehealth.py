@@ -103,14 +103,15 @@ def _arm(sock, hop_timeout, deadline):
 
 
 class _Watchdog:
-    """Shuts the connection's socket down at the deadline, unblocking a recv stuck on a trickling
-    peer in any phase (TLS handshake, headers, body). Works on the fd number captured right after
-    the TCP connect (the TLS socket reuses it), through a dup, under a lock so it can never touch
-    a descriptor that was closed and reused after the request finished."""
+    """Shuts the connection down at the deadline, unblocking a recv stuck on a trickling peer
+    during the TLS handshake or the response headers. set_socket() takes a private dup() of the
+    socket right after the TCP connect (it survives the TLS wrap, which detaches the original);
+    _fire() calls shutdown() on that dup, which shuts down the shared connection; finish() closes
+    the dup. All under one lock, so the watchdog only ever touches its own descriptor."""
 
     def __init__(self, seconds):
         self._lock = threading.Lock()
-        self._fd = None
+        self._dup = None
         self._fired = self._finished = False
         self._timer = threading.Timer(max(0.0, seconds), self._fire)
         self._timer.daemon = True
@@ -118,30 +119,31 @@ class _Watchdog:
 
     def _shutdown(self):
         try:
-            s = socket.fromfd(self._fd, socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.shutdown(socket.SHUT_RDWR)  # affects the connection, not just this dup
-            finally:
-                s.close()
+            self._dup.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
 
-    def set_fd(self, fd):
+    def set_socket(self, sock):
         with self._lock:
-            self._fd = fd
-            if self._fired and not self._finished:
+            if self._finished:
+                return
+            self._dup = sock.dup()
+            if self._fired:
                 self._shutdown()
 
     def _fire(self):
         with self._lock:
             self._fired = True
-            if self._fd is not None and not self._finished:
+            if self._dup is not None and not self._finished:
                 self._shutdown()
 
     def finish(self):
         self._timer.cancel()
         with self._lock:
             self._finished = True
+            if self._dup is not None:
+                self._dup.close()
+                self._dup = None
 
 
 class _WatchedHTTPConnection(PinnedHTTPConnection):
@@ -149,7 +151,7 @@ class _WatchedHTTPConnection(PinnedHTTPConnection):
 
     def connect(self):
         self.sock = pinned_socket(self)
-        self.watchdog.set_fd(self.sock.fileno())
+        self.watchdog.set_socket(self.sock)
 
 
 class _WatchedHTTPSConnection(PinnedHTTPSConnection):
@@ -157,7 +159,7 @@ class _WatchedHTTPSConnection(PinnedHTTPSConnection):
 
     def connect(self):
         raw = pinned_socket(self)
-        self.watchdog.set_fd(raw.fileno())  # before the handshake, which can trickle too
+        self.watchdog.set_socket(raw)  # before the handshake, which can trickle too
         # Same as netguard.PinnedHTTPSConnection: verify against the real hostname, pinned IP.
         self.sock = netguard._TLS.wrap_socket(raw, server_hostname=self.host)
 
@@ -170,52 +172,64 @@ def _open_connection(scheme, host, port, timeout, watchdog):
     return conn
 
 
-def _http_get(scheme, host, port, target, hop_timeout, deadline):
-    """One GET on a fresh netguard-pinned connection. Returns (status, {lower-name: value}, body<=64KB).
+def _read_partial_body(resp, sock, hop_timeout, deadline):
+    """Up to BODY_LIMIT bytes in small read1() chunks; stops (never raises) at the deadline, EOF or
+    any read error and returns what it has. Only used for 503s (bot-wall markers)."""
+    body = bytearray()
+    while len(body) < BODY_LIMIT and not resp.isclosed():
+        if time.monotonic() >= deadline:
+            break
+        try:
+            _arm(sock, hop_timeout, deadline)
+            chunk = resp.read1(min(READ_CHUNK, BODY_LIMIT - len(body)))
+        except (_DeadlineExceeded, OSError, http.client.HTTPException):
+            break
+        if not chunk:
+            break
+        body += chunk
+    return bytes(body)
 
-    Hard wall-clock deadline: socket timeouts are per operation and reset on every received byte,
-    so a trickling server could otherwise hold us forever. We (1) re-arm the timeout to
-    min(hop_timeout, remaining) before connect, before getresponse() and before every body read,
-    (2) read the body in small read1() chunks checking the deadline in between, and (3) run a
-    watchdog that shuts the socket down at the deadline (bounds handshake/header trickles).
-    Raises _DeadlineExceeded when the deadline is what stopped us. Not bounded: the pinned
-    connect's own DNS lookup (a repeat of the lookup _attempt just did)."""
+
+def _http_get(scheme, host, port, target, hop_timeout, deadline):
+    """One GET on a fresh netguard-pinned connection. Returns (status, {lower-name: value}, body).
+
+    Hard wall-clock deadline up to and including the response headers: socket timeouts are per
+    operation and reset on every received byte, so a trickling server could otherwise hold us
+    forever. We re-arm the timeout to min(hop_timeout, remaining) before connect, request and
+    getresponse(), and a watchdog shuts the socket down at the deadline (bounds handshake/header
+    trickles). A deadline hit before getresponse() returns raises _DeadlineExceeded.
+
+    The body is only read for a 503 (its one use is bot-wall detection), best effort: a slow body
+    after the headers never turns a working site into a failure. Every other status returns right
+    after the headers with an empty body. Not bounded: the pinned connect's own DNS lookup."""
     watchdog = _Watchdog(_left(deadline))
     conn = _open_connection(scheme, host, port, max(0.1, min(hop_timeout, _left(deadline))), watchdog)
     try:
-        conn.connect()
-        sock = conn.sock
-        headers = dict(_REQUEST_HEADERS)
-        headers["Host"] = host if port == DEFAULT_PORTS[scheme] else f"{host}:{port}"
-        _arm(sock, hop_timeout, deadline)
-        conn.request("GET", target, headers=headers)
-        _arm(sock, hop_timeout, deadline)
-        resp = conn.getresponse()
+        try:
+            conn.connect()
+            sock = conn.sock
+            headers = dict(_REQUEST_HEADERS)
+            headers["Host"] = host if port == DEFAULT_PORTS[scheme] else f"{host}:{port}"
+            _arm(sock, hop_timeout, deadline)
+            conn.request("GET", target, headers=headers)
+            _arm(sock, hop_timeout, deadline)
+            resp = conn.getresponse()
+            if time.monotonic() >= deadline:
+                # The watchdog's shutdown can look like a clean end of headers to http.client
+                # (EOF mid-header), so a response completed only at the deadline is not trusted.
+                raise _DeadlineExceeded()
+        except _DeadlineExceeded:
+            raise
+        except Exception:
+            if time.monotonic() >= deadline:  # the watchdog (or a re-armed timeout) fired at the deadline
+                raise _DeadlineExceeded() from None
+            raise
         hdrs = {}
         for k, v in resp.getheaders():
             k = k.lower()
             hdrs[k] = (hdrs[k] + ", " + v) if k in hdrs else v
-        body = bytearray()
-        while len(body) < BODY_LIMIT and not resp.isclosed():
-            _arm(sock, hop_timeout, deadline)
-            try:
-                chunk = resp.read1(min(READ_CHUNK, BODY_LIMIT - len(body)))
-            except (OSError, http.client.HTTPException):
-                if time.monotonic() >= deadline:
-                    raise _DeadlineExceeded() from None
-                break  # status and headers are what matter; a broken body is not a failure
-            if not chunk:
-                if time.monotonic() >= deadline:  # EOF caused by the watchdog's shutdown
-                    raise _DeadlineExceeded()
-                break
-            body += chunk
-        return resp.status, hdrs, bytes(body)
-    except _DeadlineExceeded:
-        raise
-    except Exception:
-        if time.monotonic() >= deadline:  # the watchdog (or a re-armed timeout) fired at the deadline
-            raise _DeadlineExceeded() from None
-        raise
+        body = _read_partial_body(resp, sock, hop_timeout, deadline) if resp.status == 503 else b""
+        return resp.status, hdrs, body
     finally:
         watchdog.finish()
         conn.close()
@@ -242,9 +256,9 @@ _BOT_WALL_MARKERS = ("captcha", "cf-challenge", "challenge-platform", "cf_chl_",
 
 
 def _is_bot_wall(headers, body):
-    """Header signals or specific challenge-page markers; not the bare word "challenge"."""
-    server = (headers.get("server") or "").lower()
-    if "cf-mitigated" in headers or ("cloudflare" in server and "cf-ray" in headers):
+    """cf-mitigated or specific challenge-page markers. Not server: cloudflare / cf-ray (Cloudflare adds
+    those to every proxied response, real origin 503s included) and not the bare word "challenge"."""
+    if "cf-mitigated" in headers:
         return True
     text = body[:BODY_LIMIT].decode("utf-8", "replace").lower()
     return any(m in text for m in _BOT_WALL_MARKERS)
@@ -291,12 +305,16 @@ def _attempt(url, deadline, hop_timeout_s):
         try:
             ips = _resolve_a(host)
             if not ips:
-                if deadline - time.monotonic() < DNS_EXTRA_MIN_S:  # no budget to classify further
-                    return _res(FAIL, "DNS: host not found (unconfirmed)", final_url=cur_url, network=True)
+                # Extra lookups only with budget left; an unconfirmed NXDOMAIN is transient.
+                unconfirmed = _res(FAIL, "DNS: host not found (unconfirmed)", final_url=cur_url,
+                                   transient=True, network=True)
+                if deadline - time.monotonic() < DNS_EXTRA_MIN_S:
+                    return unconfirmed
                 if _has_aaaa(host):
                     return _res(WARN, "IPv6-only, not checkable", final_url=cur_url)
-                if deadline - time.monotonic() >= DNS_EXTRA_MIN_S:
-                    ips = _resolve_a(host)  # confirm NXDOMAIN once before calling it a failure
+                if deadline - time.monotonic() < DNS_EXTRA_MIN_S:
+                    return unconfirmed
+                ips = _resolve_a(host)  # confirm NXDOMAIN once before calling it a failure
                 if not ips:
                     return _res(FAIL, "DNS: host not found", final_url=cur_url, network=True)
         except _DnsTempError:
@@ -392,8 +410,8 @@ def _ordinal(n):
 def apply_result(prev, result, site_url, now, suspect):
     """New HEALTH record (no keys) from the previous one (or None) and a check_url result.
 
-    - fail, suspect run: failCount unchanged, status = previous status (or "warn"),
-      reason prefixed "(checker run suspect)".
+    - fail in a suspect run, or an abandoned check (result["abandoned"]): failCount unchanged,
+      status = previous status (or "warn"); a suspect-run reason is prefixed "(checker run suspect)".
     - fail: failCount += 1. "offline" once failCount >= 2 AND the previous check was on a different
       UTC day (or the site was already offline); otherwise "warn" "failing (Nth time): ...",
       with nextDue = now + 20 h set on the FIRST failure (kept as-is on later same-day failures).
@@ -408,9 +426,11 @@ def apply_result(prev, result, site_url, now, suspect):
     next_due = None
     reason = result.get("reason") or ""
     if result.get("failure"):
-        if suspect:
+        if suspect or result.get("abandoned"):
+            # The checker, not the site, is in doubt: never count it against the site.
             status = prev_status or WARN
-            reason = "(checker run suspect) " + reason
+            if not result.get("abandoned"):
+                reason = "(checker run suspect) " + reason
             next_due = prev.get("nextDue")
         else:
             fail_count += 1

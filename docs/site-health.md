@@ -40,18 +40,27 @@ that trickles a byte every few seconds could otherwise hold a check, and through
 Lambda, indefinitely. Three layers prevent that:
 
 1. **Per check** (`common/sitehealth.py`): the socket timeout is re-armed to
-   `min(hop timeout 5 s, time left)` before connect, before `getresponse()` and before every body
-   read; the body is read in 4 KB `read1()` chunks with the deadline checked in between; and a
-   watchdog timer shuts the socket down at the deadline (this is what stops a trickle during the
-   TLS handshake or the headers). The extra DNS lookups (AAAA, NXDOMAIN confirmation) only run with
-   at least 1 s of budget left. A deadline hit is a network-level `fail`
-   ("timed out (check deadline)"). Not bounded: the pinned connection's own repeat DNS lookup.
+   `min(hop timeout 5 s, time left)` before connect, request and `getresponse()`, and a watchdog
+   shuts the connection down at the deadline (this is what stops a trickle during the TLS
+   handshake or the headers; it works on a private `dup()` of the socket that it closes itself
+   when the request finishes). Only a deadline hit **before the response headers are complete** is
+   a failure: network-level `fail`, "timed out (check deadline)". After the headers, the body is
+   only read for a 503 (bot-wall markers), best effort in 4 KB `read1()` chunks, stopping at the
+   deadline with whatever arrived; for every other status the connection is closed right after
+   the headers. A slow body therefore never turns a working site into a failure.
+   **DNS is not hard-bounded:** no lookup (the checker's own A lookup, the AAAA and
+   NXDOMAIN-confirmation lookups, or the pinned connection's repeat lookup at connect time) can be
+   interrupted once started, so every deadline is approximate by up to one resolver timeout. The
+   extra AAAA and confirmation lookups only start with at least 1 s of budget left; an NXDOMAIN
+   that could not be confirmed is a *transient* fail, "DNS: host not found (unconfirmed)".
 2. **Per run** (`sitehealth/handler.py`): `run_checks` waits on futures with a timeout derived from
    the Lambda's remaining time minus the 90 s margin, never with a blocking `with ThreadPoolExecutor`.
-   When the budget runs out, still-running checks are abandoned
-   (`shutdown(wait=False, cancel_futures=True)`) and recorded as a network-level failure
-   ("check did not finish within the run's time budget"), so the site moves off the front of the
-   queue and the summary is always written.
+   A check is only started if its whole deadline + 5 s still fits in that budget. If the budget
+   runs out anyway, still-running checks are abandoned (`shutdown(wait=False, cancel_futures=True)`)
+   and recorded as "check did not finish within the run's time budget". An abandoned check never
+   counts against the site: `failCount` is unchanged and the status is kept (or `warn` if new),
+   whatever the run's suspect flag. It does get a fresh `checkedAt`, so it moves off the front of
+   the queue, and the summary is always written.
 3. **Durability:** ok/warn results are written as soon as each check completes; a suspect run
    cannot change their outcome. **Failures are buffered and written after all checks**, once the
    run's suspect flag is known, so a broken checker never escalates a site. Because layer 2 always
@@ -61,18 +70,18 @@ Lambda, indefinitely. Three layers prevent that:
 
 ## Classification
 
-Each check is a GET (browser-like User-Agent, body read capped at 64 KB) through
+Each check is a GET (browser-like User-Agent; body read only for a 503, capped at 64 KB) through
 `common.netguard`'s pinned connections: IPv4 only, public addresses only, TLS verified against the
 real hostname. Redirects are followed by hand, at most 5 hops, http/https only, ports
 80/443/8080/8443 only.
 
 | Result | Signal |
 |--------|--------|
-| **fail** (strong signals only) | DNS host not found (re-resolved once to confirm); TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted mid-chain |
-| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`cf-mitigated` header, or `server: cloudflare` together with `cf-ray`, or the body contains a specific marker: `captcha`, `cf-challenge`, `challenge-platform`, `cf_chl_`, `/cdn-cgi/challenge`; the bare word "challenge" is not enough); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
+| **fail** (strong signals only) | DNS host not found (re-resolved once to confirm; unconfirmed counts as transient); TCP connection refused / reset / timeout; HTTP 404 or 410; HTTP 5xx except a bot-wall 503; check deadline exhausted before a response's headers arrived |
+| **warn** | HTTP 401 / 403 / 429 / other 4xx (bot wall or auth); 503 with a Cloudflare/captcha signature (`cf-mitigated` header, or the body contains a specific marker: `captcha`, `cf-challenge`, `challenge-platform`, `cf_chl_`, `/cdn-cgi/challenge`; not `server: cloudflare` / `cf-ray`, which Cloudflare adds to every proxied response, and not the bare word "challenge"); IPv6-only host (Lambda has no IPv6 egress); private/non-public address; TLS certificate or handshake error; final host on a different registrable domain (last two labels, `www.` ignored) → "redirects to \<host\>"; https start ending on http; total latency > 8 s ("slow"); invalid URL, disallowed scheme or port; too many redirects or a redirect loop |
 | **ok** | final response 2xx (directly or via redirects) and no warn condition |
 
-Transient failures (timeouts, connection errors, temporary DNS errors, 5xx) get **one** retry after
+Transient failures (timeouts, connection errors, temporary or unconfirmed DNS errors, 5xx) get **one** retry after
 2 s, only if the deadline still leaves room. The recheck route never retries.
 
 ## State machine

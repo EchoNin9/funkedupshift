@@ -148,7 +148,6 @@ def test_4xx_warns(code):
 
 
 @pytest.mark.parametrize("headers,body", [
-    ({"Server": "cloudflare", "CF-RAY": "abc"}, b""),
     ({"cf-mitigated": "challenge"}, b""),
     ({}, b"<html>Please complete the CAPTCHA</html>"),
     ({}, b'<script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script>'),
@@ -162,8 +161,9 @@ def test_bot_wall_503_warns(headers, body):
 
 @pytest.mark.parametrize("headers,body", [
     ({}, b"<h1>Down for maintenance</h1><p>We like a challenge.</p>"),  # bare word is not a bot wall
-    ({"Server": "cloudflare"}, b""),                                    # server header alone is not enough
-    ({"CF-RAY": "abc"}, b""),
+    ({"Server": "cloudflare"}, b""),          # Cloudflare adds these to every proxied response,
+    ({"CF-RAY": "abc"}, b""),                 # real origin 503s included
+    ({"Server": "cloudflare", "CF-RAY": "abc"}, b"<h1>Service Unavailable</h1>"),
 ])
 def test_503_without_bot_wall_signals_fails(headers, body):
     r, _ = check("https://a.com/", {"https://a.com/": (503, headers, body)})
@@ -598,7 +598,7 @@ def test_handler_stops_submitting_near_timeout(monkeypatch):
         url = f"https://s{i}.com/"
         ddb.add_site(f"SITE#{i:02d}", url)
         results[url] = OK_R
-    out = run_cron(ddb, results, monkeypatch, ctx=Ctx(ms=95_000, step=1_000), env={"CONCURRENCY": "1"})
+    out = run_cron(ddb, results, monkeypatch, ctx=Ctx(ms=125_000, step=1_000), env={"CONCURRENCY": "1"})
     assert out["stoppedEarly"] is True and 0 < out["checked"] < 25
 
 
@@ -751,7 +751,7 @@ class PairConn:
 
     def connect(self):
         self.sock = self.a
-        self.watchdog.set_fd(self.a.fileno())
+        self.watchdog.set_socket(self.a)
         self.t.start()
 
     def request(self, method, target, headers):
@@ -780,10 +780,14 @@ def _trickle_headers(b, stop):
         b.send(bytes([ch]))
 
 
-def _trickle_body(b, stop):
-    b.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+def _trickle_body(b, stop, status=200):
+    b.sendall(b"HTTP/1.1 %d X\r\nContent-Length: 1000000\r\n\r\n" % status)
     while not stop.wait(0.02):
         b.send(b"x")
+
+
+def _trickle_body_503(b, stop):
+    _trickle_body(b, stop, 503)
 
 
 def _fast(b, stop):
@@ -795,7 +799,7 @@ def _pair(serve):
     return lambda scheme, host, port, timeout, watchdog: PairConn(serve, watchdog)
 
 
-@pytest.mark.parametrize("serve", [_silent, _trickle_headers, _trickle_body], ids=["silent", "headers", "body"])
+@pytest.mark.parametrize("serve", [_silent, _trickle_headers], ids=["silent", "headers"])
 def test_http_get_hard_deadline(serve):
     with patch.object(sitehealth, "_open_connection", _pair(serve)):
         t0 = time.monotonic()
@@ -804,9 +808,32 @@ def test_http_get_hard_deadline(serve):
         assert time.monotonic() - t0 < 2.0  # per-byte socket timeouts (5 s) never fired
 
 
+def test_http_get_slow_body_after_headers_is_not_a_failure():
+    # 200: the body is never read, so a trickling body costs nothing.
+    with patch.object(sitehealth, "_open_connection", _pair(_trickle_body)):
+        t0 = time.monotonic()
+        status, hdrs, body = sitehealth._http_get("https", "a.com", 443, "/", 5, time.monotonic() + 0.5)
+        assert (status, body) == (200, b"") and time.monotonic() - t0 < 0.4
+    # 503: best-effort body read for bot-wall markers; returns the partial body at the deadline.
+    with patch.object(sitehealth, "_open_connection", _pair(_trickle_body_503)):
+        t0 = time.monotonic()
+        status, hdrs, body = sitehealth._http_get("https", "a.com", 443, "/", 5, time.monotonic() + 0.5)
+        elapsed = time.monotonic() - t0
+    assert status == 503 and 0 < len(body) < 1000 and set(body) == {ord("x")}
+    assert 0.4 < elapsed < 2.0
+
+
 def test_http_get_normal_response_unaffected():
     with patch.object(sitehealth, "_open_connection", _pair(_fast)):
-        assert sitehealth._http_get("https", "a.com", 443, "/", 5, time.monotonic() + 5) == (200, {"content-length": "2"}, b"hi")
+        assert sitehealth._http_get("https", "a.com", 443, "/", 5, time.monotonic() + 5) == (200, {"content-length": "2"}, b"")
+
+
+def test_http_get_reads_503_body():
+    def fast503(b, stop):
+        b.sendall(b"HTTP/1.1 503 X\r\nContent-Length: 9\r\n\r\n<captcha>")
+        stop.wait(10)
+    with patch.object(sitehealth, "_open_connection", _pair(fast503)):
+        assert sitehealth._http_get("https", "a.com", 443, "/", 5, time.monotonic() + 5)[2] == b"<captcha>"
 
 
 def test_http_get_real_connection_close_response():
@@ -835,20 +862,48 @@ def test_http_get_real_connection_close_response():
     try:
         with patch.object(sitehealth, "_open_connection", plain):
             status, hdrs, body = sitehealth._http_get("http", "a.com", 80, "/", 5, time.monotonic() + 5)
-        assert (status, body) == (200, b"hi")
+        assert (status, body, hdrs["connection"]) == (200, b"", "close")
     finally:
         t.join(2)
         srv.close()
 
 
-def test_check_url_trickle_is_deadline_network_failure():
+def test_check_url_slow_body_is_ok():
     with patch.object(sitehealth, "_open_connection", _pair(_trickle_body)), \
+            patch.object(sitehealth, "_resolve_a", lambda h: ["93.184.216.34"]):
+        r = sitehealth.check_url("https://a.com/", 0.6)
+    assert r["status"] == "ok" and r["httpStatus"] == 200 and r["failure"] is False
+
+
+def test_check_url_header_trickle_is_deadline_network_failure():
+    with patch.object(sitehealth, "_open_connection", _pair(_trickle_headers)), \
             patch.object(sitehealth, "_resolve_a", lambda h: ["93.184.216.34"]):
         t0 = time.monotonic()
         r = sitehealth.check_url("https://a.com/", 0.6)
     assert time.monotonic() - t0 < 2.0
     assert r["status"] == "fail" and r["reason"] == "timed out (check deadline)"
     assert r["networkFailure"] is True and r["attempts"] == 1
+
+
+def test_watchdog_uses_and_closes_private_dup():
+    a, b = socket.socketpair()
+    try:
+        wd = sitehealth._Watchdog(10)
+        wd.set_socket(a)
+        dup = wd._dup
+        assert dup.fileno() != a.fileno()
+        wd.finish()
+        assert wd._dup is None and dup.fileno() == -1
+        b.sendall(b"ok")
+        assert a.recv(2) == b"ok"  # the real socket is untouched
+        wd2 = sitehealth._Watchdog(0.05)
+        wd2.set_socket(a)
+        time.sleep(0.3)
+        assert a.recv(10) == b""  # shut down at the deadline
+        wd2.finish()
+    finally:
+        a.close()
+        b.close()
 
 
 def test_dns_extra_lookups_skipped_without_budget():
@@ -868,6 +923,22 @@ def test_dns_extra_lookups_skipped_without_budget():
     assert lookups == ["gone.com"] and r["status"] == "fail" and "unconfirmed" in r["reason"]
 
 
+def test_nxdomain_unconfirmed_after_aaaa_is_transient():
+    clock = Clock()
+
+    def slow_aaaa(host):
+        clock.t += 24.5  # the AAAA lookup used up the budget: no confirming lookup
+        return False
+
+    with patch.object(sitehealth, "_resolve_a", lambda h: []), patch.object(sitehealth, "_has_aaaa", slow_aaaa), \
+            patch.object(sitehealth.time, "monotonic", clock.monotonic):
+        r = sitehealth._attempt("https://gone.com/", clock.t + 25, 5)
+    assert r["status"] == "fail" and r["reason"] == "DNS: host not found (unconfirmed)" and r["transient"] is True
+    with Net({}, dns={"gone.com": []}) as net:
+        r = sitehealth._attempt("https://gone.com/", net.clock.t + 25, 5)
+    assert r["reason"] == "DNS: host not found" and r["transient"] is False  # confirmed
+
+
 # ---------------------------------------------------------------------------
 # Cron: bounded by the Lambda clock, results durable as they complete
 # ---------------------------------------------------------------------------
@@ -885,6 +956,13 @@ def test_hung_check_does_not_block_run(monkeypatch):
     ddb = FakeDdb()
     for p in ("a", "b", "c"):
         ddb.add_site(f"SITE#{p}", f"https://{p}.com/")
+    # b failed once yesterday; being abandoned today must not confirm it offline
+    yesterday = sitehealth.apply_result(None, FAIL_R, "https://b.com/", datetime.datetime.now(UTC)
+                                        - datetime.timedelta(days=1), False)
+    ddb.items[("SITE#b", "HEALTH")] = sitehealth.to_ddb(
+        {**yesterday, "PK": "SITE#b", "SK": "HEALTH", "entityType": "SITEHEALTH", "entitySk": "SITE#b"})
+    monkeypatch.setattr(cron, "CHECK_DEADLINE_S", 0)
+    monkeypatch.setattr(cron, "SUBMIT_HEADROOM_S", 0)
     release = threading.Event()
 
     def fake_check(url, deadline_s, **kw):
@@ -903,8 +981,10 @@ def test_hung_check_does_not_block_run(monkeypatch):
     assert elapsed < 3.0
     assert out["stoppedEarly"] is True
     assert ddb.health("SITE#a")["status"] == "ok" and ddb.health("SITE#c")["status"] == "ok"
-    hb = ddb.health("SITE#b")  # abandoned: recorded as a network failure so it leaves the front of the queue
-    assert hb["status"] == "warn" and hb["failCount"] == 1 and "time budget" in hb["reason"]
+    hb = ddb.health("SITE#b")  # abandoned: recorded (fresh checkedAt) but never escalated
+    assert hb["status"] == "warn" and hb["failCount"] == 1 and "nextDue" in hb
+    assert hb["reason"] == "check did not finish within the run's time budget"
+    assert hb["checkedAt"] != yesterday["checkedAt"]
     s = sitehealth.get_summary(ddb, "t")
     assert s["stoppedEarly"] is True and s["checked"] == 3 and s["finishedAt"]
 
@@ -927,3 +1007,39 @@ def test_ok_result_durable_even_if_run_dies_before_end(monkeypatch):
             run_cron(ddb, {"https://a.com/": OK_R, "https://b.com/": OK_R}, monkeypatch)
     assert ddb.health("SITE#a")["status"] == "ok" and ddb.health("SITE#b")["status"] == "ok"
     assert sitehealth.get_summary(ddb, "t")["finishedAt"]
+
+
+def test_abandoned_never_escalates():
+    h1 = sitehealth.apply_result(None, FAIL_R, "u", NOW, False)
+    ab = cron._abandoned_result({"pk": "SITE#x", "url": "u"})
+    h2 = sitehealth.apply_result(h1, ab, "u", NOW + datetime.timedelta(days=1), False)
+    assert h2["status"] == "warn" and h2["failCount"] == 1
+    off = {**h1, "status": "offline", "failCount": 2}
+    h3 = sitehealth.apply_result(off, ab, "u", NOW + datetime.timedelta(days=1), False)
+    assert h3["status"] == "offline" and h3["failCount"] == 2
+    h4 = sitehealth.apply_result(None, ab, "u", NOW, False)
+    assert h4["status"] == "warn" and h4["failCount"] == 0 and "nextDue" not in h4
+
+
+def test_submits_only_when_full_deadline_fits(monkeypatch):
+    ddb = FakeDdb()
+    ddb.add_site("SITE#a", "https://a.com/")
+    budget_ms = (cron.CHECK_DEADLINE_S + cron.SUBMIT_HEADROOM_S) * 1000 - 1
+    out = run_cron(ddb, {"https://a.com/": OK_R}, monkeypatch, ctx=Ctx(ms=cron.STOP_MARGIN_MS + budget_ms))
+    assert out["checked"] == 0 and out["stoppedEarly"] is True
+
+
+def test_record_exception_does_not_skip_deferred_failures(monkeypatch):
+    ddb = FakeDdb()
+    ddb.add_site("SITE#a", "https://a.com/")
+    ddb.add_site("SITE#b", "https://b.com/")
+    real = sitehealth.apply_result
+
+    def flaky(prev, result, url, now, suspect):
+        if url == "https://a.com/":
+            raise RuntimeError("bad record")
+        return real(prev, result, url, now, suspect)
+
+    with patch.object(sitehealth, "apply_result", flaky):
+        out = run_cron(ddb, {"https://a.com/": FAIL_R, "https://b.com/": FAIL_R}, monkeypatch)
+    assert out["errors"] == 1 and ddb.health("SITE#b")["failCount"] == 1 and ddb.health("SITE#a") is None

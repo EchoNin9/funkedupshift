@@ -21,6 +21,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 CHECK_DEADLINE_S = 25
+SUBMIT_HEADROOM_S = 5  # a check starts only if a full deadline + this fits in the run's budget
 STOP_MARGIN_MS = 90_000
 DUE_SHARE = 0.2
 SUSPECT_MIN_FAILURES = 8
@@ -83,7 +84,8 @@ def _remaining_ms(context):
 def _abandoned_result(site):
     return {"status": "fail", "reason": "check did not finish within the run's time budget",
             "httpStatus": None, "finalUrl": site.get("url") or "", "latencyMs": CHECK_DEADLINE_S * 1000,
-            "failure": True, "networkFailure": True, "attempts": 1}
+            "failure": True, "networkFailure": True, "attempts": 1,
+            "abandoned": True}  # apply_result never counts this against the site
 
 
 def run_checks(batch, context, concurrency, on_result=None):
@@ -91,9 +93,11 @@ def run_checks(batch, context, concurrency, on_result=None):
     each check completes. Returns (results, stoppedEarly, errors); results = [(site, result)].
 
     Bounded by the Lambda clock, not by the checks: no new check starts, and we stop waiting for
-    running ones, once less than STOP_MARGIN_MS of Lambda time remains. Hung checks are abandoned
-    (pool.shutdown(wait=False)) and recorded as a network failure so the run can still finish and
-    write its summary, and the site does not stay first in line forever."""
+    running ones, once less than STOP_MARGIN_MS of Lambda time remains. A check is only started
+    when its whole deadline (+ SUBMIT_HEADROOM_S) still fits. Checks that hang past that anyway are
+    abandoned (pool.shutdown(wait=False)) and recorded as "abandoned" (never escalates the site,
+    see apply_result) so the run can finish and write its summary, and the site gets a fresh
+    checkedAt instead of staying first in line forever."""
     on_result = on_result or (lambda site, result: None)
     results, errors, stopped = [], 0, False
     queue = list(batch)
@@ -106,7 +110,7 @@ def run_checks(batch, context, concurrency, on_result=None):
     try:
         while queue or inflight:
             while queue and len(inflight) < concurrency:
-                if budget_s() <= 0:
+                if budget_s() < CHECK_DEADLINE_S + SUBMIT_HEADROOM_S:
                     stopped, queue = True, []
                     break
                 site = queue.pop(0)
@@ -180,11 +184,18 @@ def handler(event, context):
 
     deferred = []
 
+    def safe_record(site, result, suspect):
+        try:
+            record(site, result, suspect)
+        except Exception:  # one bad record must not skip the others (or the deferred failures)
+            summary["errors"] += 1
+            logger.exception("site health record failed for %s", site.get("pk"))
+
     def on_result(site, result):
         if result.get("failure"):
             deferred.append((site, result))
         else:
-            record(site, result, False)
+            safe_record(site, result, False)
 
     try:
         sites = sitehealth.load_sites(ddb, table)
@@ -201,7 +212,7 @@ def handler(event, context):
             logger.warning("site health run suspect: %d network failures of %d checks",
                            sum(1 for _, r in results if r.get("networkFailure")), len(results))
         for site, result in deferred:
-            record(site, result, suspect)
+            safe_record(site, result, suspect)
     finally:
         summary["finishedAt"] = sitehealth.iso_z(datetime.datetime.now(datetime.timezone.utc))
         logger.info("site health summary %s", json.dumps(summary))
