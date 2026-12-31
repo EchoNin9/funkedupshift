@@ -716,6 +716,12 @@ def handler(event, context):
         if method == "POST" and path == "/admin/stats/recompute":
             from api.stats import postAdminStatsRecompute
             return postAdminStatsRecompute(event)
+        if method == "GET" and path == "/admin/site-health":
+            from api.site_health_admin import getSiteHealth
+            return getSiteHealth(event)
+        if method == "POST" and path == "/admin/site-health/check":
+            from api.site_health_admin import postSiteHealthCheck
+            return postSiteHealthCheck(event)
         if method == "OPTIONS":
             # CORS preflight
             return jsonResponse({}, 200)
@@ -2475,9 +2481,10 @@ def listSites(event, forceAll=False):
             "KeyConditionExpression": "entityType = :et",
             "ExpressionAttributeValues": {":et": {"S": "SITE"}},
             # List view never uses scrapedContent (up to 100KB/item); project only what is read below.
-            "ProjectionExpression": "#pk, #title, #url, #desc, #descAi, #sum, #cnt, #cats, #logoUrl, #logoKey, #createdAt",
+            # healthCheckedAt is the only health field that is public (status/reason stay admin-only).
+            "ProjectionExpression": "#pk, #title, #url, #desc, #descAi, #sum, #cnt, #cats, #logoUrl, #logoKey, #createdAt, #hca",
             "ExpressionAttributeNames": {
-                "#createdAt": "createdAt",
+                "#createdAt": "createdAt", "#hca": "healthCheckedAt",
                 "#pk": "PK", "#title": "title", "#url": "url", "#desc": "description",
                 "#descAi": "descriptionAiGenerated", "#sum": "totalStarsSum", "#cnt": "totalStarsCount",
                 "#cats": "categoryIds", "#logoUrl": "logoUrl", "#logoKey": "logoKey",
@@ -2587,11 +2594,11 @@ def listLatestSites(event):
             "IndexName": "byEntity",
             "KeyConditionExpression": "entityType = :et",
             "ExpressionAttributeValues": {":et": {"S": "SITE"}},
-            "ProjectionExpression": "#pk, #title, #url, #sum, #cnt, #logoUrl, #logoKey, #createdAt",
+            "ProjectionExpression": "#pk, #title, #url, #sum, #cnt, #logoUrl, #logoKey, #createdAt, #hca",
             "ExpressionAttributeNames": {
                 "#pk": "PK", "#title": "title", "#url": "url", "#sum": "totalStarsSum",
                 "#cnt": "totalStarsCount", "#logoUrl": "logoUrl", "#logoKey": "logoKey",
-                "#createdAt": "createdAt",
+                "#createdAt": "createdAt", "#hca": "healthCheckedAt",
             },
         }
         items = []
@@ -2612,7 +2619,8 @@ def listLatestSites(event):
         out = []
         for s in sites:
             row = {"PK": s.get("PK"), "title": s.get("title"), "url": s.get("url"),
-                   "logoUrl": s.get("logoUrl"), "createdAt": s.get("createdAt")}
+                   "logoUrl": s.get("logoUrl"), "createdAt": s.get("createdAt"),
+                   "healthCheckedAt": s.get("healthCheckedAt")}
             t_sum, t_cnt = s.get("totalStarsSum"), s.get("totalStarsCount")
             if isinstance(t_sum, (int, float)) and isinstance(t_cnt, (int, float)) and t_cnt > 0:
                 row["averageRating"] = round(max(1.0, min(5.0, float(t_sum) / float(t_cnt))), 1)
@@ -2915,6 +2923,12 @@ def deleteSite(event):
                     TableName=TABLE_NAME,
                     Key={"PK": {"S": pk}, "SK": {"S": sk}},
                 )
+        # The PK query above already covers SK=HEALTH; delete it again after METADATA is gone in
+        # case the site health cron wrote it in between (best effort, idempotent).
+        try:
+            dynamodb.delete_item(TableName=TABLE_NAME, Key={"PK": {"S": site_id}, "SK": {"S": "HEALTH"}})
+        except Exception as e:
+            logger.warning("deleteSite: HEALTH cleanup failed for %s: %s", site_id, e)
         return jsonResponse({"id": site_id, "deleted": True}, 200)
     except Exception as e:
         logger.exception("deleteSite error")

@@ -25,6 +25,7 @@ locals {
     contentGenerate    = aws_lambda_function.contentGenerate.function_name
     contentDrivePoller = aws_lambda_function.contentDrivePoller.function_name
     wevideoApi         = aws_lambda_function.wevideoApi.function_name
+    siteHealth         = aws_lambda_function.siteHealth.function_name
   }
 }
 
